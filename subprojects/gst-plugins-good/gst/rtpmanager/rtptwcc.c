@@ -46,6 +46,8 @@ GST_DEBUG_CATEGORY (rtp_twcc_debug);
 
 #define MAX_PACKETS_PER_FEEDBACK 65536
 
+#define UNKNOWN_FEEDBACK_LOG_INTERVAL GST_SECOND
+
 typedef enum
 {
   RTP_TWCC_CHUNK_TYPE_RUN_LENGTH = 0,
@@ -157,6 +159,9 @@ struct _RTPTWCCManager
   RTPTWCCManagerCaps caps_cb;
   gpointer caps_ud;
 
+  GstClockTime unknown_fb_log_time;
+  guint unknown_fb_suppressed;
+
   TWCCStatsManager *stats_manager;
 };
 
@@ -201,6 +206,7 @@ rtp_twcc_manager_init (RTPTWCCManager * twcc)
      if a future timestamp is earlier than the first. */
   twcc->remote_ts_base = G_GINT64_CONSTANT (1) << 24;
   twcc->last_report_time = GST_CLOCK_TIME_NONE;
+  twcc->unknown_fb_log_time = GST_CLOCK_TIME_NONE;
 
   twcc->stats_manager = rtp_twcc_stats_manager_new (G_OBJECT (twcc));
 }
@@ -1155,6 +1161,78 @@ _parse_status_vector_chunk (GstBitReader * reader, GArray * parsed_packets,
 }
 
 static void
+_log_unknown_feedback (RTPTWCCManager * twcc, GstClockTime current_time,
+    guint16 base_seqnum, guint16 packet_count, guint n_unknown,
+    guint16 first_unknown, guint16 last_unknown, guint n_unknown_recv,
+    guint n_in_flight)
+{
+  if (GST_CLOCK_TIME_IS_VALID (twcc->unknown_fb_log_time) &&
+      GST_CLOCK_TIME_IS_VALID (current_time) &&
+      current_time <
+      twcc->unknown_fb_log_time + UNKNOWN_FEEDBACK_LOG_INTERVAL) {
+    twcc->unknown_fb_suppressed++;
+    return;
+  }
+
+  GST_WARNING_OBJECT (twcc, "Feedback #%u+%u: %u statuses on packets not in "
+      "the send history (#%u..#%u, %u reported received), ignored %u "
+      "not-received statuses on in-flight packets, %u such feedbacks "
+      "suppressed", base_seqnum, packet_count, n_unknown, first_unknown,
+      last_unknown, n_unknown_recv, n_in_flight, twcc->unknown_fb_suppressed);
+
+  twcc->unknown_fb_log_time = current_time;
+  twcc->unknown_fb_suppressed = 0;
+}
+
+/* Whether a feedback covering packet_count seqnums from base_seqnum misses
+ * the send history: it neither starts inside the history nor reaches the
+ * oldest packet in it.
+ */
+static gboolean
+_feedback_misses_history (guint16 base_seqnum, guint16 packet_count,
+    const TWCCSeqnumRange * history)
+{
+  /* Steps forward from the first status to our oldest packet. When the
+     feedback starts after our newest packet this wraps to a large value. */
+  const guint16 to_oldest = (guint16) (history->first - base_seqnum);
+
+  return !rtp_twcc_stats_seqnum_in_range (base_seqnum, history->first,
+      history->last) && to_oldest >= packet_count;
+}
+
+/* How many statuses, from the first one, we believe, for a feedback that
+ * does not miss the send history. Only those are used to mark packets lost
+ * or received, and the next feedback is expected to start right after them.
+ */
+static guint16
+_trusted_status_count (GArray * parsed_packets, guint16 base_seqnum,
+    guint16 packet_count, const TWCCSeqnumRange * history)
+{
+  guint i;
+
+  /* Steps from the first status to just past our newest packet */
+  if ((guint16) (history->last + 1 - base_seqnum) >= packet_count)
+    return packet_count;
+
+  /* The feedback reaches past our newest packet: its sender has a broken
+     view of the seqnum space, e.g. libwebrtc after a gap of more than 32768
+     packets keeps reporting a stale block "ahead" of what we send. Its
+     not-received statuses for our latest packets only mean they are still
+     in flight: trust it up to the last of our packets it reports as
+     received. */
+  for (i = parsed_packets->len; i > 0; i--) {
+    ParsedPacket *pkt = &g_array_index (parsed_packets, ParsedPacket, i - 1);
+
+    if (pkt->status != RTP_TWCC_PACKET_STATUS_NOT_RECV &&
+        rtp_twcc_stats_seqnum_in_range (pkt->seqnum, history->first,
+            history->last))
+      return i;
+  }
+
+  return 0;
+}
+
+static void
 _add_parsed_packet_to_value_array (GValueArray * array, ParsedPacket * pkt)
 {
   GValue *val;
@@ -1186,6 +1264,14 @@ rtp_twcc_manager_parse_fci (RTPTWCCManager * twcc,
   guint packets_parsed = 0;
   guint fci_parsed;
   guint i;
+  TWCCSeqnumRange history = { 0, };
+  gboolean have_history;
+  guint16 trusted_count;
+  guint n_unknown = 0;
+  guint n_unknown_recv = 0;
+  guint n_in_flight = 0;
+  guint16 first_unknown = 0;
+  guint16 last_unknown = 0;
 
   if (fci_length < 10) {
     GST_WARNING ("Malformed TWCC RTCP feedback packet");
@@ -1206,9 +1292,6 @@ rtp_twcc_manager_parse_fci (RTPTWCCManager * twcc,
       fb_pkt_count);
 
   g_array_set_size (twcc->parsed_packets, 0);
-
-  rtp_twcc_stats_check_for_lost_packets (twcc->stats_manager,
-      base_seqnum, packet_count, fb_pkt_count);
 
   fci_parsed = 8;
   while (packets_parsed < packet_count && (fci_parsed + 1) < fci_length) {
@@ -1231,6 +1314,24 @@ rtp_twcc_manager_parse_fci (RTPTWCCManager * twcc,
     fci_parsed += 2;
   }
 
+  /* Decide once which part of the feedback is about packets we sent, from
+     one snapshot of the send history; only that part is used below. */
+  have_history = rtp_twcc_stats_history_seqnum_range (twcc->stats_manager,
+      &history);
+  if (!have_history) {
+    trusted_count = packet_count;
+    rtp_twcc_stats_check_for_lost_packets (twcc->stats_manager, base_seqnum,
+        trusted_count, fb_pkt_count, NULL);
+  } else if (_feedback_misses_history (base_seqnum, packet_count, &history)) {
+    trusted_count = 0;
+    rtp_twcc_stats_skip_feedback (twcc->stats_manager, fb_pkt_count);
+  } else {
+    trusted_count = _trusted_status_count (twcc->parsed_packets, base_seqnum,
+        packet_count, &history);
+    rtp_twcc_stats_check_for_lost_packets (twcc->stats_manager, base_seqnum,
+        trusted_count, fb_pkt_count, &history);
+  }
+
   rtp_twcc_manager_tx_start_feedback (twcc->stats_manager);
 
   base_time_diff = (gint64) ((base_time - twcc->base_time_prev) & 0xFFFFFF);
@@ -1251,6 +1352,7 @@ rtp_twcc_manager_parse_fci (RTPTWCCManager * twcc,
     ParsedPacket *pkt = &g_array_index (twcc->parsed_packets, ParsedPacket, i);
     gint16 delta = 0;
     GstClockTimeDiff delta_ts = 0;
+    gboolean in_history;
 
     if (pkt->status == RTP_TWCC_PACKET_STATUS_SMALL_DELTA) {
       if (fci_parsed >= fci_length)
@@ -1298,11 +1400,33 @@ rtp_twcc_manager_parse_fci (RTPTWCCManager * twcc,
           pkt->seqnum, pkt->status);
     }
 
-    rtp_twcc_stats_pkt_feedback (twcc->stats_manager, pkt->seqnum,
-        pkt->remote_ts, current_time,
-        pkt->status == RTP_TWCC_PACKET_STATUS_NOT_RECV
-        ? RTP_TWCC_FECBLOCK_PKT_LOST : RTP_TWCC_FECBLOCK_PKT_RECEIVED);
+    in_history = have_history &&
+        rtp_twcc_stats_seqnum_in_range (pkt->seqnum, history.first,
+        history.last);
+
+    if (in_history && i < trusted_count &&
+        rtp_twcc_stats_pkt_feedback (twcc->stats_manager, pkt->seqnum,
+            pkt->remote_ts, current_time,
+            pkt->status == RTP_TWCC_PACKET_STATUS_NOT_RECV
+            ? RTP_TWCC_FECBLOCK_PKT_LOST : RTP_TWCC_FECBLOCK_PKT_RECEIVED))
+      continue;
+
+    if (in_history && i >= trusted_count &&
+        pkt->status == RTP_TWCC_PACKET_STATUS_NOT_RECV) {
+      n_in_flight++;
+    } else {
+      if (n_unknown == 0)
+        first_unknown = pkt->seqnum;
+      last_unknown = pkt->seqnum;
+      n_unknown++;
+      if (pkt->status != RTP_TWCC_PACKET_STATUS_NOT_RECV)
+        n_unknown_recv++;
+    }
   }
+
+  if (n_unknown > 0)
+    _log_unknown_feedback (twcc, current_time, base_seqnum, packet_count,
+        n_unknown, first_unknown, last_unknown, n_unknown_recv, n_in_flight);
 
 done:
   rtp_twcc_manager_tx_end_feedback (twcc->stats_manager);
