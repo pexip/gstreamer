@@ -3085,9 +3085,53 @@ gst_rtp_jitter_buffer_handle_missing_packets (GstRtpJitterBuffer * jitterbuffer,
  * with some non-linear factor. Non-linearity is added to smooth out the temporal
  * fluctuations in "instant_max_jitter".
  * */
+
+/* Every value above is a moving average: on each update it moves a fixed
+ * fraction (1/16, 1/64, ...) of the way towards the newest measurement.
+ * These fractions were tuned for audio, which sends one packet every 20 ms.
+ * If every packet were one update, how fast the estimate reacts would depend
+ * on the packet rate: a video stream at 15 packets/s would take three times
+ * as long as audio to forget a late packet, and all the packets of one video
+ * frame would count as separate updates.
+ *
+ * So each update is weighted by the sender time since the previous packet,
+ * counted in steps of LATENCY_ESTIMATION_STEP. A packet sent 20 ms after the
+ * previous one is one step, which is exactly the original update. A packet
+ * sent 60 ms after it is three steps, and a packet with the same timestamp
+ * (the rest of a video frame) is zero steps. */
+#define LATENCY_ESTIMATION_STEP (20 * GST_MSECOND)
+
+/* The most sender time that one packet can count for. While a sender pauses
+ * (DTX, discontinuous transmission, or a video frozen on one picture) we learn
+ * nothing about the network, so the pause must not make the estimate forget
+ * the jitter it has seen. */
+#define LATENCY_ESTIMATION_MAX_ELAPSED (500 * GST_MSECOND)
+
+/* Returns the fraction of the remaining distance that a moving average covers
+ * in 'steps' steps, if it covers 1/divisor of it per step. After n steps,
+ * (1 - 1/divisor)^n of the distance is left. */
+static inline gdouble
+moving_average_fraction (gint divisor, gdouble steps)
+{
+  return 1.0 - pow (1.0 - 1.0 / divisor, steps);
+}
+
+/* Returns how far a moving average that is 'distance' away from the newest
+ * measurement moves towards it in 'steps' steps (see
+ * moving_average_fraction()). A single step uses integer division, as the
+ * code did before steps existed, so that a stream with one packet every
+ * 20 ms gives exactly the same results as before. */
+static inline gint64
+moving_average_move (gint64 distance, gint divisor, gdouble steps)
+{
+  if (steps == 1.0)
+    return distance / divisor;
+  return (gint64) (distance * moving_average_fraction (divisor, steps));
+}
+
 static inline void
 max_jitter_estimation (guint64 jitter, guint64 * short_estimation,
-    guint64 * long_estimation, gfloat decrease_factor)
+    guint64 * long_estimation, gfloat decrease_factor, gdouble steps)
 {
   const gint fast_decrease_factor = 64;
   const gint slow_decrease_factor = 256;
@@ -3095,13 +3139,14 @@ max_jitter_estimation (guint64 jitter, guint64 * short_estimation,
   if (jitter >= *short_estimation)
     *short_estimation = jitter;
   else {
-    *short_estimation -= ((*short_estimation - jitter) / fast_decrease_factor);
+    *short_estimation -= moving_average_move (*short_estimation - jitter,
+        fast_decrease_factor, steps);
   }
   diff = *long_estimation - *short_estimation;
   if (diff <= 0)
     *long_estimation = *short_estimation;
   else {
-    guint delta = diff / slow_decrease_factor;
+    guint64 delta = moving_average_move (diff, slow_decrease_factor, steps);
     gfloat ratio =
         1.f - ((gfloat) (*short_estimation) / (gfloat) (*long_estimation));
     *long_estimation -= delta * pow (ratio, (16.f * decrease_factor));
@@ -3117,6 +3162,8 @@ estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
 {
   gint64 jitter = 0;
   GstClockTimeDiff clock_diff = 0;
+  GstClockTimeDiff elapsed;
+  gdouble steps;
   guint64 ext_rtptime, sender_time;
   GstRtpJitterBufferPrivate *priv = jitterbuffer->priv;
 
@@ -3161,13 +3208,27 @@ estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
     priv->avg_clock_diff = clock_diff;
     return;
   }
+
+  /* Count how many steps this packet weighs (see LATENCY_ESTIMATION_STEP):
+   * - The later packets of a video frame have the same timestamp as the first
+   *   one and weigh zero steps. If one of them is later than the peaks, the
+   *   peaks still rise to it at once.
+   * - A pause in sending counts for at most LATENCY_ESTIMATION_MAX_ELAPSED.
+   * - A packet with an earlier timestamp than the previous one (reordered, or
+   *   a timeline that jumped back too little to be a restart) does not tell
+   *   how much time passed. It weighs one step. */
+  elapsed = (gint64) sender_time - (gint64) priv->latency_last_sender_time;
+  if (elapsed < 0)
+    elapsed = LATENCY_ESTIMATION_STEP;
+  elapsed = MIN (elapsed, LATENCY_ESTIMATION_MAX_ELAPSED);
+  steps = (gdouble) elapsed / LATENCY_ESTIMATION_STEP;
   priv->latency_last_sender_time = sender_time;
 
   /* By averaging clock_diff we getting  (Cd + D) + Jm
    * where 'Jm' is mean of the jitter */
   priv->avg_clock_diff -=
-      ((priv->avg_clock_diff - clock_diff) / (gint) MIN (128, MAX (1,
-              priv->jitter_count)));
+      moving_average_move (priv->avg_clock_diff - clock_diff,
+      (gint) MIN (128, MAX (1, priv->jitter_count)), steps);
 
   /* Jitter is a deviation form the average clock_diff. */
   jitter = clock_diff - priv->avg_clock_diff;
@@ -3176,18 +3237,18 @@ estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
    * The bigger 'dencity_ratio' the faster decreasing the bottom jitter estimation,
    * but top estimation slower. If it 0.5 both top and bottom has equal decreasing factor. */
   priv->dencity_ratio -=
-      ((priv->dencity_ratio - (gfloat) (clock_diff <
-              priv->avg_clock_diff)) / 16.f);
+      (priv->dencity_ratio - (gfloat) (clock_diff < priv->avg_clock_diff)) *
+      moving_average_fraction (16, steps);
   priv->dencity_ratio = MIN (1., MAX (0., priv->dencity_ratio));
 
   /* Update estimations of max jiiter above the jitter mean. */
   max_jitter_estimation (MAX (0, jitter), &priv->instant_max_jitter_top,
-      &priv->etimatied_max_jitter_top, priv->dencity_ratio);
+      &priv->etimatied_max_jitter_top, priv->dencity_ratio, steps);
 
   /* Update estimations of max jiiter below the jitter mean. */
   max_jitter_estimation (ABS (MIN (0, jitter)),
       &priv->instant_max_jitter_bottom, &priv->etimatied_max_jitter_bottom,
-      (1.f - priv->dencity_ratio));
+      (1.f - priv->dencity_ratio), steps);
 
   priv->estimated_latency_ms =
       (priv->etimatied_max_jitter_top +
