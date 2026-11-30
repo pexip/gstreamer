@@ -4132,6 +4132,282 @@ GST_START_TEST (test_latency_estimation_reaction_on_outlyer)
 
 GST_END_TEST;
 
+/* Arrival time of packet 'packet' of frame 'frame', see
+ * buffer_array_append_frames() */
+static gint
+frame_packet_arrival_ms (guint frame, guint packet, guint interval_ms,
+    guint packet_spacing_ms, const gint * late_ms)
+{
+  return (gint) (frame * interval_ms + packet * packet_spacing_ms) +
+      late_ms[frame];
+}
+
+/* Appends num_frames frames, one every interval_ms, of packets_per_frame
+ * packets each. The packets of a frame share its RTP timestamp, as the
+ * packets of a video frame do, and arrive packet_spacing_ms apart. Frame f
+ * arrives late_ms[f] later than it would on a network without jitter. */
+static void
+buffer_array_append_frames (GArray * array, guint interval_ms,
+    guint packets_per_frame, guint packet_spacing_ms, const gint * late_ms,
+    guint num_frames)
+{
+  guint frame, packet;
+  for (frame = 0; frame < num_frames; frame++) {
+    for (packet = 0; packet < packets_per_frame; packet++) {
+      gboolean last_of_frame = packet == packets_per_frame - 1;
+      gint arrival_ms = frame_packet_arrival_ms (frame, packet, interval_ms,
+          packet_spacing_ms, late_ms);
+      gint next_arrival_ms;
+      BufferArrayCtx ctx;
+
+      if (!last_of_frame)
+        next_arrival_ms = arrival_ms + packet_spacing_ms;
+      else if (frame + 1 < num_frames)
+        next_arrival_ms = frame_packet_arrival_ms (frame + 1, 0, interval_ms,
+            packet_spacing_ms, late_ms);
+      else
+        next_arrival_ms = arrival_ms + interval_ms;
+
+      ctx.seqnum_d = 1;
+      ctx.rtptime_d =
+          last_of_frame ? interval_ms * TEST_BUF_CLOCK_RATE / 1000 : 0;
+      ctx.rtx = FALSE;
+      ctx.sleep_us = G_USEC_PER_SEC / 1000 * (next_arrival_ms - arrival_ms);
+      g_array_append_val (array, ctx);
+    }
+  }
+}
+
+static guint
+get_estimated_latency (GstHarness * h)
+{
+  GstStructure *s = NULL;
+  guint estimated_latency_ms = 0;
+  g_object_get (h->element, "stats", &s, NULL);
+  fail_unless (gst_structure_get_uint (s, "estimated-latency-ms",
+          &estimated_latency_ms));
+  gst_structure_free (s);
+  return estimated_latency_ms;
+}
+
+/* Sends a stream with one frame every interval_ms, of packets_per_frame
+ * packets that arrive together: 4 s without jitter, then one frame that
+ * arrives 100 ms late, then 10 s without jitter. Returns the latency estimate
+ * at the end, which is how much of the late frame the estimate still
+ * remembers after 10 s. */
+static guint
+estimated_latency_10s_after_late_frame (guint interval_ms,
+    guint packets_per_frame)
+{
+  GstHarness *h = gst_harness_new ("rtpjitterbuffer");
+  GArray *array = g_array_new (FALSE, FALSE, sizeof (BufferArrayCtx));
+  guint late_frame = 4000 / interval_ms;
+  guint num_frames = late_frame + 1 + 10000 / interval_ms;
+  gint *late_ms = g_new0 (gint, num_frames);
+  guint estimated_latency_ms;
+
+  g_object_set (h->element, "latency", 0, NULL);
+  late_ms[late_frame] = 100;
+  buffer_array_append_frames (array, interval_ms, packets_per_frame, 0,
+      late_ms, num_frames);
+  push_buf_array (h, array);
+  estimated_latency_ms = get_estimated_latency (h);
+
+  g_free (late_ms);
+  g_array_unref (array);
+  gst_harness_teardown (h);
+  return estimated_latency_ms;
+}
+
+GST_START_TEST (test_latency_estimation_decay_is_time_based)
+{
+  /* An audio stream (one packet every 20 ms) and a low rate video stream (one
+   * packet every 60 ms) must forget a late packet equally fast. If every
+   * packet counted as one update, after 10 s the video stream would still
+   * remember most of the 100 ms, while audio is down to about a third. */
+  guint audio_ms = estimated_latency_10s_after_late_frame (20, 1);
+  guint video_ms = estimated_latency_10s_after_late_frame (60, 1);
+
+  fail_unless (ABS ((gint) audio_ms - (gint) video_ms) <= 3,
+      "The late packet decayed to %u ms at 20 ms a packet but to %u ms at "
+      "60 ms a packet", audio_ms, video_ms);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_latency_estimation_decay_counts_frames_not_packets)
+{
+  /* A video frame is often split into several packets, an audio frame never.
+   * The packets of one frame tell nothing more about how much time passed
+   * than the first one, so a stream must forget a late frame equally fast
+   * whatever the number of packets per frame. If every packet counted as one
+   * update, a stream of 8 packets per frame would have forgotten the late
+   * frame entirely after 10 s, while a stream of 1 packet per frame would
+   * still remember most of it. */
+  guint one_packet_ms = estimated_latency_10s_after_late_frame (40, 1);
+  guint eight_packets_ms = estimated_latency_10s_after_late_frame (40, 8);
+
+  fail_unless_equals_int (one_packet_ms, eight_packets_ms);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_latency_estimation_covers_whole_frame)
+{
+  /* The packets of a video frame can arrive spread out, here 1 ms apart, so
+   * the last of 8 packets arrives 7 ms after the first. A frame can only be
+   * played out once its last packet is in, so the estimate must cover the
+   * spread even though the later packets do not count as time passing. */
+  GstHarness *h = gst_harness_new ("rtpjitterbuffer");
+  GArray *array = g_array_new (FALSE, FALSE, sizeof (BufferArrayCtx));
+  guint num_frames = 250;       /* 10 s */
+  gint *late_ms = g_new0 (gint, num_frames);
+
+  g_object_set (h->element, "latency", 0, NULL);
+  buffer_array_append_frames (array, 40, 8, 1, late_ms, num_frames);
+  push_buf_array (h, array);
+  validate_estimated_latency (h, 7);
+
+  g_free (late_ms);
+  g_array_unref (array);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+/* How a stream is sent from a late frame on: until until_ms after the late
+ * frame, one frame every interval_ms, of packets_per_frame packets */
+typedef struct
+{
+  guint until_ms;
+  guint interval_ms;
+  guint packets_per_frame;
+} LatencyDecayPhase;
+
+/* The estimate expected at some times after a frame that arrives 200 ms late,
+ * whatever the packet rate of the stream: held for a few seconds, then let go
+ * gradually */
+static const struct
+{
+  guint ms_after_late_frame;
+  guint estimated_latency_ms;
+} latency_decay_expected[] = {
+  {0, 196}, {3000, 196}, {5000, 164}, {7000, 120}, {10000, 69},
+  {15000, 26}, {20000, 9},
+};
+
+/* Pushes the frame sent at time_ms, of packets_per_frame packets that all
+ * arrive late_by_ms after it */
+static void
+push_frame (GstHarness * h, GstClockTime start, guint time_ms,
+    gint late_by_ms, guint packets_per_frame, guint16 * seqnum)
+{
+  GstClockTime dts = start + ((gint) time_ms + late_by_ms) * GST_MSECOND;
+  guint32 rtptime = 10000 * TEST_RTP_TS_DURATION +
+      time_ms * TEST_BUF_CLOCK_RATE / 1000;
+  guint packet;
+
+  for (packet = 0; packet < packets_per_frame; packet++) {
+    fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h,
+            generate_test_buffer_full (dts, (*seqnum)++, rtptime)));
+  }
+}
+
+/* Checks the estimate if latency_decay_expected has a value for
+ * ms_after_late_frame. Returns whether it has. */
+static gboolean
+check_latency_decay (GstHarness * h, guint ms_after_late_frame)
+{
+  guint i;
+  for (i = 0; i < G_N_ELEMENTS (latency_decay_expected); i++) {
+    guint expected_ms = latency_decay_expected[i].estimated_latency_ms;
+    guint estimated_latency_ms;
+
+    if (latency_decay_expected[i].ms_after_late_frame != ms_after_late_frame)
+      continue;
+    estimated_latency_ms = get_estimated_latency (h);
+    /* 1 ms of slack, for pow () rounding differently on some platforms */
+    fail_unless (ABS ((gint) estimated_latency_ms - (gint) expected_ms) <= 1,
+        "%u ms after the late frame the estimate is %u ms, expected %u ms",
+        ms_after_late_frame, estimated_latency_ms, expected_ms);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+/* Sends 4 s of frames on time, at the rate of the first phase, then one frame
+ * 200 ms late, then frames on time as the phases say, and checks the
+ * estimate against latency_decay_expected. The 4 s come first because the
+ * estimator takes the arrival of the first frames as normal: it could not
+ * tell a late first frame from an on-time one. */
+static void
+check_latency_decay_after_late_frame (const LatencyDecayPhase * phases,
+    guint num_phases)
+{
+  GstHarness *h = gst_harness_new ("rtpjitterbuffer");
+  GstClockTime start;
+  guint16 seqnum = 10000;
+  guint time_ms, late_frame_ms, i, num_checked = 0;
+
+  g_object_set (h->element, "latency", 0, NULL);
+  gst_harness_set_src_caps (h, generate_caps ());
+  start = gst_clock_get_time (GST_ELEMENT_CLOCK (h->element));
+
+  for (time_ms = 0; time_ms < 4000; time_ms += phases[0].interval_ms)
+    push_frame (h, start, time_ms, 0, phases[0].packets_per_frame, &seqnum);
+  late_frame_ms = time_ms;
+  push_frame (h, start, late_frame_ms, 200, phases[0].packets_per_frame,
+      &seqnum);
+  num_checked += check_latency_decay (h, 0);
+
+  for (i = 0; i < num_phases; i++) {
+    while (time_ms - late_frame_ms < phases[i].until_ms) {
+      time_ms += phases[i].interval_ms;
+      push_frame (h, start, time_ms, 0, phases[i].packets_per_frame, &seqnum);
+      num_checked += check_latency_decay (h, time_ms - late_frame_ms);
+    }
+  }
+  /* Every phase must end on a frame, or a check would be skipped */
+  fail_unless_equals_int (num_checked, G_N_ELEMENTS (latency_decay_expected));
+
+  gst_harness_teardown (h);
+}
+
+GST_START_TEST (test_latency_estimation_decay_after_very_late_frame)
+{
+  /* A 25 fps video stream of 8 packets per frame, which arrive together. If
+   * every packet counted as one update, the estimate would be down to 49 ms
+   * after 3 s and to 0 ms after 10 s. */
+  const LatencyDecayPhase steady[] = {
+    {20000, 40, 8},
+  };
+
+  check_latency_decay_after_late_frame (steady, G_N_ELEMENTS (steady));
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_latency_estimation_decay_with_changing_packet_rate)
+{
+  /* The packet rate of a stream changes, e.g. with the frame rate, or with
+   * the size of the frames as the bitrate adapts. The estimate must still
+   * let go of a late frame as fast as in a steady stream. If every packet
+   * counted as one update, the estimate would be down to 49 ms after 3 s
+   * and to 0 ms after 10 s. */
+  const LatencyDecayPhase changing[] = {
+    {3000, 40, 8},              /* 25 fps, 200 packets/s */
+    {5000, 20, 1},              /* like audio, 50 packets/s */
+    {7000, 100, 2},             /* 10 fps, 20 packets/s */
+    {10000, 20, 20},            /* 50 fps of large frames, 1000 packets/s */
+    {15000, 50, 4},             /* 20 fps, 80 packets/s */
+    {20000, 40, 8},             /* 25 fps, 200 packets/s */
+  };
+
+  check_latency_decay_after_late_frame (changing, G_N_ELEMENTS (changing));
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_rtcp_non_utf8_cname)
 {
   GstHarness *h = gst_harness_new ("rtpjitterbuffer");
@@ -4422,6 +4698,14 @@ rtpjitterbuffer_suite (void)
   tcase_add_test (tc_chain, test_latency_estimation_with_jitter);
   tcase_add_test (tc_chain, test_latency_estimation_increasing_delay);
   tcase_add_test (tc_chain, test_latency_estimation_reaction_on_outlyer);
+  tcase_add_test (tc_chain, test_latency_estimation_decay_is_time_based);
+  tcase_add_test (tc_chain,
+      test_latency_estimation_decay_counts_frames_not_packets);
+  tcase_add_test (tc_chain, test_latency_estimation_covers_whole_frame);
+  tcase_add_test (tc_chain,
+      test_latency_estimation_decay_after_very_late_frame);
+  tcase_add_test (tc_chain,
+      test_latency_estimation_decay_with_changing_packet_rate);
 
   tcase_add_test (tc_chain, test_rtcp_non_utf8_cname);
 
