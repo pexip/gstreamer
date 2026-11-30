@@ -500,6 +500,9 @@ struct _GstRtpJitterBufferPrivate
   guint64 etimatied_max_jitter_top;
   guint64 etimatied_max_jitter_bottom;
   gfloat dencity_ratio;
+  GstClockTime latency_first_dts;
+  guint latency_packets;
+  gboolean latency_warmed_up;
 
   /* for dropped packet messages */
   GstClockTime last_drop_msg_timestamp;
@@ -1365,6 +1368,9 @@ gst_rtp_jitter_buffer_init (GstRtpJitterBuffer * jitterbuffer)
   priv->etimatied_max_jitter_top = 0;
   priv->etimatied_max_jitter_bottom = 0;
   priv->dencity_ratio = 0.5f;
+  priv->latency_first_dts = GST_CLOCK_TIME_NONE;
+  priv->latency_packets = 0;
+  priv->latency_warmed_up = FALSE;
   priv->estimated_latency_ms = 0;
   priv->last_drop_msg_timestamp = GST_CLOCK_TIME_NONE;
   priv->num_too_late = 0;
@@ -2016,6 +2022,9 @@ gst_rtp_jitter_buffer_flush_stop (GstRtpJitterBuffer * jitterbuffer)
   priv->etimatied_max_jitter_top = 0;
   priv->etimatied_max_jitter_bottom = 0;
   priv->dencity_ratio = 0.5f;
+  priv->latency_first_dts = GST_CLOCK_TIME_NONE;
+  priv->latency_packets = 0;
+  priv->latency_warmed_up = FALSE;
   priv->estimated_latency_ms = 0;
   priv->last_rtptime = -1;
   priv->last_sr_ext_rtptime = -1;
@@ -3085,9 +3094,31 @@ gst_rtp_jitter_buffer_handle_missing_packets (GstRtpJitterBuffer * jitterbuffer,
  * with some non-linear factor. Non-linearity is added to smooth out the temporal
  * fluctuations in "instant_max_jitter".
  * */
+
+/* The rates of the latency estimation were tuned for one packet every
+ * LATENCY_ESTIMATION_STEP (audio). Each update is scaled by the sender time
+ * since the previous packet instead, so that a stream converges and decays as
+ * fast in time whatever its packet rate: per packet, a 15 packets/s video
+ * stream would take three times as long as audio to forget a late packet,
+ * and the packets of one video frame would count as that many steps. */
+#define LATENCY_ESTIMATION_STEP (20 * GST_MSECOND)
+/* A sender that pauses (DTX, a frozen picture) has not shown anything about
+ * the network meanwhile: do not let the pause decay the estimation. */
+#define LATENCY_ESTIMATION_MAX_ELAPSED (500 * GST_MSECOND)
+
+/* The share of diff that moving towards a value by 1/divisor per step makes
+ * up over steps. One step is the original per-packet update, exactly. */
+static inline gint64
+time_scaled_share (gint64 diff, gint divisor, gdouble steps)
+{
+  if (steps == 1.0)
+    return diff / divisor;
+  return (gint64) (diff * (1.0 - pow (1.0 - 1.0 / divisor, steps)));
+}
+
 static inline void
 max_jitter_estimation (guint64 jitter, guint64 * short_estimation,
-    guint64 * long_estimation, gfloat decrease_factor)
+    guint64 * long_estimation, gfloat decrease_factor, gdouble steps)
 {
   const gint fast_decrease_factor = 64;
   const gint slow_decrease_factor = 256;
@@ -3095,13 +3126,14 @@ max_jitter_estimation (guint64 jitter, guint64 * short_estimation,
   if (jitter >= *short_estimation)
     *short_estimation = jitter;
   else {
-    *short_estimation -= ((*short_estimation - jitter) / fast_decrease_factor);
+    *short_estimation -= time_scaled_share (*short_estimation - jitter,
+        fast_decrease_factor, steps);
   }
   diff = *long_estimation - *short_estimation;
   if (diff <= 0)
     *long_estimation = *short_estimation;
   else {
-    guint delta = diff / slow_decrease_factor;
+    guint64 delta = time_scaled_share (diff, slow_decrease_factor, steps);
     gfloat ratio =
         1.f - ((gfloat) (*short_estimation) / (gfloat) (*long_estimation));
     *long_estimation -= delta * pow (ratio, (16.f * decrease_factor));
@@ -3111,12 +3143,22 @@ max_jitter_estimation (guint64 jitter, guint64 * short_estimation,
 /* A restarted sender steps both the clock difference and its own timeline by
  * at least this much. Neither on its own means a restart. */
 #define MAX_CLOCK_DIFF_STEP GST_SECOND
+/* The first packets of a stream often arrive with a stall and a burst, while
+ * the rest of the path is still being set up. The max-jitter estimations
+ * decrease slowly by design, so such a stall would set the latency for tens of
+ * seconds. Forget them once this long after the first packet, and not before
+ * this many packets: the mean needs them to carry over, and a low rate video
+ * stream can still be settling after a second. */
+#define LATENCY_ESTIMATION_WARMUP GST_SECOND
+#define LATENCY_ESTIMATION_WARMUP_PACKETS 50
 static void
 estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
     guint32 rtptime)
 {
   gint64 jitter = 0;
   GstClockTimeDiff clock_diff = 0;
+  GstClockTimeDiff elapsed;
+  gdouble steps;
   guint64 ext_rtptime, sender_time;
   GstRtpJitterBufferPrivate *priv = jitterbuffer->priv;
 
@@ -3138,7 +3180,23 @@ estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
   if (priv->avg_clock_diff == -1) {
     priv->avg_clock_diff = clock_diff;
     priv->latency_last_sender_time = sender_time;
+    priv->latency_first_dts = dts;
+    priv->latency_packets = 1;
     return;
+  }
+  priv->latency_packets++;
+
+  if (!priv->latency_warmed_up &&
+      dts >= priv->latency_first_dts + LATENCY_ESTIMATION_WARMUP &&
+      priv->latency_packets >= LATENCY_ESTIMATION_WARMUP_PACKETS) {
+    GST_DEBUG_OBJECT (jitterbuffer, "warm-up over, forget the estimated "
+        "latency of %u ms", priv->estimated_latency_ms);
+    priv->latency_warmed_up = TRUE;
+    priv->instant_max_jitter_top = 0;
+    priv->instant_max_jitter_bottom = 0;
+    priv->etimatied_max_jitter_top = 0;
+    priv->etimatied_max_jitter_bottom = 0;
+    priv->dencity_ratio = 0.5f;
   }
 
   /* A sender that restarted picks a new random rtptime base. The network did
@@ -3161,13 +3219,24 @@ estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
     priv->avg_clock_diff = clock_diff;
     return;
   }
+
+  /* The later packets of a video frame move the estimations up, but take no
+   * step of their own. A packet whose sender time goes backwards (reordered,
+   * or a timeline that went back without a restart) does not say how much
+   * time passed: it takes one step, as every packet used to. */
+  elapsed = (gint64) sender_time - (gint64) priv->latency_last_sender_time;
+  if (elapsed < 0)
+    steps = 1.0;
+  else
+    steps = (gdouble) MIN (elapsed, LATENCY_ESTIMATION_MAX_ELAPSED) /
+        LATENCY_ESTIMATION_STEP;
   priv->latency_last_sender_time = sender_time;
 
   /* By averaging clock_diff we getting  (Cd + D) + Jm
    * where 'Jm' is mean of the jitter */
   priv->avg_clock_diff -=
-      ((priv->avg_clock_diff - clock_diff) / (gint) MIN (128, MAX (1,
-              priv->jitter_count)));
+      time_scaled_share (priv->avg_clock_diff - clock_diff,
+      (gint) MIN (128, MAX (1, priv->jitter_count)), steps);
 
   /* Jitter is a deviation form the average clock_diff. */
   jitter = clock_diff - priv->avg_clock_diff;
@@ -3177,17 +3246,18 @@ estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
    * but top estimation slower. If it 0.5 both top and bottom has equal decreasing factor. */
   priv->dencity_ratio -=
       ((priv->dencity_ratio - (gfloat) (clock_diff <
-              priv->avg_clock_diff)) / 16.f);
+              priv->avg_clock_diff)) * (1.f - powf (15.f / 16.f,
+              (gfloat) steps)));
   priv->dencity_ratio = MIN (1., MAX (0., priv->dencity_ratio));
 
   /* Update estimations of max jiiter above the jitter mean. */
   max_jitter_estimation (MAX (0, jitter), &priv->instant_max_jitter_top,
-      &priv->etimatied_max_jitter_top, priv->dencity_ratio);
+      &priv->etimatied_max_jitter_top, priv->dencity_ratio, steps);
 
   /* Update estimations of max jiiter below the jitter mean. */
   max_jitter_estimation (ABS (MIN (0, jitter)),
       &priv->instant_max_jitter_bottom, &priv->etimatied_max_jitter_bottom,
-      (1.f - priv->dencity_ratio));
+      (1.f - priv->dencity_ratio), steps);
 
   priv->estimated_latency_ms =
       (priv->etimatied_max_jitter_top +

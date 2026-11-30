@@ -4132,6 +4132,143 @@ GST_START_TEST (test_latency_estimation_reaction_on_outlyer)
 
 GST_END_TEST;
 
+GST_START_TEST (test_latency_estimation_ignores_startup_jitter)
+{
+  GstHarness *h = gst_harness_new ("rtpjitterbuffer");
+  /* Right after the first packets, the stream stalls for 100ms and the
+   * packets held meanwhile arrive in a burst */
+  gint jitter_array_ms[] = { 0, 0, 0, 100, 80, 60, 40, 20, 0 };
+  GArray *array = g_array_new (FALSE, FALSE, sizeof (BufferArrayCtx));
+  GstStructure *s = NULL;
+  guint estimated_latency_ms = 0;
+
+  g_object_set (h->element, "latency", 0, NULL);
+
+  buffer_array_append_sequential_with_jitter (array, jitter_array_ms,
+      G_N_ELEMENTS (jitter_array_ms), 0);
+  /* 2s without jitter */
+  buffer_array_append_sequential (array, 100);
+  push_buf_array (h, array);
+
+  /* Without a warm-up the stall would still count fully here, and for tens
+   * of seconds more. What is left is the stall's share of the mean */
+  g_object_get (h->element, "stats", &s, NULL);
+  fail_unless (gst_structure_get_uint (s, "estimated-latency-ms",
+          &estimated_latency_ms));
+  fail_unless (estimated_latency_ms < 20,
+      "The startup stall still counts: estimated-latency-ms is %u",
+      estimated_latency_ms);
+  gst_structure_free (s);
+
+  g_array_set_size (array, 0);
+  g_array_unref (array);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+/* Like buffer_array_append_sequential_with_jitter(), one packet every
+ * interval_ms instead of every TEST_BUF_MS */
+static void
+buffer_array_append_at_interval (GArray * array, guint interval_ms,
+    gint * jitter_array_ms, guint num_bufs)
+{
+  gint prev_jitter = 0;
+  guint i;
+  for (i = 0; i < num_bufs; i++) {
+    BufferArrayCtx ctx;
+    ctx.seqnum_d = 1;
+    ctx.rtptime_d = interval_ms * TEST_BUF_CLOCK_RATE / 1000;
+    ctx.rtx = FALSE;
+    ctx.sleep_us = G_USEC_PER_SEC / 1000 *
+        ((gint) interval_ms - prev_jitter + jitter_array_ms[i]);
+    g_array_append_val (array, ctx);
+    prev_jitter = jitter_array_ms[i];
+  }
+}
+
+static guint
+get_estimated_latency (GstHarness * h)
+{
+  GstStructure *s = NULL;
+  guint estimated_latency_ms = 0;
+  g_object_get (h->element, "stats", &s, NULL);
+  fail_unless (gst_structure_get_uint (s, "estimated-latency-ms",
+          &estimated_latency_ms));
+  gst_structure_free (s);
+  return estimated_latency_ms;
+}
+
+/* 4s of a stream, one packet 100ms late, and 10s more */
+static guint
+estimated_latency_after_late_packet (guint interval_ms)
+{
+  GstHarness *h = gst_harness_new ("rtpjitterbuffer");
+  GArray *array = g_array_new (FALSE, FALSE, sizeof (BufferArrayCtx));
+  guint num_lead = 4000 / interval_ms;
+  guint num_bufs = num_lead + 1 + 10000 / interval_ms;
+  gint *jitter_array_ms = g_new0 (gint, num_bufs);
+  guint estimated_latency_ms;
+
+  g_object_set (h->element, "latency", 0, NULL);
+  jitter_array_ms[num_lead] = 100;
+  buffer_array_append_at_interval (array, interval_ms, jitter_array_ms,
+      num_bufs);
+  push_buf_array (h, array);
+  estimated_latency_ms = get_estimated_latency (h);
+
+  g_free (jitter_array_ms);
+  g_array_unref (array);
+  gst_harness_teardown (h);
+  return estimated_latency_ms;
+}
+
+GST_START_TEST (test_latency_estimation_decay_is_time_based)
+{
+  /* Audio, and a low rate video stream. Counted per packet, the video stream
+   * would still hold most of the 100ms after 10s, where audio is at a third */
+  guint audio_ms = estimated_latency_after_late_packet (20);
+  guint video_ms = estimated_latency_after_late_packet (60);
+
+  fail_unless (ABS ((gint) audio_ms - (gint) video_ms) <= 3,
+      "The late packet decayed to %u ms at 20ms a packet but to %u ms at 60ms "
+      "a packet", audio_ms, video_ms);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_latency_estimation_warmup_waits_for_low_rate_streams)
+{
+  GstHarness *h = gst_harness_new ("rtpjitterbuffer");
+  GArray *array = g_array_new (FALSE, FALSE, sizeof (BufferArrayCtx));
+  guint num_bufs = 6000 / 60;
+  gint *jitter_array_ms = g_new0 (gint, num_bufs);
+  guint estimated_latency_ms;
+  guint i;
+
+  g_object_set (h->element, "latency", 0, NULL);
+
+  /* A 60ms a packet stream whose first frames each arrive 3ms later than the
+   * one before, while a queue builds up somewhere on the path, until the
+   * delay settles 66ms higher after 1.3s. After a second the mean, of only 17
+   * packets, has not caught up yet */
+  for (i = 0; i < num_bufs; i++)
+    jitter_array_ms[i] = 3 * MIN (i + 1, 22);
+  buffer_array_append_at_interval (array, 60, jitter_array_ms, num_bufs);
+  push_buf_array (h, array);
+
+  estimated_latency_ms = get_estimated_latency (h);
+  fail_unless (estimated_latency_ms < 5,
+      "The settling delay still counts: estimated-latency-ms is %u",
+      estimated_latency_ms);
+
+  g_free (jitter_array_ms);
+  g_array_unref (array);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_rtcp_non_utf8_cname)
 {
   GstHarness *h = gst_harness_new ("rtpjitterbuffer");
@@ -4422,6 +4559,10 @@ rtpjitterbuffer_suite (void)
   tcase_add_test (tc_chain, test_latency_estimation_with_jitter);
   tcase_add_test (tc_chain, test_latency_estimation_increasing_delay);
   tcase_add_test (tc_chain, test_latency_estimation_reaction_on_outlyer);
+  tcase_add_test (tc_chain, test_latency_estimation_ignores_startup_jitter);
+  tcase_add_test (tc_chain, test_latency_estimation_decay_is_time_based);
+  tcase_add_test (tc_chain,
+      test_latency_estimation_warmup_waits_for_low_rate_streams);
 
   tcase_add_test (tc_chain, test_rtcp_non_utf8_cname);
 
