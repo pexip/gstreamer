@@ -503,6 +503,12 @@ struct _GstRtpJitterBufferPrivate
   GstClockTime latency_first_dts;
   guint latency_packets;
   gboolean latency_warmed_up;
+  /* see release_latency_peak() */
+  gboolean latency_peak_armed;
+  gboolean latency_peak_releasing;
+  GstClockTime latency_peak_high_dts;
+  GstClockTime latency_peak_onset_dts;
+  GstClockTime latency_peak_prev_onset_dts;
 
   /* for dropped packet messages */
   GstClockTime last_drop_msg_timestamp;
@@ -1371,6 +1377,11 @@ gst_rtp_jitter_buffer_init (GstRtpJitterBuffer * jitterbuffer)
   priv->latency_first_dts = GST_CLOCK_TIME_NONE;
   priv->latency_packets = 0;
   priv->latency_warmed_up = FALSE;
+  priv->latency_peak_armed = FALSE;
+  priv->latency_peak_releasing = FALSE;
+  priv->latency_peak_high_dts = GST_CLOCK_TIME_NONE;
+  priv->latency_peak_onset_dts = GST_CLOCK_TIME_NONE;
+  priv->latency_peak_prev_onset_dts = GST_CLOCK_TIME_NONE;
   priv->estimated_latency_ms = 0;
   priv->last_drop_msg_timestamp = GST_CLOCK_TIME_NONE;
   priv->num_too_late = 0;
@@ -2025,6 +2036,11 @@ gst_rtp_jitter_buffer_flush_stop (GstRtpJitterBuffer * jitterbuffer)
   priv->latency_first_dts = GST_CLOCK_TIME_NONE;
   priv->latency_packets = 0;
   priv->latency_warmed_up = FALSE;
+  priv->latency_peak_armed = FALSE;
+  priv->latency_peak_releasing = FALSE;
+  priv->latency_peak_high_dts = GST_CLOCK_TIME_NONE;
+  priv->latency_peak_onset_dts = GST_CLOCK_TIME_NONE;
+  priv->latency_peak_prev_onset_dts = GST_CLOCK_TIME_NONE;
   priv->estimated_latency_ms = 0;
   priv->last_rtptime = -1;
   priv->last_sr_ext_rtptime = -1;
@@ -3151,6 +3167,78 @@ max_jitter_estimation (guint64 jitter, guint64 * short_estimation,
  * stream can still be settling after a second. */
 #define LATENCY_ESTIMATION_WARMUP GST_SECOND
 #define LATENCY_ESTIMATION_WARMUP_PACKETS 50
+
+/* A stall of the path holds back every packet and then lets them go in a
+ * burst: one sudden peak of jitter, far above what came before. It counts in
+ * full and at once, like any late packet, but by the time the latency has
+ * followed it the stall is long over, and the slow decrease of the estimation
+ * would keep the latency up for tens of seconds after it. So once nothing
+ * has come near such a peak for LATENCY_PEAK_HOLD, the estimation lets it go
+ * with time constant LATENCY_PEAK_RELEASE. A peak that comes back within
+ * LATENCY_PEAK_MEMORY of the one before is a recurring stall, which the
+ * latency has to cover: it decreases slowly, as any other jitter. */
+#define LATENCY_PEAK_ONSET (40 * GST_MSECOND)
+#define LATENCY_PEAK_ONSET_RATIO 3
+#define LATENCY_PEAK_HOLD (2 * GST_SECOND)
+#define LATENCY_PEAK_RELEASE (500 * GST_MSECOND)
+#define LATENCY_PEAK_MEMORY (30 * GST_SECOND)
+
+/* Called after the max-jitter estimations took @jitter (above the mean) into
+ * account. @top_before is the short estimation above the mean before that. */
+static void
+release_latency_peak (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
+    guint64 jitter, guint64 top_before, gdouble steps)
+{
+  GstRtpJitterBufferPrivate *priv = jitterbuffer->priv;
+  gdouble share;
+
+  if (jitter >= (guint64) LATENCY_PEAK_ONSET &&
+      jitter > LATENCY_PEAK_ONSET_RATIO * top_before) {
+    GST_DEBUG_OBJECT (jitterbuffer, "jitter peak of %" GST_TIME_FORMAT,
+        GST_TIME_ARGS (jitter));
+    priv->latency_peak_prev_onset_dts = priv->latency_peak_onset_dts;
+    priv->latency_peak_onset_dts = dts;
+    priv->latency_peak_armed = TRUE;
+  }
+  if (!priv->latency_peak_armed)
+    return;
+
+  /* Still near the peak, or back where the jitter is: the peak is over once
+   * it has been let go, and slow decrease is for whatever comes next */
+  if (priv->instant_max_jitter_top * 2 >= priv->etimatied_max_jitter_top) {
+    priv->latency_peak_high_dts = dts;
+    if (priv->latency_peak_releasing) {
+      priv->latency_peak_armed = FALSE;
+      priv->latency_peak_releasing = FALSE;
+    }
+    return;
+  }
+
+  if (GST_CLOCK_TIME_IS_VALID (priv->latency_peak_prev_onset_dts) &&
+      dts < priv->latency_peak_prev_onset_dts + LATENCY_PEAK_MEMORY)
+    return;
+  if (!GST_CLOCK_TIME_IS_VALID (priv->latency_peak_high_dts) ||
+      dts < priv->latency_peak_high_dts + LATENCY_PEAK_HOLD)
+    return;
+
+  if (!priv->latency_peak_releasing) {
+    GST_DEBUG_OBJECT (jitterbuffer, "lone jitter peak, let go of the "
+        "estimated latency of %u ms", priv->estimated_latency_ms);
+    priv->latency_peak_releasing = TRUE;
+  }
+
+  /* The burst also moved the mean, which the packets after it see as jitter
+   * below it: that side goes with the peak */
+  share = 1.0 - exp (-steps * LATENCY_ESTIMATION_STEP /
+      (gdouble) LATENCY_PEAK_RELEASE);
+  priv->etimatied_max_jitter_top -= (guint64)
+      ((priv->etimatied_max_jitter_top - priv->instant_max_jitter_top) * share);
+  if (priv->etimatied_max_jitter_bottom > priv->instant_max_jitter_bottom)
+    priv->etimatied_max_jitter_bottom -= (guint64)
+        ((priv->etimatied_max_jitter_bottom -
+            priv->instant_max_jitter_bottom) * share);
+}
+
 static void
 estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
     guint32 rtptime)
@@ -3159,7 +3247,7 @@ estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
   GstClockTimeDiff clock_diff = 0;
   GstClockTimeDiff elapsed;
   gdouble steps;
-  guint64 ext_rtptime, sender_time;
+  guint64 ext_rtptime, sender_time, top_before;
   GstRtpJitterBufferPrivate *priv = jitterbuffer->priv;
 
   if (G_UNLIKELY (dts == GST_CLOCK_TIME_NONE) || priv->clock_rate <= 0)
@@ -3197,6 +3285,10 @@ estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
     priv->etimatied_max_jitter_top = 0;
     priv->etimatied_max_jitter_bottom = 0;
     priv->dencity_ratio = 0.5f;
+    priv->latency_peak_armed = FALSE;
+    priv->latency_peak_releasing = FALSE;
+    priv->latency_peak_onset_dts = GST_CLOCK_TIME_NONE;
+    priv->latency_peak_prev_onset_dts = GST_CLOCK_TIME_NONE;
   }
 
   /* A sender that restarted picks a new random rtptime base. The network did
@@ -3250,6 +3342,8 @@ estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
               (gfloat) steps)));
   priv->dencity_ratio = MIN (1., MAX (0., priv->dencity_ratio));
 
+  top_before = priv->instant_max_jitter_top;
+
   /* Update estimations of max jiiter above the jitter mean. */
   max_jitter_estimation (MAX (0, jitter), &priv->instant_max_jitter_top,
       &priv->etimatied_max_jitter_top, priv->dencity_ratio, steps);
@@ -3258,6 +3352,8 @@ estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
   max_jitter_estimation (ABS (MIN (0, jitter)),
       &priv->instant_max_jitter_bottom, &priv->etimatied_max_jitter_bottom,
       (1.f - priv->dencity_ratio), steps);
+
+  release_latency_peak (jitterbuffer, dts, MAX (0, jitter), top_before, steps);
 
   priv->estimated_latency_ms =
       (priv->etimatied_max_jitter_top +
