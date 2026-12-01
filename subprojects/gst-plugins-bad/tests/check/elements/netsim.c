@@ -97,8 +97,8 @@ netsim_property_changer (gpointer data)
   guint i = 0;
 
   while (g_atomic_int_get (&ctx->running)) {
-    gint kbps = (i % 3 == 0) ? -1 : 100 * (1 + i % 10);
-    gint bucket = (i % 4 == 0) ? -1 : 1 + i % 20;
+    gint kbps = (i % 3 == 0) ? -1 : (gint) (100 * (1 + i % 10));
+    gint bucket = (i % 4 == 0) ? -1 : (gint) (1 + i % 20);
 
     g_object_set (ctx->netsim,
         "max-kbps", kbps,
@@ -154,6 +154,58 @@ GST_START_TEST (netsim_change_properties_while_streaming)
 
 GST_END_TEST;
 
+/* A throttle holds back every buffer until it ends and then lets them go in a
+ * burst, in the order they came in, also with allow-reordering (the default).
+ * The buffers arrive at different points of a millisecond, which is what
+ * scrambled them when the throttle delay was rounded to milliseconds. */
+GST_START_TEST (netsim_throttle_keeps_order)
+{
+  GstHarness *h = gst_harness_new_parse ("netsim throttle-frequency=1 "
+      "throttle-delay=500");
+  const guint num_held = 20;
+  GstBuffer *buf;
+
+  gst_harness_set_src_caps_str (h, "mycaps");
+
+  /* The first buffer starts the clock of the throttle: it holds back what
+   * arrives from 500 ms to 1 s. This one goes through at once. */
+  buf = gst_harness_create_buffer (h, 100);
+  GST_BUFFER_OFFSET (buf) = 0;
+  fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h, buf));
+  fail_unless (gst_harness_crank_single_clock_wait (h));
+  buf = gst_harness_pull (h);
+  fail_unless_equals_uint64 (0, GST_BUFFER_OFFSET (buf));
+  gst_buffer_unref (buf);
+
+  for (guint i = 1; i <= num_held; i++) {
+    /* 10 ms apart, each at another point of its millisecond */
+    GstClockTime t = 500 * GST_MSECOND + i * 10 * GST_MSECOND +
+        ((i * 37) % 100) * 10 * GST_USECOND;
+    gst_harness_set_time (h, t);
+    buf = gst_harness_create_buffer (h, 100);
+    GST_BUFFER_OFFSET (buf) = i;
+    fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h, buf));
+  }
+  fail_unless_equals_int (0, gst_harness_buffers_in_queue (h));
+
+  /* netsim waits on the clock for each buffer it sends */
+  for (guint i = 1; i <= num_held; i++)
+    fail_unless (gst_harness_crank_single_clock_wait (h));
+  /* and sends them all when the throttle ends */
+  fail_unless_equals_uint64 (GST_SECOND,
+      gst_clock_get_time (GST_ELEMENT_CLOCK (h->element)));
+
+  for (guint i = 1; i <= num_held; i++) {
+    buf = gst_harness_pull (h);
+    fail_unless_equals_uint64 (i, GST_BUFFER_OFFSET (buf));
+    gst_buffer_unref (buf);
+  }
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 static Suite *
 netsim_suite (void)
 {
@@ -165,6 +217,7 @@ netsim_suite (void)
   tcase_add_test (tc_chain, netsim_stress_delayed);
   tcase_add_test (tc_chain, netsim_max_buffer_size);
   tcase_add_test (tc_chain, netsim_change_properties_while_streaming);
+  tcase_add_test (tc_chain, netsim_throttle_keeps_order);
 
   return s;
 }
