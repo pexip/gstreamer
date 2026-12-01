@@ -154,6 +154,148 @@ GST_START_TEST (netsim_change_properties_while_streaming)
 
 GST_END_TEST;
 
+/* A throttle holds back every buffer until it ends and then lets them go in a
+ * burst, in the order they came in, also with allow-reordering (the default).
+ * The buffers arrive at different points of a millisecond, which is what
+ * scrambled them when the throttle delay was rounded to milliseconds. */
+GST_START_TEST (netsim_throttle_keeps_order)
+{
+  GstHarness *h = gst_harness_new_parse ("netsim throttle-frequency=1 "
+      "throttle-delay=500");
+  const guint num_held = 20;
+  GstBuffer *buf;
+
+  gst_harness_set_src_caps_str (h, "mycaps");
+
+  /* The first buffer starts the clock of the throttle: it holds back what
+   * arrives from 500 ms to 1 s. This one goes through at once. */
+  buf = gst_harness_create_buffer (h, 100);
+  GST_BUFFER_OFFSET (buf) = 0;
+  fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h, buf));
+  fail_unless (gst_harness_crank_single_clock_wait (h));
+  buf = gst_harness_pull (h);
+  fail_unless_equals_uint64 (0, GST_BUFFER_OFFSET (buf));
+  gst_buffer_unref (buf);
+
+  for (guint i = 1; i <= num_held; i++) {
+    /* 10 ms apart, each at another point of its millisecond */
+    GstClockTime t = 500 * GST_MSECOND + i * 10 * GST_MSECOND +
+        ((i * 37) % 100) * 10 * GST_USECOND;
+    gst_harness_set_time (h, t);
+    buf = gst_harness_create_buffer (h, 100);
+    GST_BUFFER_OFFSET (buf) = i;
+    fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h, buf));
+  }
+  fail_unless_equals_int (0, gst_harness_buffers_in_queue (h));
+
+  /* netsim waits on the clock for each buffer it sends */
+  for (guint i = 1; i <= num_held; i++)
+    fail_unless (gst_harness_crank_single_clock_wait (h));
+  /* and sends them all when the throttle ends */
+  fail_unless_equals_uint64 (GST_SECOND,
+      gst_clock_get_time (GST_ELEMENT_CLOCK (h->element)));
+
+  for (guint i = 1; i <= num_held; i++) {
+    buf = gst_harness_pull (h);
+    fail_unless_equals_uint64 (i, GST_BUFFER_OFFSET (buf));
+    gst_buffer_unref (buf);
+  }
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+/* Push two buffers 1 ms apart, the first delayed by @first_delay_ms and the
+ * second by 10 ms, and check which one netsim sends first. The sending
+ * thread is already waiting for the first buffer when the second arrives. */
+static void
+check_order_of_two_delayed_buffers (gboolean allow_reordering,
+    gint first_delay_ms, guint64 expected_first)
+{
+  GstHarness *h = gst_harness_new ("netsim");
+  GstBuffer *buf;
+
+  g_object_set (h->element, "delay-probability", 1.0,
+      "allow-reordering", allow_reordering,
+      "min-delay", first_delay_ms, "max-delay", first_delay_ms, NULL);
+  gst_harness_set_src_caps_str (h, "mycaps");
+
+  buf = gst_harness_create_buffer (h, 100);
+  GST_BUFFER_OFFSET (buf) = 0;
+  fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h, buf));
+  fail_unless (gst_harness_wait_for_clock_id_waits (h, 1, 60));
+
+  g_object_set (h->element, "min-delay", 10, "max-delay", 10, NULL);
+  gst_harness_set_time (h, GST_MSECOND);
+  buf = gst_harness_create_buffer (h, 100);
+  GST_BUFFER_OFFSET (buf) = 1;
+  fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h, buf));
+
+  /* netsim waits on the clock for each buffer it sends */
+  fail_unless (gst_harness_crank_single_clock_wait (h));
+  fail_unless (gst_harness_crank_single_clock_wait (h));
+
+  buf = gst_harness_pull (h);
+  fail_unless_equals_uint64 (expected_first, GST_BUFFER_OFFSET (buf));
+  gst_buffer_unref (buf);
+  buf = gst_harness_pull (h);
+  fail_unless_equals_uint64 (1 - expected_first, GST_BUFFER_OFFSET (buf));
+  gst_buffer_unref (buf);
+
+  gst_harness_teardown (h);
+}
+
+/* With allow-reordering (the default) a buffer that is due earlier is sent
+ * earlier, also when it arrived later. Without it, buffers keep their order
+ * and a buffer due earlier waits for the ones before it. */
+GST_START_TEST (netsim_reorders_by_due_time)
+{
+  check_order_of_two_delayed_buffers (TRUE, 100, 1);
+  check_order_of_two_delayed_buffers (FALSE, 100, 0);
+
+  /* Due times more than 2^31 ns (about 2.1 s) apart: their difference
+   * does not fit in the gint the queue is sorted by */
+  check_order_of_two_delayed_buffers (TRUE, 3000, 1);
+  check_order_of_two_delayed_buffers (FALSE, 3000, 0);
+}
+
+GST_END_TEST;
+
+/* Buffers due at the same time leave in the order they came in, also with
+ * allow-reordering: reordering comes from different delays only. */
+GST_START_TEST (netsim_keeps_order_of_buffers_due_together)
+{
+  GstHarness *h = gst_harness_new ("netsim");
+  const guint num_bufs = 5;
+  GstBuffer *buf;
+
+  g_object_set (h->element, "delay-probability", 1.0,
+      "min-delay", 10, "max-delay", 10, NULL);
+  gst_harness_set_src_caps_str (h, "mycaps");
+
+  for (guint i = 0; i < num_bufs; i++) {
+    buf = gst_harness_create_buffer (h, 100);
+    GST_BUFFER_OFFSET (buf) = i;
+    fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h, buf));
+  }
+
+  for (guint i = 0; i < num_bufs; i++)
+    fail_unless (gst_harness_crank_single_clock_wait (h));
+  fail_unless_equals_uint64 (10 * GST_MSECOND,
+      gst_clock_get_time (GST_ELEMENT_CLOCK (h->element)));
+
+  for (guint i = 0; i < num_bufs; i++) {
+    buf = gst_harness_pull (h);
+    fail_unless_equals_uint64 (i, GST_BUFFER_OFFSET (buf));
+    gst_buffer_unref (buf);
+  }
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 static Suite *
 netsim_suite (void)
 {
@@ -165,6 +307,9 @@ netsim_suite (void)
   tcase_add_test (tc_chain, netsim_stress_delayed);
   tcase_add_test (tc_chain, netsim_max_buffer_size);
   tcase_add_test (tc_chain, netsim_change_properties_while_streaming);
+  tcase_add_test (tc_chain, netsim_throttle_keeps_order);
+  tcase_add_test (tc_chain, netsim_reorders_by_due_time);
+  tcase_add_test (tc_chain, netsim_keeps_order_of_buffers_due_together);
 
   return s;
 }
