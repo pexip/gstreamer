@@ -1828,7 +1828,8 @@ set_headers (GstBuffer ** buffer, guint idx, gpointer user_data)
 
     /* XXX: do we need to add to any existing extension data instead of
      * overwriting everything? */
-    gst_rtp_buffer_set_extension_data (&rtp, bit_pattern, wordlen);
+    if (!gst_rtp_buffer_set_extension_data (&rtp, bit_pattern, wordlen))
+      goto extension_failed;
     gst_rtp_buffer_get_extension_data (&rtp, NULL, (gpointer) & hdrext.data,
         &wordlen);
 
@@ -1869,6 +1870,13 @@ unsupported_flags:
     GST_OBJECT_UNLOCK (data->payload);
     gst_rtp_buffer_unmap (&rtp);
     GST_ERROR ("Cannot add rtp header extensions with mixed header types");
+    return FALSE;
+  }
+extension_failed:
+  {
+    GST_OBJECT_UNLOCK (data->payload);
+    gst_rtp_buffer_unmap (&rtp);
+    GST_ERROR ("Failed to add rtp header extension to buffer %p", *buffer);
     return FALSE;
   }
 }

@@ -390,7 +390,7 @@ gst_rtp_buffer_map (GstBuffer * buffer, GstMapFlags flags, GstRTPBuffer * rtp)
     extlen += 4;
 
     /* all extension bytes must be in this block */
-    if (G_UNLIKELY (rtp->map[1].size < extlen))
+    if (G_UNLIKELY (rtp->map[1].size < skip + extlen))
       goto wrong_length;
 
     rtp->size[1] = extlen;
@@ -785,42 +785,271 @@ gst_rtp_buffer_map_payload (GstRTPBuffer * rtp)
   return TRUE;
 }
 
-/* ensure header, payload and padding are in separate buffers */
+/* Copies @src_len bytes of extension data from @src to @dest, truncated or
+ * zero-filled to @dest_len bytes. */
 static void
-ensure_buffers (GstRTPBuffer * rtp)
+copy_extension_data (guint8 * dest, gsize dest_len, const guint8 * src,
+    gsize src_len)
 {
-  guint i, pos;
-  gboolean changed = FALSE;
+  gsize len = MIN (src_len, dest_len);
 
-  /* make sure payload is mapped */
-  gst_rtp_buffer_map_payload (rtp);
+  if (len > 0)
+    memcpy (dest, src, len);
+  if (dest_len > len)
+    memset (dest + len, 0, dest_len - len);
+}
 
-  for (i = 0, pos = 0; i < 4; i++) {
-    if (rtp->size[i]) {
-      gsize offset = (guint8 *) rtp->data[i] - rtp->map[i].data;
+static GstMemory *
+new_extension_memory (const guint8 * src, gsize src_len, gsize size)
+{
+  GstMemory *mem;
+  GstMapInfo map;
 
-      if (offset != 0 || rtp->map[i].size != rtp->size[i]) {
-        GstMemory *mem;
+  mem = gst_allocator_alloc (NULL, size, NULL);
+  gst_memory_map (mem, &map, GST_MAP_WRITE);
+  copy_extension_data (map.data, size, src, src_len);
+  gst_memory_unmap (mem, &map);
 
-        /* make copy */
-        mem = gst_memory_copy (rtp->map[i].memory, offset, rtp->size[i]);
+  return mem;
+}
 
-        /* insert new memory */
-        gst_buffer_insert_memory (rtp->buffer, pos, mem);
+/* Updates the payload pointer and size after the header or extension memory
+ * changed. Like gst_rtp_buffer_map(), the payload of a buffer with multiple
+ * memories is left unmapped: it may span several memories, and
+ * gst_rtp_buffer_get_payload() maps it on demand. */
+static void
+update_payload (GstRTPBuffer * rtp)
+{
+  gsize hlen = rtp->size[0] + rtp->size[1];
 
-        changed = TRUE;
-      }
-      pos++;
+  /* mapped by gst_rtp_buffer_get_payload(), its memory was not changed */
+  if (rtp->map[2].memory != NULL)
+    return;
+
+  rtp->size[2] = gst_buffer_get_size (rtp->buffer) - hlen - rtp->size[3];
+  if (gst_buffer_n_memory (rtp->buffer) == 1)
+    rtp->data[2] = rtp->map[0].data + hlen;
+  else
+    rtp->data[2] = NULL;
+}
+
+/* Maps the header, extension and padding of @rtp again after its memory was
+ * restructured. The padding is only mapped for reading, so that its memory,
+ * which may now be a read-only share, is never copied. */
+static gboolean
+remap_buffers (GstRTPBuffer * rtp, GstMapFlags flags, gsize hlen,
+    gsize extlen, gsize padlen, gboolean map_padding)
+{
+  GstBuffer *buffer = rtp->buffer;
+  guint idx, length;
+  gsize skip;
+
+  if (!gst_buffer_map_range (buffer, 0, 1, &rtp->map[0], flags))
+    return FALSE;
+  rtp->data[0] = rtp->map[0].data;
+  rtp->size[0] = hlen;
+
+  rtp->data[1] = NULL;
+  rtp->size[1] = extlen;
+  if (extlen > 0) {
+    if (!gst_buffer_find_memory (buffer, hlen, extlen, &idx, &length, &skip)
+        || length != 1
+        || !gst_buffer_map_range (buffer, idx, 1, &rtp->map[1], flags))
+      return FALSE;
+    rtp->data[1] = rtp->map[1].data + skip;
+  }
+
+  rtp->data[3] = NULL;
+  rtp->size[3] = padlen;
+  if (map_padding) {
+    GstMemory *mem;
+
+    if (!gst_buffer_find_memory (buffer, gst_buffer_get_size (buffer) - 1, 1,
+            &idx, &length, &skip))
+      return FALSE;
+    mem = gst_buffer_peek_memory (buffer, idx);
+    if (!gst_memory_map (mem, &rtp->map[3], GST_MAP_READ))
+      return FALSE;
+    gst_memory_ref (mem);
+    rtp->data[3] = rtp->map[3].data + skip + 1 - padlen;
+  }
+
+  update_payload (rtp);
+
+  return TRUE;
+}
+
+/* Inserts, resizes, replaces or removes the extension memory of @rtp, whose
+ * header and extension are each in their own memory already. */
+static gboolean
+resize_extension_memory (GstRTPBuffer * rtp, gsize extlen)
+{
+  GstBuffer *buffer = rtp->buffer;
+  gsize old_extlen = rtp->size[1];
+  GstMemory *mem = NULL;
+
+  if (old_extlen > 0)
+    mem = gst_buffer_peek_memory (buffer, 1);
+
+  if (extlen > 0 && extlen < old_extlen && gst_memory_is_writable (mem)
+      && !GST_MEMORY_IS_READONLY (mem)) {
+    /* shrink in place */
+    gst_memory_ref (mem);
+    gst_buffer_unmap (buffer, &rtp->map[1]);
+    gst_memory_resize (mem, 0, extlen);
+  } else if (extlen > 0) {
+    mem = new_extension_memory (rtp->data[1], old_extlen, extlen);
+    if (old_extlen > 0) {
+      gst_buffer_unmap (buffer, &rtp->map[1]);
+      gst_buffer_replace_memory (buffer, 1, gst_memory_ref (mem));
+    } else {
+      gst_buffer_insert_memory (buffer, 1, gst_memory_ref (mem));
     }
+  } else {
+    gst_buffer_unmap (buffer, &rtp->map[1]);
+    gst_buffer_remove_memory (buffer, 1);
+    mem = NULL;
   }
 
-  if (changed) {
-    GstBuffer *buf = rtp->buffer;
-
-    gst_rtp_buffer_unmap (rtp);
-    gst_buffer_remove_memory_range (buf, pos, -1);
-    gst_rtp_buffer_map (buf, GST_MAP_READWRITE, rtp);
+  rtp->data[1] = NULL;
+  rtp->size[1] = extlen;
+  if (mem == NULL) {
+    rtp->map[1].memory = NULL;
+  } else if (gst_memory_map (mem, &rtp->map[1], rtp->map[0].flags)) {
+    /* the map keeps our reference to mem */
+    rtp->data[1] = rtp->map[1].data;
+  } else {
+    gst_memory_unref (mem);
+    return FALSE;
   }
+
+  update_payload (rtp);
+
+  return TRUE;
+}
+
+/* Copies the header to new memory, followed by the extension in its own
+ * memory. Memory holding the header or extension is removed, but when the
+ * first byte after the extension is in such memory, the rest of that memory
+ * is kept as a share, or as a copy if it can't be shared. Memory holding only
+ * payload or padding is never copied, merged, replaced or mapped writable. */
+static gboolean
+rebuild_header_memory (GstRTPBuffer * rtp, gsize extlen)
+{
+  GstBuffer *buffer = rtp->buffer;
+  GstMapFlags flags = rtp->map[0].flags;
+  gsize hlen = rtp->size[0];
+  gsize old_extlen = rtp->size[1];
+  gsize padlen = rtp->size[3];
+  gboolean map_padding = rtp->map[3].memory != NULL;
+  gsize offset = hlen + old_extlen;
+  guint n_mem = gst_buffer_n_memory (buffer);
+  guint max_mem = gst_buffer_get_max_memory ();
+  guint idx = n_mem, length, n_remove, n_tail, i;
+  gsize skip = 0, tail_size = 0;
+  gboolean separate_ext;
+  GstMemory *hmem, *extmem = NULL, *tail = NULL;
+  GstMapInfo map;
+
+  if (offset < gst_buffer_get_size (buffer) &&
+      !gst_buffer_find_memory (buffer, offset, 1, &idx, &length, &skip))
+    return FALSE;
+
+  n_tail = skip > 0 ? 1 : 0;
+  n_remove = idx + n_tail;
+
+  /* adding memory to a full buffer merges all of its memory: put the
+   * extension in the header memory when there is no room for it and, as a
+   * last resort, copy the tail there too */
+  separate_ext = extlen > 0 && n_mem - n_remove + 2 + n_tail <= max_mem;
+  if (!separate_ext && n_mem - n_remove + 1 + n_tail > max_mem)
+    tail_size = gst_buffer_peek_memory (buffer, idx)->size - skip;
+
+  hmem = gst_allocator_alloc (NULL,
+      hlen + (separate_ext ? 0 : extlen) + tail_size, NULL);
+  gst_memory_map (hmem, &map, GST_MAP_WRITE);
+  memcpy (map.data, rtp->data[0], hlen);
+  if (separate_ext)
+    extmem = new_extension_memory (rtp->data[1], old_extlen, extlen);
+  else
+    copy_extension_data (map.data + hlen, extlen, rtp->data[1], old_extlen);
+
+  /* memory mapped for writing can't be shared */
+  for (i = 0; i < G_N_ELEMENTS (rtp->map); i++) {
+    if (rtp->map[i].memory != NULL) {
+      gst_buffer_unmap (buffer, &rtp->map[i]);
+      rtp->map[i].memory = NULL;
+    }
+    rtp->data[i] = NULL;
+  }
+
+  if (tail_size > 0) {
+    if (gst_buffer_extract (buffer, offset, map.data + hlen + extlen,
+            tail_size) != tail_size)
+      goto tail_failed;
+  } else if (n_tail > 0) {
+    GstMemory *mem = gst_buffer_peek_memory (buffer, idx);
+
+    if (!GST_MEMORY_IS_NO_SHARE (mem))
+      tail = gst_memory_share (mem, skip, -1);
+    if (tail == NULL)
+      tail = gst_memory_copy (mem, skip, -1);
+    if (tail == NULL)
+      goto tail_failed;
+  }
+  gst_memory_unmap (hmem, &map);
+
+  gst_buffer_remove_memory_range (buffer, 0, n_remove);
+  i = 0;
+  gst_buffer_insert_memory (buffer, i++, hmem);
+  if (extmem)
+    gst_buffer_insert_memory (buffer, i++, extmem);
+  if (tail)
+    gst_buffer_insert_memory (buffer, i++, tail);
+
+  return remap_buffers (rtp, flags | GST_MAP_READWRITE, hlen, extlen, padlen,
+      map_padding);
+
+tail_failed:
+  {
+    GST_WARNING ("failed to share or copy the memory after the extension");
+    gst_memory_unmap (hmem, &map);
+    gst_memory_unref (hmem);
+    if (extmem)
+      gst_memory_unref (extmem);
+    remap_buffers (rtp, flags, hlen, old_extlen, padlen, map_padding);
+    return FALSE;
+  }
+}
+
+/* Gives @rtp an extension of @extlen bytes, including the 4 byte extension
+ * header, or removes it when @extlen is 0. Existing extension bytes are kept,
+ * up to @extlen, and new ones are zeroed. The header and the extension end up
+ * in their own memories; memory holding payload or padding is never copied,
+ * merged, replaced or mapped writable. */
+static gboolean
+ensure_buffers (GstRTPBuffer * rtp, gsize extlen)
+{
+  GstBuffer *buffer = rtp->buffer;
+  gsize hlen = rtp->size[0];
+  gsize old_extlen = rtp->size[1];
+  guint n_mem = gst_buffer_n_memory (buffer);
+  gboolean separate;
+
+  separate = gst_buffer_peek_memory (buffer, 0)->size == hlen &&
+      (old_extlen == 0 || (n_mem > 1 &&
+          gst_buffer_peek_memory (buffer, 1)->size == old_extlen));
+
+  if (separate && extlen == old_extlen)
+    return TRUE;
+
+  g_return_val_if_fail (gst_buffer_is_writable (buffer), FALSE);
+
+  if (separate && (rtp->map[0].flags & GST_MAP_WRITE) &&
+      (old_extlen > 0 || n_mem < gst_buffer_get_max_memory ()))
+    return resize_extension_memory (rtp, extlen);
+
+  return rebuild_header_memory (rtp, extlen);
 }
 
 /**
@@ -836,65 +1065,21 @@ ensure_buffers (GstRTPBuffer * rtp)
  *
  * Will also shorten the extension data from 1.20.
  *
+ * Only the memory holding the RTP header and the extension is changed: other
+ * memory, holding the payload or padding, is never copied, merged, replaced
+ * or mapped for writing.
+ *
  * Returns: True if done.
  */
 gboolean
 gst_rtp_buffer_set_extension_data (GstRTPBuffer * rtp, guint16 bits,
     guint16 length)
 {
-  guint32 min_size = 0;
   guint8 *data;
-  GstMemory *mem = NULL;
-
-  ensure_buffers (rtp);
 
   /* this is the size of the extension data we need */
-  min_size = 4 + length * sizeof (guint32);
-
-  /* we should allocate and map the extension data */
-  if (rtp->data[1] == NULL || min_size > rtp->size[1]) {
-    GstMapInfo map;
-
-    /* we don't have (enough) extension data, make some */
-    mem = gst_allocator_alloc (NULL, min_size, NULL);
-
-    if (rtp->data[1]) {
-      /* copy old data & initialize the remainder of the new buffer */
-      gst_memory_map (mem, &map, GST_MAP_WRITE);
-      memcpy (map.data, rtp->data[1], rtp->size[1]);
-      if (min_size > rtp->size[1]) {
-        memset (map.data + rtp->size[1], 0, min_size - rtp->size[1]);
-      }
-      gst_memory_unmap (mem, &map);
-
-      /* unmap old */
-      gst_buffer_unmap (rtp->buffer, &rtp->map[1]);
-      gst_buffer_replace_memory (rtp->buffer, 1, mem);
-    } else {
-      /* don't leak data from uninitialized memory via the padding */
-      gst_memory_map (mem, &map, GST_MAP_WRITE);
-      memset (map.data, 0, map.size);
-      gst_memory_unmap (mem, &map);
-
-      /* we didn't have extension data, add */
-      gst_buffer_insert_memory (rtp->buffer, 1, mem);
-    }
-
-    /* map new */
-    gst_memory_map (mem, &rtp->map[1], GST_MAP_READWRITE);
-    gst_memory_ref (mem);
-    rtp->data[1] = rtp->map[1].data;
-    rtp->size[1] = rtp->map[1].size;
-  } else if (min_size < rtp->size[1]) {
-    GstMemory *mem = rtp->map[1].memory;
-
-    gst_memory_ref (mem);
-    gst_buffer_unmap (rtp->buffer, &rtp->map[1]);
-    gst_memory_resize (mem, 0, min_size);
-    gst_memory_map (mem, &rtp->map[1], GST_MAP_READWRITE);
-    rtp->data[1] = rtp->map[1].data;
-    rtp->size[1] = rtp->map[1].size;
-  }
+  if (!ensure_buffers (rtp, 4 + length * sizeof (guint32)))
+    return FALSE;
 
   /* now we can set the extension bit */
   data = rtp->data[0];
@@ -918,6 +1103,10 @@ gst_rtp_buffer_set_extension_data (GstRTPBuffer * rtp, guint16 bits,
  * The RTP buffer must be mapped READWRITE only once and the underlying
  * GstBuffer must be writable.
  *
+ * Only the memory holding the RTP header and the extension is changed: other
+ * memory, holding the payload or padding, is never copied, merged, replaced
+ * or mapped for writing.
+ *
  * Since: 1.20
  */
 void
@@ -926,16 +1115,8 @@ gst_rtp_buffer_remove_extension_data (GstRTPBuffer * rtp)
   g_return_if_fail (gst_buffer_is_writable (rtp->buffer));
   g_return_if_fail (rtp->map[0].flags & GST_MAP_WRITE);
 
-  if (rtp->data[1] != NULL) {
-    GstBuffer *buf = rtp->buffer;
-
-    ensure_buffers (rtp);
-
+  if (rtp->data[1] != NULL && ensure_buffers (rtp, 0))
     GST_RTP_HEADER_EXTENSION (rtp->data[0]) = FALSE;
-    gst_rtp_buffer_unmap (rtp);
-    gst_buffer_remove_memory (buf, 1);
-    gst_rtp_buffer_map (buf, GST_MAP_READWRITE, rtp);
-  }
 }
 
 /**
@@ -1653,7 +1834,8 @@ gst_rtp_buffer_add_extension_onebyte_header (GstRTPBuffer * rtp, guint8 id,
   wordlen_new = extlen / 4 + ((extlen % 4) ? 1 : 0);
   wordlen_new = MAX (wordlen_new, wordlen);
 
-  gst_rtp_buffer_set_extension_data (rtp, 0xBEDE, wordlen_new);
+  if (!gst_rtp_buffer_set_extension_data (rtp, 0xBEDE, wordlen_new))
+    return FALSE;
   gst_rtp_buffer_get_extension_data (rtp, &bits, (gpointer) & pdata, &wordlen);
 
   pdata += offset;
@@ -1753,8 +1935,9 @@ gst_rtp_buffer_add_extension_twobytes_header (GstRTPBuffer * rtp,
   /* calculate amount of words */
   wordlen = extlen / 4 + ((extlen % 4) ? 1 : 0);
 
-  gst_rtp_buffer_set_extension_data (rtp, (0x100 << 4) | (appbits & 0x0F),
-      wordlen);
+  if (!gst_rtp_buffer_set_extension_data (rtp, (0x100 << 4) | (appbits & 0x0F),
+          wordlen))
+    return FALSE;
   gst_rtp_buffer_get_extension_data (rtp, &bits, (gpointer) & pdata, &wordlen);
 
   pdata += offset;
