@@ -2666,6 +2666,597 @@ GST_START_TEST (test_rtp_buffer_roi_meta_as_ext_hdr)
 
 GST_END_TEST;
 
+/* Payloaders put the RTP header, sometimes followed by a payload descriptor,
+ * in the first memory and add the payload memory, which can be read-only or
+ * shared with other packets. Changing the header extension must never copy,
+ * merge, replace or map for writing the memory holding the payload. */
+
+#define PAYLOAD_SIZE 64
+
+typedef enum
+{
+  PAYLOAD_READONLY,
+  PAYLOAD_SHARED,
+  PAYLOAD_REFERENCED,
+  N_PAYLOAD_KINDS
+} PayloadKind;
+
+typedef enum
+{
+  EXT_NONE,
+  EXT_SEPARATE,
+  EXT_IN_HEADER,
+  N_EXT_LAYOUTS
+} ExtLayout;
+
+typedef enum
+{
+  EXT_OP_SET,
+  EXT_OP_REMOVE,
+  EXT_OP_ONEBYTE,
+  EXT_OP_TWOBYTES,
+  N_EXT_OPS
+} ExtOp;
+
+static const guint8 old_ext_data[] = { 0x55, 0x66 };
+static const guint8 ext1_data[] = { 0x11, 0x12, 0x13 };
+static const guint8 ext2_data[] = { 0x21, 0x22, 0x23, 0x24, 0x25 };
+static const guint8 descriptor[] = { 0x90, 0x80 };
+
+static void
+fill_payload (guint8 * data, gsize size)
+{
+  gsize i;
+
+  for (i = 0; i < size; i++)
+    data[i] = 0xa0 + i;
+}
+
+static gboolean
+payload_is_intact (const guint8 * data, gsize size)
+{
+  gsize i;
+
+  for (i = 0; i < size; i++) {
+    if (data[i] != (guint8) (0xa0 + i))
+      return FALSE;
+  }
+  return TRUE;
+}
+
+static void
+check_payload_memory (GstMemory * mem)
+{
+  GstMapInfo map;
+
+  fail_unless (gst_memory_map (mem, &map, GST_MAP_READ));
+  fail_unless_equals_int (map.size, PAYLOAD_SIZE);
+  fail_unless (payload_is_intact (map.data, map.size));
+  gst_memory_unmap (mem, &map);
+}
+
+static void
+check_buffer_payload (GstBuffer * buf, gsize offset, gsize size)
+{
+  guint8 *data = g_malloc (size);
+
+  fail_unless_equals_int (gst_buffer_extract (buf, offset, data, size), size);
+  fail_unless (payload_is_intact (data, size));
+  g_free (data);
+}
+
+/* Checks that @mem is a share of @size bytes at @offset in @parent */
+static void
+check_share (GstMemory * mem, GstMemory * parent, gsize offset, gsize size)
+{
+  gsize mem_offset, parent_offset;
+
+  fail_unless (mem->parent == parent);
+  fail_unless_equals_int (gst_memory_get_sizes (mem, &mem_offset, NULL), size);
+  gst_memory_get_sizes (parent, &parent_offset, NULL);
+  fail_unless_equals_int (mem_offset, parent_offset + offset);
+}
+
+static void
+check_extension_element (GstRTPBuffer * rtp, gboolean twobytes, guint8 id,
+    const guint8 * expected, guint expected_size)
+{
+  gpointer data;
+  guint size;
+  guint8 appbits;
+
+  if (twobytes)
+    fail_unless (gst_rtp_buffer_get_extension_twobytes_header (rtp, &appbits,
+            id, 0, &data, &size));
+  else
+    fail_unless (gst_rtp_buffer_get_extension_onebyte_header (rtp, id, 0,
+            &data, &size));
+  fail_unless_equals_int (size, expected_size);
+  fail_unless_equals_int (memcmp (data, expected, size), 0);
+}
+
+/* Returns payload memory that can't be written to without a copy. For
+ * PAYLOAD_REFERENCED, @holder is set to another buffer holding it. */
+static GstMemory *
+create_payload_memory (PayloadKind kind, GstBuffer ** holder)
+{
+  GstMemory *mem = NULL, *parent;
+  GstMapInfo map;
+  guint8 *data;
+
+  *holder = NULL;
+
+  switch (kind) {
+    case PAYLOAD_READONLY:
+      data = g_malloc (PAYLOAD_SIZE);
+      fill_payload (data, PAYLOAD_SIZE);
+      mem = gst_memory_new_wrapped (GST_MEMORY_FLAG_READONLY, data,
+          PAYLOAD_SIZE, 0, PAYLOAD_SIZE, data, g_free);
+      break;
+    case PAYLOAD_SHARED:
+      parent = gst_allocator_alloc (NULL, 4 + PAYLOAD_SIZE + 4, NULL);
+      fail_unless (gst_memory_map (parent, &map, GST_MAP_WRITE));
+      fill_payload (map.data + 4, PAYLOAD_SIZE);
+      gst_memory_unmap (parent, &map);
+      mem = gst_memory_share (parent, 4, PAYLOAD_SIZE);
+      gst_memory_unref (parent);
+      break;
+    case PAYLOAD_REFERENCED:
+      mem = gst_allocator_alloc (NULL, PAYLOAD_SIZE, NULL);
+      fail_unless (gst_memory_map (mem, &map, GST_MAP_WRITE));
+      fill_payload (map.data, PAYLOAD_SIZE);
+      gst_memory_unmap (mem, &map);
+      *holder = gst_buffer_new ();
+      gst_buffer_append_memory (*holder, gst_memory_ref (mem));
+      break;
+    default:
+      g_assert_not_reached ();
+  }
+
+  return mem;
+}
+
+/* Creates an RTP packet without extension, with an extension in its own
+ * memory or with an extension in the header memory, followed by @payload */
+static GstBuffer *
+create_rtp_packet (GstMemory * payload, ExtLayout layout, gboolean twobytes)
+{
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstBuffer *buf;
+
+  buf = gst_rtp_buffer_new_allocate (0, 0, 0);
+
+  if (layout != EXT_NONE) {
+    fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READWRITE, &rtp));
+    if (twobytes)
+      fail_unless (gst_rtp_buffer_add_extension_twobytes_header (&rtp, 0, 5,
+              old_ext_data, sizeof (old_ext_data)));
+    else
+      fail_unless (gst_rtp_buffer_add_extension_onebyte_header (&rtp, 5,
+              old_ext_data, sizeof (old_ext_data)));
+    gst_rtp_buffer_unmap (&rtp);
+    fail_unless_equals_int (gst_buffer_n_memory (buf), 2);
+  }
+
+  if (layout == EXT_IN_HEADER) {
+    GstMemory *mem = gst_buffer_get_all_memory (buf);
+
+    gst_buffer_remove_all_memory (buf);
+    gst_buffer_append_memory (buf, mem);
+  }
+
+  if (payload)
+    gst_buffer_append_memory (buf, gst_memory_ref (payload));
+
+  return buf;
+}
+
+/* Creates an RTP packet with a single memory, returned in @mem, holding the
+ * header, optionally an extension, the descriptor and @payload_size bytes of
+ * payload */
+static GstBuffer *
+create_single_memory_rtp_packet (gboolean with_ext, gsize payload_size,
+    GstMemory ** mem)
+{
+  GstBuffer *buf;
+  GstMemory *payload;
+  GstMapInfo map;
+
+  payload = gst_allocator_alloc (NULL, sizeof (descriptor) + payload_size,
+      NULL);
+  fail_unless (gst_memory_map (payload, &map, GST_MAP_WRITE));
+  memcpy (map.data, descriptor, sizeof (descriptor));
+  fill_payload (map.data + sizeof (descriptor), payload_size);
+  gst_memory_unmap (payload, &map);
+
+  buf = create_rtp_packet (payload, with_ext ? EXT_SEPARATE : EXT_NONE, FALSE);
+  gst_memory_unref (payload);
+
+  *mem = gst_buffer_get_all_memory (buf);
+  gst_buffer_remove_all_memory (buf);
+  gst_buffer_append_memory (buf, gst_memory_ref (*mem));
+
+  return buf;
+}
+
+GST_START_TEST (test_rtp_buffer_extension_keeps_payload_memory)
+{
+  ExtOp op = __i__ / (N_PAYLOAD_KINDS * N_EXT_LAYOUTS);
+  PayloadKind kind = (__i__ / N_EXT_LAYOUTS) % N_PAYLOAD_KINDS;
+  ExtLayout layout = __i__ % N_EXT_LAYOUTS;
+  gboolean twobytes = op == EXT_OP_TWOBYTES;
+  static const guint8 set_ext_bytes[] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  static const guint8 set_ext_result[12] = { 1, 2, 3, 4 };
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstBuffer *buf, *holder;
+  GstMemory *payload;
+  GstMapInfo map;
+  gpointer data;
+  guint16 bits;
+  guint wordlen;
+
+  GST_INFO ("operation %d, payload kind %d, extension layout %d", op, kind,
+      layout);
+
+  payload = create_payload_memory (kind, &holder);
+  buf = create_rtp_packet (payload, layout, twobytes);
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READWRITE, &rtp));
+  switch (op) {
+    case EXT_OP_SET:
+      /* grow, shrink and grow again */
+      fail_unless (gst_rtp_buffer_set_extension_data (&rtp, 0xabcd, 2));
+      fail_unless (gst_rtp_buffer_get_extension_data (&rtp, &bits, &data,
+              &wordlen));
+      memcpy (data, set_ext_bytes, sizeof (set_ext_bytes));
+      fail_unless (gst_rtp_buffer_set_extension_data (&rtp, 0xabcd, 1));
+      fail_unless (gst_rtp_buffer_set_extension_data (&rtp, 0xabcd, 3));
+      break;
+    case EXT_OP_REMOVE:
+      gst_rtp_buffer_remove_extension_data (&rtp);
+      break;
+    case EXT_OP_ONEBYTE:
+      fail_unless (gst_rtp_buffer_add_extension_onebyte_header (&rtp, 1,
+              ext1_data, sizeof (ext1_data)));
+      fail_unless (gst_rtp_buffer_add_extension_onebyte_header (&rtp, 2,
+              ext2_data, sizeof (ext2_data)));
+      break;
+    case EXT_OP_TWOBYTES:
+      fail_unless (gst_rtp_buffer_add_extension_twobytes_header (&rtp, 0, 1,
+              ext1_data, sizeof (ext1_data)));
+      fail_unless (gst_rtp_buffer_add_extension_twobytes_header (&rtp, 0, 2,
+              ext2_data, sizeof (ext2_data)));
+      break;
+    default:
+      g_assert_not_reached ();
+  }
+
+  /* the header and the extension are in their own memories, followed by the
+   * same payload memory */
+  fail_unless_equals_int (gst_buffer_n_memory (buf),
+      op == EXT_OP_REMOVE ? 2 : 3);
+  fail_unless (gst_buffer_peek_memory (buf, 0)->size == RTP_HEADER_LEN);
+  fail_unless (gst_buffer_peek_memory (buf,
+          gst_buffer_n_memory (buf) - 1) == payload);
+  fail_unless_equals_int (gst_rtp_buffer_get_payload_len (&rtp), PAYLOAD_SIZE);
+  gst_rtp_buffer_unmap (&rtp);
+
+  check_payload_memory (payload);
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+  switch (op) {
+    case EXT_OP_SET:
+      fail_unless (gst_rtp_buffer_get_extension_data (&rtp, &bits, &data,
+              &wordlen));
+      fail_unless_equals_int (bits, 0xabcd);
+      fail_unless_equals_int (wordlen, 3);
+      fail_unless_equals_int (memcmp (data, set_ext_result,
+              sizeof (set_ext_result)), 0);
+      break;
+    case EXT_OP_REMOVE:
+      fail_if (gst_rtp_buffer_get_extension (&rtp));
+      fail_unless_equals_int (gst_rtp_buffer_get_header_len (&rtp),
+          RTP_HEADER_LEN);
+      break;
+    default:
+      check_extension_element (&rtp, twobytes, 1, ext1_data,
+          sizeof (ext1_data));
+      check_extension_element (&rtp, twobytes, 2, ext2_data,
+          sizeof (ext2_data));
+      if (layout != EXT_NONE)
+        check_extension_element (&rtp, twobytes, 5, old_ext_data,
+            sizeof (old_ext_data));
+      break;
+  }
+  fail_unless_equals_int (gst_rtp_buffer_get_payload_len (&rtp), PAYLOAD_SIZE);
+  fail_unless (gst_memory_map (payload, &map, GST_MAP_READ));
+  fail_unless (gst_rtp_buffer_get_payload (&rtp) == map.data);
+  gst_memory_unmap (payload, &map);
+  gst_rtp_buffer_unmap (&rtp);
+  fail_unless (gst_buffer_peek_memory (buf,
+          gst_buffer_n_memory (buf) - 1) == payload);
+
+  gst_buffer_unref (buf);
+  if (holder)
+    gst_buffer_unref (holder);
+  gst_memory_unref (payload);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtp_buffer_extension_shares_payload_in_header_memory)
+{
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstMemory *mem, *tail;
+  GstBuffer *buf;
+  GstMapInfo map;
+
+  buf = create_single_memory_rtp_packet (FALSE, PAYLOAD_SIZE, &mem);
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READWRITE, &rtp));
+  fail_unless (gst_rtp_buffer_add_extension_onebyte_header (&rtp, 1,
+          ext1_data, sizeof (ext1_data)));
+
+  /* only the header was copied, the rest of the memory is shared */
+  fail_unless_equals_int (gst_buffer_n_memory (buf), 3);
+  fail_unless_equals_int (gst_buffer_peek_memory (buf, 0)->size,
+      RTP_HEADER_LEN);
+  fail_unless_equals_int (gst_buffer_peek_memory (buf, 1)->size, 8);
+  tail = gst_buffer_peek_memory (buf, 2);
+  check_share (tail, mem, RTP_HEADER_LEN, sizeof (descriptor) + PAYLOAD_SIZE);
+  fail_unless_equals_int (gst_rtp_buffer_get_payload_len (&rtp),
+      sizeof (descriptor) + PAYLOAD_SIZE);
+
+  /* removing and adding the extension again keeps the share */
+  gst_rtp_buffer_remove_extension_data (&rtp);
+  fail_unless_equals_int (gst_buffer_n_memory (buf), 2);
+  fail_unless (gst_buffer_peek_memory (buf, 1) == tail);
+  fail_unless (gst_rtp_buffer_add_extension_onebyte_header (&rtp, 1,
+          ext1_data, sizeof (ext1_data)));
+  fail_unless_equals_int (gst_buffer_n_memory (buf), 3);
+  fail_unless (gst_buffer_peek_memory (buf, 2) == tail);
+  gst_rtp_buffer_unmap (&rtp);
+
+  fail_unless_equals_int (gst_buffer_memcmp (buf, RTP_HEADER_LEN + 8,
+          descriptor, sizeof (descriptor)), 0);
+  check_buffer_payload (buf, RTP_HEADER_LEN + 8 + sizeof (descriptor),
+      PAYLOAD_SIZE);
+
+  /* the payload is read from the original memory */
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+  check_extension_element (&rtp, FALSE, 1, ext1_data, sizeof (ext1_data));
+  fail_unless (gst_memory_map (mem, &map, GST_MAP_READ));
+  fail_unless (gst_rtp_buffer_get_payload (&rtp) == map.data + RTP_HEADER_LEN);
+  gst_memory_unmap (mem, &map);
+  gst_rtp_buffer_unmap (&rtp);
+  fail_unless (gst_buffer_peek_memory (buf, 2) == tail);
+
+  gst_buffer_unref (buf);
+  gst_memory_unref (mem);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtp_buffer_extension_shares_descriptor_in_header_memory)
+{
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstBuffer *buf, *holder;
+  GstMemory *mem, *payload;
+
+  /* the header and the descriptor in one memory, followed by the payload */
+  buf = create_single_memory_rtp_packet (FALSE, 0, &mem);
+  payload = create_payload_memory (PAYLOAD_READONLY, &holder);
+  gst_buffer_append_memory (buf, gst_memory_ref (payload));
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READWRITE, &rtp));
+  fail_unless (gst_rtp_buffer_add_extension_onebyte_header (&rtp, 1,
+          ext1_data, sizeof (ext1_data)));
+  fail_unless_equals_int (gst_rtp_buffer_get_payload_len (&rtp),
+      sizeof (descriptor) + PAYLOAD_SIZE);
+  gst_rtp_buffer_unmap (&rtp);
+
+  fail_unless_equals_int (gst_buffer_n_memory (buf), 4);
+  fail_unless_equals_int (gst_buffer_peek_memory (buf, 0)->size,
+      RTP_HEADER_LEN);
+  fail_unless_equals_int (gst_buffer_peek_memory (buf, 1)->size, 8);
+  check_share (gst_buffer_peek_memory (buf, 2), mem, RTP_HEADER_LEN,
+      sizeof (descriptor));
+  fail_unless (gst_buffer_peek_memory (buf, 3) == payload);
+  check_payload_memory (payload);
+  fail_unless_equals_int (gst_buffer_memcmp (buf, RTP_HEADER_LEN + 8,
+          descriptor, sizeof (descriptor)), 0);
+
+  gst_buffer_unref (buf);
+  gst_memory_unref (payload);
+  gst_memory_unref (mem);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtp_buffer_extension_copies_no_share_header_memory)
+{
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  gsize size = RTP_HEADER_LEN + sizeof (descriptor) + PAYLOAD_SIZE;
+  GstMemory *mem, *tail;
+  GstBuffer *buf;
+  guint8 *data;
+
+  data = g_malloc0 (size);
+  data[0] = GST_RTP_VERSION << 6;
+  memcpy (data + RTP_HEADER_LEN, descriptor, sizeof (descriptor));
+  fill_payload (data + RTP_HEADER_LEN + sizeof (descriptor), PAYLOAD_SIZE);
+  mem = gst_memory_new_wrapped (GST_MEMORY_FLAG_NO_SHARE, data, size, 0, size,
+      data, g_free);
+  buf = gst_buffer_new ();
+  gst_buffer_append_memory (buf, gst_memory_ref (mem));
+
+  /* the rest of the memory can't be shared, so it is copied */
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READWRITE, &rtp));
+  fail_unless (gst_rtp_buffer_add_extension_onebyte_header (&rtp, 1,
+          ext1_data, sizeof (ext1_data)));
+  gst_rtp_buffer_unmap (&rtp);
+
+  fail_unless_equals_int (gst_buffer_n_memory (buf), 3);
+  tail = gst_buffer_peek_memory (buf, 2);
+  fail_unless (tail != mem);
+  fail_unless (tail->parent == NULL);
+  fail_unless_equals_int (tail->size, sizeof (descriptor) + PAYLOAD_SIZE);
+  fail_unless_equals_int (gst_buffer_memcmp (buf, RTP_HEADER_LEN + 8,
+          descriptor, sizeof (descriptor)), 0);
+  check_buffer_payload (buf, RTP_HEADER_LEN + 8 + sizeof (descriptor),
+      PAYLOAD_SIZE);
+
+  gst_buffer_unref (buf);
+  gst_memory_unref (mem);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtp_buffer_remove_extension_shares_payload)
+{
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstBuffer *buf;
+  GstMemory *mem;
+
+  /* the header, the extension, the descriptor and the payload in one memory */
+  buf = create_single_memory_rtp_packet (TRUE, PAYLOAD_SIZE, &mem);
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READWRITE, &rtp));
+  gst_rtp_buffer_remove_extension_data (&rtp);
+  fail_if (gst_rtp_buffer_get_extension (&rtp));
+  fail_unless_equals_int (gst_rtp_buffer_get_payload_len (&rtp),
+      sizeof (descriptor) + PAYLOAD_SIZE);
+  gst_rtp_buffer_unmap (&rtp);
+
+  fail_unless_equals_int (gst_buffer_n_memory (buf), 2);
+  fail_unless_equals_int (gst_buffer_peek_memory (buf, 0)->size,
+      RTP_HEADER_LEN);
+  check_share (gst_buffer_peek_memory (buf, 1), mem, RTP_HEADER_LEN + 8,
+      sizeof (descriptor) + PAYLOAD_SIZE);
+  fail_unless_equals_int (gst_buffer_memcmp (buf, RTP_HEADER_LEN, descriptor,
+          sizeof (descriptor)), 0);
+  check_buffer_payload (buf, RTP_HEADER_LEN + sizeof (descriptor),
+      PAYLOAD_SIZE);
+
+  gst_buffer_unref (buf);
+  gst_memory_unref (mem);
+}
+
+GST_END_TEST;
+
+static void
+check_full_rtp_packet (GstRTPBuffer * rtp, GstMemory ** payloads,
+    guint n_payloads, gsize desc_len, gsize extlen)
+{
+  GstBuffer *buf = rtp->buffer;
+  guint i;
+
+  fail_unless_equals_int (gst_buffer_n_memory (buf), 1 + n_payloads);
+  for (i = 0; i < n_payloads; i++)
+    fail_unless (gst_buffer_peek_memory (buf, 1 + i) == payloads[i]);
+  fail_unless_equals_int (gst_rtp_buffer_get_header_len (rtp),
+      RTP_HEADER_LEN + extlen);
+  fail_unless_equals_int (gst_rtp_buffer_get_payload_len (rtp),
+      desc_len + n_payloads * PAYLOAD_SIZE);
+  fail_unless_equals_int (gst_buffer_memcmp (buf, RTP_HEADER_LEN + extlen,
+          descriptor, desc_len), 0);
+}
+
+/* Adding memory to a buffer with the maximum number of memories merges all of
+ * them, so the extension goes in the header memory instead */
+GST_START_TEST (test_rtp_buffer_extension_full_buffer)
+{
+  gsize desc_len = __i__ ? sizeof (descriptor) : 0;
+  guint n_payloads = gst_buffer_get_max_memory () - 1;
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstMemory **payloads, *mem = NULL;
+  GstBuffer *buf, *holder;
+  guint i;
+
+  if (desc_len > 0)
+    buf = create_single_memory_rtp_packet (FALSE, 0, &mem);
+  else
+    buf = create_rtp_packet (NULL, EXT_NONE, FALSE);
+
+  payloads = g_new (GstMemory *, n_payloads);
+  for (i = 0; i < n_payloads; i++) {
+    payloads[i] = create_payload_memory (PAYLOAD_READONLY, &holder);
+    gst_buffer_append_memory (buf, gst_memory_ref (payloads[i]));
+  }
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READWRITE, &rtp));
+  fail_unless (gst_rtp_buffer_add_extension_onebyte_header (&rtp, 1,
+          ext1_data, sizeof (ext1_data)));
+  check_full_rtp_packet (&rtp, payloads, n_payloads, desc_len, 8);
+  fail_unless (gst_rtp_buffer_add_extension_onebyte_header (&rtp, 2,
+          ext2_data, sizeof (ext2_data)));
+  check_full_rtp_packet (&rtp, payloads, n_payloads, desc_len, 16);
+  check_extension_element (&rtp, FALSE, 1, ext1_data, sizeof (ext1_data));
+  check_extension_element (&rtp, FALSE, 2, ext2_data, sizeof (ext2_data));
+  gst_rtp_buffer_remove_extension_data (&rtp);
+  check_full_rtp_packet (&rtp, payloads, n_payloads, desc_len, 0);
+  fail_if (gst_rtp_buffer_get_extension (&rtp));
+  gst_rtp_buffer_unmap (&rtp);
+
+  for (i = 0; i < n_payloads; i++) {
+    check_payload_memory (payloads[i]);
+    gst_memory_unref (payloads[i]);
+  }
+  g_free (payloads);
+  gst_buffer_unref (buf);
+  if (mem)
+    gst_memory_unref (mem);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtp_buffer_extension_keeps_padding)
+{
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstBuffer *buf;
+  GstMemory *mem;
+  GstMapInfo map;
+  guint8 pad_len;
+
+  /* the header, the payload and 4 bytes of padding in one memory */
+  buf = gst_rtp_buffer_new_allocate (PAYLOAD_SIZE, 4, 0);
+  mem = gst_buffer_get_all_memory (buf);
+  gst_buffer_remove_all_memory (buf);
+  gst_buffer_append_memory (buf, gst_memory_ref (mem));
+  fail_unless (gst_memory_map (mem, &map, GST_MAP_WRITE));
+  fill_payload (map.data + RTP_HEADER_LEN, PAYLOAD_SIZE);
+  gst_memory_unmap (mem, &map);
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READWRITE, &rtp));
+  fail_unless (gst_rtp_buffer_add_extension_onebyte_header (&rtp, 1,
+          ext1_data, sizeof (ext1_data)));
+  fail_unless (gst_rtp_buffer_get_padding (&rtp));
+  fail_unless_equals_int (gst_rtp_buffer_get_payload_len (&rtp), PAYLOAD_SIZE);
+  gst_rtp_buffer_unmap (&rtp);
+
+  /* the payload and the padding are shared */
+  fail_unless_equals_int (gst_buffer_n_memory (buf), 3);
+  check_share (gst_buffer_peek_memory (buf, 2), mem, RTP_HEADER_LEN,
+      PAYLOAD_SIZE + 4);
+  fail_unless_equals_int (gst_buffer_extract (buf,
+          gst_buffer_get_size (buf) - 1, &pad_len, 1), 1);
+  fail_unless_equals_int (pad_len, 4);
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+  fail_unless (gst_rtp_buffer_get_padding (&rtp));
+  fail_unless_equals_int (gst_rtp_buffer_get_payload_len (&rtp), PAYLOAD_SIZE);
+  fail_unless (gst_memory_map (mem, &map, GST_MAP_READ));
+  fail_unless (gst_rtp_buffer_get_payload (&rtp) == map.data + RTP_HEADER_LEN);
+  fail_unless (payload_is_intact (map.data + RTP_HEADER_LEN, PAYLOAD_SIZE));
+  gst_memory_unmap (mem, &map);
+  gst_rtp_buffer_unmap (&rtp);
+
+  gst_buffer_unref (buf);
+  gst_memory_unref (mem);
+}
+
+GST_END_TEST;
+
 static Suite *
 rtp_suite (void)
 {
@@ -2734,6 +3325,18 @@ rtp_suite (void)
   tcase_add_test (tc_chain, test_rtp_buffer_set_extension_data_shrink_data);
 
   tcase_add_test (tc_chain, test_rtp_buffer_roi_meta_as_ext_hdr);
+
+  tcase_add_loop_test (tc_chain, test_rtp_buffer_extension_keeps_payload_memory,
+      0, N_EXT_OPS * N_PAYLOAD_KINDS * N_EXT_LAYOUTS);
+  tcase_add_test (tc_chain,
+      test_rtp_buffer_extension_shares_payload_in_header_memory);
+  tcase_add_test (tc_chain,
+      test_rtp_buffer_extension_shares_descriptor_in_header_memory);
+  tcase_add_test (tc_chain,
+      test_rtp_buffer_extension_copies_no_share_header_memory);
+  tcase_add_test (tc_chain, test_rtp_buffer_remove_extension_shares_payload);
+  tcase_add_loop_test (tc_chain, test_rtp_buffer_extension_full_buffer, 0, 2);
+  tcase_add_test (tc_chain, test_rtp_buffer_extension_keeps_padding);
 
   return s;
 }
