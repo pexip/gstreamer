@@ -4199,7 +4199,9 @@ get_estimated_latency (GstHarness * h)
   return estimated_latency_ms;
 }
 
-/* 4s of a stream, one packet 100ms late, and 10s more */
+/* 4s of a stream, one packet 30ms late, and 10s more. 30ms is not a
+ * stall that is let go (see test_latency_estimation_releases_lone_stall):
+ * it decreases as any jitter does */
 static guint
 estimated_latency_after_late_packet (guint interval_ms)
 {
@@ -4211,7 +4213,7 @@ estimated_latency_after_late_packet (guint interval_ms)
   guint estimated_latency_ms;
 
   g_object_set (h->element, "latency", 0, NULL);
-  jitter_array_ms[num_lead] = 100;
+  jitter_array_ms[num_lead] = 30;
   buffer_array_append_at_interval (array, interval_ms, jitter_array_ms,
       num_bufs);
   push_buf_array (h, array);
@@ -4226,7 +4228,7 @@ estimated_latency_after_late_packet (guint interval_ms)
 GST_START_TEST (test_latency_estimation_decay_is_time_based)
 {
   /* Audio, and a low rate video stream. Counted per packet, the video stream
-   * would still hold most of the 100ms after 10s, where audio is at a third */
+   * would still hold most of the 30ms after 10s, where audio is at a third */
   guint audio_ms = estimated_latency_after_late_packet (20);
   guint video_ms = estimated_latency_after_late_packet (60);
 
@@ -4265,6 +4267,73 @@ GST_START_TEST (test_latency_estimation_warmup_waits_for_low_rate_streams)
   g_free (jitter_array_ms);
   g_array_unref (array);
   gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+/* @num_stalls stalls of every packet for 250ms, at @stalls_ms after the start
+ * of a 20ms a packet stream: what is sent meanwhile arrives in a burst at the
+ * end of the stall. Returns the estimate at @end_ms. One push, so that the
+ * arrival times run on from the stalls to the end. */
+static guint
+estimated_latency_after_stalls (const guint * stalls_ms, guint num_stalls,
+    guint end_ms)
+{
+  GstHarness *h = gst_harness_new ("rtpjitterbuffer");
+  GArray *array = g_array_new (FALSE, FALSE, sizeof (BufferArrayCtx));
+  guint num_bufs = end_ms / TEST_BUF_MS;
+  gint *jitter_array_ms = g_new0 (gint, num_bufs);
+  guint estimated_latency_ms;
+  guint i, s;
+
+  g_object_set (h->element, "latency", 0, NULL);
+  for (s = 0; s < num_stalls; s++) {
+    for (i = 0; i < num_bufs; i++) {
+      guint sent_ms = i * TEST_BUF_MS;
+      if (sent_ms >= stalls_ms[s] && sent_ms < stalls_ms[s] + 250)
+        jitter_array_ms[i] = stalls_ms[s] + 250 - sent_ms;
+    }
+  }
+  buffer_array_append_at_interval (array, TEST_BUF_MS, jitter_array_ms,
+      num_bufs);
+  push_buf_array (h, array);
+  estimated_latency_ms = get_estimated_latency (h);
+
+  g_free (jitter_array_ms);
+  g_array_unref (array);
+  gst_harness_teardown (h);
+  return estimated_latency_ms;
+}
+
+GST_START_TEST (test_latency_estimation_releases_lone_stall)
+{
+  guint stall_ms[] = { 3000 };
+  guint held_ms, released_ms;
+
+  /* The stall counts in full, and stays while it might come back */
+  held_ms = estimated_latency_after_stalls (stall_ms, 1, 3250 + 1000);
+  fail_unless (held_ms > 200,
+      "The stall did not count: estimated-latency-ms is %u", held_ms);
+
+  /* Then it goes in seconds rather than in tens of seconds. What is left is
+   * the stall's share of the mean */
+  released_ms = estimated_latency_after_stalls (stall_ms, 1, 3250 + 5000);
+  fail_unless (released_ms < 30,
+      "The lone stall still counts: estimated-latency-ms is %u", released_ms);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_latency_estimation_holds_recurring_stall)
+{
+  /* A stall that comes back within 30s is one the latency has to cover */
+  guint stall_ms[] = { 3000, 13000 };
+  guint estimated_latency_ms =
+      estimated_latency_after_stalls (stall_ms, 2, 13250 + 5000);
+
+  fail_unless (estimated_latency_ms > 150,
+      "The recurring stall was let go: estimated-latency-ms is %u",
+      estimated_latency_ms);
 }
 
 GST_END_TEST;
@@ -4563,6 +4632,8 @@ rtpjitterbuffer_suite (void)
   tcase_add_test (tc_chain, test_latency_estimation_decay_is_time_based);
   tcase_add_test (tc_chain,
       test_latency_estimation_warmup_waits_for_low_rate_streams);
+  tcase_add_test (tc_chain, test_latency_estimation_releases_lone_stall);
+  tcase_add_test (tc_chain, test_latency_estimation_holds_recurring_stall);
 
   tcase_add_test (tc_chain, test_rtcp_non_utf8_cname);
 
