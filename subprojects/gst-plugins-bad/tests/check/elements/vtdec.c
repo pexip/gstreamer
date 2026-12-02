@@ -361,6 +361,10 @@ GST_START_TEST (test_vtdec_stop_during_resolution_change)
     push_frames (src, caps_hi, bl_hi, G_MAXUINT, &pts);
     wait_for_flag (&sync, &sync.saw_hi_frame, "decoded 640x360 frame");
 
+    g_mutex_lock (&sync.lock);
+    sync.saw_lo_caps = FALSE;
+    g_mutex_unlock (&sync.lock);
+
     push_frames (src, caps_lo, bl_lo, 4, &pts);
     wait_for_flag (&sync, &sync.saw_lo_caps, "320x180 caps on vtdec");
 
