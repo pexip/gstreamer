@@ -45,6 +45,7 @@ struct _GstVP9Enc
 {
   GstVPXEnc base_vpx_encoder;
 
+  /* Guarded by props_lock of GstVPXEnc */
   guint tile_columns;
   guint tile_rows;
   gboolean row_mt;
