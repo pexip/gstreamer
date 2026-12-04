@@ -48,7 +48,7 @@ typedef struct
 } VpxEncProbe;
 
 static GstBusSyncReply
-vpxenc_probe_bus_handler (GstBus * bus, GstMessage * message,
+vpxenc_probe_bus_handler (G_GNUC_UNUSED GstBus * bus, GstMessage * message,
     gpointer user_data)
 {
   VpxEncProbe *p = user_data;
