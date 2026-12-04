@@ -62,6 +62,9 @@ vpxenc_probe_bus_handler (GstBus * bus, GstMessage * message,
     g_mutex_unlock (&p->lock);
   }
 
+  /* The handler owns the message when it drops it */
+  gst_message_unref (message);
+
   return GST_BUS_DROP;
 }
 
