@@ -216,6 +216,13 @@ _gl_mem_create (GstGLMemoryPBO * gl_mem, GError ** error)
 
     gst_object_unref (buf_allocator);
 
+    if (!gl_mem->pbo) {
+      gst_gl_allocation_params_free ((GstGLAllocationParams *) params);
+      g_set_error (error, GST_GL_CONTEXT_ERROR, GST_GL_CONTEXT_ERROR_FAILED,
+          "Failed to allocate pbo memory");
+      return FALSE;
+    }
+
     /* if we are wrapping an existing data pointer, and glbuffer is using
      * GL_EXT/ARB_buffer_storage or OpenGL 4.4 then we need to copy into the GL
      * provided data pointer.
@@ -229,7 +236,11 @@ _gl_mem_create (GstGLMemoryPBO * gl_mem, GError ** error)
       if (!gst_memory_map ((GstMemory *) gl_mem->pbo, &pbo_map,
               GST_MAP_READWRITE)) {
         gst_gl_allocation_params_free ((GstGLAllocationParams *) params);
+        gst_memory_unref (GST_MEMORY_CAST (gl_mem->pbo));
+        gl_mem->pbo = NULL;
         GST_CAT_WARNING (GST_CAT_GL_MEMORY, "Failed to map pbo memory");
+        g_set_error (error, GST_GL_CONTEXT_ERROR, GST_GL_CONTEXT_ERROR_FAILED,
+            "Failed to map pbo memory");
         return FALSE;
       }
 
