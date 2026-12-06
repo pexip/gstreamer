@@ -528,7 +528,7 @@ GST_START_TEST (test_rtxsend_unsent_requests_are_summarised)
   /* the first one is reported at once, the others are only counted */
   fail_unless_equals_int (count_logs (logs, "WARNING: "), 1);
   fail_unless_equals_int (count_logs (logs,
-          "WARNING: 1 requests since the last warning"), 1);
+          "WARNING: 1 request since the last warning"), 1);
   fail_unless_equals_int (count_logs (logs,
           "(#65531..#65531, ssrc: 12D687, rtx queue: #65521..#65530)"), 1);
 #endif

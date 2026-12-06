@@ -945,12 +945,12 @@ gst_rtp_rtx_send_report_unsent (GstRtpRtxSend * rtx, SSRCRtxData * data)
   if (ssrc_rtx_data_get_queue_range (data, &oldest, &newest))
     g_snprintf (queue_range, sizeof (queue_range), "#%u..#%u", oldest, newest);
 
-  GST_WARNING_OBJECT (rtx, "%u requests since the last warning were for "
-      "seqnums that have not been transmitted yet in the original stream "
+  GST_WARNING_OBJECT (rtx, "%u request%s since the last warning for packets "
+      "that have not been transmitted yet in the original stream "
       "(#%u..#%u, ssrc: %X, rtx queue: %s); either the remote end is not "
       "configured correctly, or the source is too slow",
-      data->unsent_requests, data->unsent_first, data->unsent_last, data->ssrc,
-      queue_range);
+      data->unsent_requests, data->unsent_requests == 1 ? "" : "s",
+      data->unsent_first, data->unsent_last, data->ssrc, queue_range);
 
   data->unsent_requests = 0;
   data->unsent_next_log = now + UNSENT_REQUESTS_LOG_INTERVAL;
