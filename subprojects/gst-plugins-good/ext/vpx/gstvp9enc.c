@@ -287,7 +287,9 @@ gst_vp9_enc_set_property (GObject * object, guint prop_id,
 
   switch (prop_id) {
     case PROP_TILE_COLUMNS:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vp9_enc->tile_columns = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         status =
             vpx_codec_control (&gst_vpx_enc->encoder, VP9E_SET_TILE_COLUMNS,
@@ -299,7 +301,9 @@ gst_vp9_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_TILE_ROWS:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vp9_enc->tile_rows = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         status =
             vpx_codec_control (&gst_vpx_enc->encoder, VP9E_SET_TILE_ROWS,
@@ -311,7 +315,9 @@ gst_vp9_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_ROW_MT:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vp9_enc->row_mt = g_value_get_boolean (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
 #ifdef VPX_CTRL_VP9E_SET_ROW_MT
         status =
@@ -325,7 +331,9 @@ gst_vp9_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_AQ_MODE:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vp9_enc->aq_mode = g_value_get_enum (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         status = vpx_codec_control (&gst_vpx_enc->encoder, VP9E_SET_AQ_MODE,
             gst_vp9_enc->aq_mode);
@@ -336,7 +344,9 @@ gst_vp9_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_FRAME_PARALLEL_DECODING:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vp9_enc->frame_parallel_decoding = g_value_get_boolean (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         status = vpx_codec_control (&gst_vpx_enc->encoder,
             VP9E_SET_FRAME_PARALLEL_DECODING,
@@ -362,7 +372,7 @@ gst_vp9_enc_get_property (GObject * object, guint prop_id, GValue * value,
   GstVPXEnc *gst_vpx_enc = GST_VPX_ENC (object);
   GstVP9Enc *gst_vp9_enc = GST_VP9_ENC (object);
 
-  g_mutex_lock (&gst_vpx_enc->encoder_lock);
+  g_mutex_lock (&gst_vpx_enc->props_lock);
 
   switch (prop_id) {
     case PROP_TILE_COLUMNS:
@@ -381,11 +391,12 @@ gst_vp9_enc_get_property (GObject * object, guint prop_id, GValue * value,
       g_value_set_boolean (value, gst_vp9_enc->frame_parallel_decoding);
       break;
     default:
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
-      break;
+      return;
   }
 
-  g_mutex_unlock (&gst_vpx_enc->encoder_lock);
+  g_mutex_unlock (&gst_vpx_enc->props_lock);
 }
 
 static vpx_color_space_t
