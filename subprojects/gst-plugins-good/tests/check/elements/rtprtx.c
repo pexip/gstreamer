@@ -370,6 +370,193 @@ GST_START_TEST (test_rtxsend_configured_not_playing_cleans_up)
 
 GST_END_TEST;
 
+#define NACK_SSRC 1234567
+#define NACK_PT 96
+
+static void
+collect_rtxsend_logs (GstDebugCategory * category, GstDebugLevel level,
+    G_GNUC_UNUSED const gchar * file, G_GNUC_UNUSED const gchar * function,
+    G_GNUC_UNUSED gint line, G_GNUC_UNUSED GObject * object,
+    GstDebugMessage * message, gpointer user_data)
+{
+  GPtrArray *logs = user_data;
+
+  if ((level == GST_LEVEL_WARNING || level == GST_LEVEL_DEBUG) &&
+      g_strcmp0 (gst_debug_category_get_name (category), "rtprtxsend") == 0)
+    g_ptr_array_add (logs, g_strdup_printf ("%s: %s",
+            level == GST_LEVEL_WARNING ? "WARNING" : "DEBUG",
+            gst_debug_message_get (message)));
+}
+
+/* How many of the collected logs contain @text */
+static guint
+count_logs (GPtrArray * logs, const gchar * text)
+{
+  guint i, count = 0;
+
+  for (i = 0; i < logs->len; i++) {
+    if (strstr (g_ptr_array_index (logs, i), text))
+      count++;
+  }
+
+  return count;
+}
+
+/* An rtprtxsend that knows NACK_SSRC, collecting its WARNING and DEBUG logs
+ * in @logs as "WARNING: message" or "DEBUG: message" */
+static GstHarness *
+rtxsend_nack_harness_new (GPtrArray * logs)
+{
+  GstHarness *h;
+  GstStructure *ssrc_map =
+      create_rtx_map ("application/x-rtp-ssrc-map", NACK_SSRC, 7654321);
+  GstStructure *pt_map =
+      create_rtx_map ("application/x-rtp-pt-map", NACK_PT, 106);
+
+  /* The threshold is read without a lock by the threads that log: set it
+   * before the element starts its own and unset it once they are gone */
+  gst_debug_set_threshold_for_name ("rtprtxsend", GST_LEVEL_DEBUG);
+
+  h = gst_harness_new ("rtprtxsend");
+  g_object_set (h->element, "ssrc-map", ssrc_map, "payload-type-map", pt_map,
+      NULL);
+  gst_structure_free (ssrc_map);
+  gst_structure_free (pt_map);
+
+  /* with the ssrc in the caps it is known before the first packet */
+  gst_harness_set_src_caps_str (h, "application/x-rtp, payload = (int)96, "
+      "ssrc = (uint)1234567, clock-rate = (int)90000");
+
+  gst_debug_add_log_function (collect_rtxsend_logs, logs, NULL);
+
+  return h;
+}
+
+static void
+rtxsend_nack_harness_free (GstHarness * h, GPtrArray * logs)
+{
+  gst_debug_remove_log_function_by_data (logs);
+  gst_harness_teardown (h);
+  gst_debug_unset_threshold_for_name ("rtprtxsend");
+  g_ptr_array_unref (logs);
+}
+
+typedef enum
+{
+  NACK_REMOVED,
+  NACK_HOLE,
+  NACK_UNSENT,
+} NackKind;
+
+/* What each kind of request is logged as, at DEBUG */
+static const gchar *nack_kind_logs[] = {
+  "has already been removed from the rtx queue",
+  "was never stored in the rtx queue",
+  "has not been transmitted yet in the original stream",
+};
+
+static const struct
+{
+  guint16 first;                /* the first seqnum pushed */
+  guint n_packets;
+  gint hole;                    /* a seqnum that is not pushed, or -1 */
+  guint16 requested;
+  NackKind kind;
+} nack_cases[] = {
+  /* older than the oldest */
+  {1000, 20, -1, 900, NACK_REMOVED},
+  /* newer than the newest */
+  {0, 20, -1, 20, NACK_UNSENT},
+  /* nothing in the queue */
+  {0, 0, -1, 5, NACK_UNSENT},
+  /* inside the range of the queue, but not in it */
+  {0, 20, 10, 10, NACK_HOLE},
+  /* the queue starts after a wrap, the request is from before it */
+  {50, 50, -1, 65510, NACK_REMOVED},
+  /* the queue spans a wrap, the request is from after it */
+  {65500, 86, -1, 55, NACK_UNSENT},
+};
+
+GST_START_TEST (test_rtxsend_nack_classification)
+{
+  GPtrArray *logs = g_ptr_array_new_with_free_func (g_free);
+  GstHarness *h = rtxsend_nack_harness_new (logs);
+  NackKind kind = nack_cases[__i__].kind;
+  guint i;
+
+  for (i = 0; i < nack_cases[__i__].n_packets; i++) {
+    guint16 seqnum = nack_cases[__i__].first + i;
+
+    if (seqnum != nack_cases[__i__].hole)
+      fail_unless_equals_int (GST_FLOW_OK,
+          gst_harness_push (h, create_rtp_buffer (NACK_SSRC, NACK_PT, seqnum)));
+  }
+
+  gst_harness_push_upstream_event (h,
+      create_rtx_event (NACK_SSRC, NACK_PT, nack_cases[__i__].requested));
+
+#ifndef GST_DISABLE_GST_DEBUG
+  for (i = 0; i < G_N_ELEMENTS (nack_kind_logs); i++)
+    fail_unless_equals_int (count_logs (logs, nack_kind_logs[i]),
+        i == kind ? 1 : 0);
+  /* only what has not been transmitted yet is worth a warning */
+  fail_unless_equals_int (count_logs (logs, "WARNING: "),
+      kind == NACK_UNSENT ? 1 : 0);
+#endif
+
+  rtxsend_nack_harness_free (h, logs);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtxsend_unsent_requests_are_summarised)
+{
+  GPtrArray *logs = g_ptr_array_new_with_free_func (g_free);
+  GstHarness *h = rtxsend_nack_harness_new (logs);
+  guint i;
+
+  /* the queue ends just before a wrap */
+  for (i = 0; i < 10; i++)
+    gst_harness_push (h, create_rtp_buffer (NACK_SSRC, NACK_PT, 65521 + i));
+
+  /* the remote end asks for the next 50 packets within a few microseconds */
+  for (i = 0; i < 50; i++)
+    gst_harness_push_upstream_event (h,
+        create_rtx_event (NACK_SSRC, NACK_PT, (guint16) (65531 + i)));
+
+#ifndef GST_DISABLE_GST_DEBUG
+  /* the first one is reported at once, the others are only counted */
+  fail_unless_equals_int (count_logs (logs, "WARNING: "), 1);
+  fail_unless_equals_int (count_logs (logs,
+          "WARNING: 1 request since the last warning"), 1);
+  fail_unless_equals_int (count_logs (logs,
+          "(#65531..#65531, ssrc: 12D687, rtx queue: #65521..#65530)"), 1);
+#endif
+
+  /* the next packet sent reports the rest of them, over the wrap */
+  g_usleep (G_USEC_PER_SEC * 11 / 10);
+  gst_harness_push (h, create_rtp_buffer (NACK_SSRC, NACK_PT, 65531));
+
+#ifndef GST_DISABLE_GST_DEBUG
+  fail_unless_equals_int (count_logs (logs, "WARNING: "), 2);
+  fail_unless_equals_int (count_logs (logs,
+          "WARNING: 49 requests since the last warning"), 1);
+  fail_unless_equals_int (count_logs (logs,
+          "(#65532..#44, ssrc: 12D687, rtx queue: #65521..#65530)"), 1);
+#endif
+
+  /* which started a new interval: another request is counted, not reported */
+  gst_harness_push_upstream_event (h,
+      create_rtx_event (NACK_SSRC, NACK_PT, 65535));
+#ifndef GST_DISABLE_GST_DEBUG
+  fail_unless_equals_int (count_logs (logs, "WARNING: "), 2);
+#endif
+
+  rtxsend_nack_harness_free (h, logs);
+}
+
+GST_END_TEST;
+
 
 GST_START_TEST (test_rtxreceive_empty_rtx_packet)
 {
@@ -2238,6 +2425,9 @@ rtprtx_suite (void)
   tcase_add_test (tc_chain, test_rtxsend_basic);
   tcase_add_test (tc_chain, test_rtxsend_disabled_enabled_disabled);
   tcase_add_test (tc_chain, test_rtxsend_configured_not_playing_cleans_up);
+  tcase_add_loop_test (tc_chain, test_rtxsend_nack_classification,
+      0, G_N_ELEMENTS (nack_cases));
+  tcase_add_test (tc_chain, test_rtxsend_unsent_requests_are_summarised);
 
   tcase_add_test (tc_chain, test_rtxreceive_empty_rtx_packet);
   tcase_add_test (tc_chain, test_rtxreceive_chain_list_passthrough);

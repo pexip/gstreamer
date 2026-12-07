@@ -63,6 +63,10 @@ GST_DEBUG_CATEGORY_STATIC (gst_rtp_rtx_send_debug);
 #define DEFAULT_STUFFING_KBPS    0
 #define DEFAULT_STUFFING_MAX_BURST_PACKETS 20
 
+/* Warn at most this often (in us) about requests for packets that have not
+ * been transmitted yet */
+#define UNSENT_REQUESTS_LOG_INTERVAL G_USEC_PER_SEC
+
 enum
 {
   PROP_0,
@@ -200,6 +204,13 @@ typedef struct
 
   /* history of rtp packets */
   GSequence *queue;
+
+  /* requests for packets that have not been transmitted yet, counted since
+   * the last warning about them, with the range of the seqnums they asked
+   * for. No new warning before the monotonic time (in us) unsent_next_log */
+  gint64 unsent_next_log;
+  guint unsent_requests;
+  guint16 unsent_first, unsent_last;
 } SSRCRtxData;
 
 static SSRCRtxData *
@@ -895,6 +906,80 @@ gst_rtp_rtx_send_token_bucket (GstRtpRtxSend * rtx, GstBuffer * buf)
   return token_bucket_take_tokens (&rtx->max_tb, tokens, FALSE);
 }
 
+/* Returns FALSE when the queue is empty */
+static gboolean
+ssrc_rtx_data_get_queue_range (SSRCRtxData * data, guint16 * oldest,
+    guint16 * newest)
+{
+  GSequenceIter *end;
+
+  if (g_sequence_is_empty (data->queue))
+    return FALSE;
+
+  end = g_sequence_get_end_iter (data->queue);
+  *oldest = ((BufferQueueItem *)
+      g_sequence_get (g_sequence_get_begin_iter (data->queue)))->seqnum;
+  *newest = ((BufferQueueItem *)
+      g_sequence_get (g_sequence_iter_prev (end)))->seqnum;
+
+  return TRUE;
+}
+
+/* Warns about the requests for packets that have not been transmitted yet
+ * since the last warning, if it has been UNSENT_REQUESTS_LOG_INTERVAL since
+ * then. Must be called with the lock. */
+static void
+gst_rtp_rtx_send_report_unsent (GstRtpRtxSend * rtx, SSRCRtxData * data)
+{
+  gchar queue_range[16] = "empty";
+  guint16 oldest = 0, newest = 0;
+  gint64 now;
+
+  if (data->unsent_requests == 0)
+    return;
+
+  now = g_get_monotonic_time ();
+  if (now < data->unsent_next_log)
+    return;
+
+  if (ssrc_rtx_data_get_queue_range (data, &oldest, &newest))
+    g_snprintf (queue_range, sizeof (queue_range), "#%u..#%u", oldest, newest);
+
+  GST_WARNING_OBJECT (rtx, "%u request%s since the last warning for packets "
+      "that have not been transmitted yet in the original stream "
+      "(#%u..#%u, ssrc: %X, rtx queue: %s); either the remote end is not "
+      "configured correctly, or the source is too slow",
+      data->unsent_requests, data->unsent_requests == 1 ? "" : "s",
+      data->unsent_first, data->unsent_last, data->ssrc, queue_range);
+
+  data->unsent_requests = 0;
+  data->unsent_next_log = now + UNSENT_REQUESTS_LOG_INTERVAL;
+}
+
+/* A request for a seqnum that comes after the newest one in the queue. When
+ * the remote end has been losing packets these arrive by the hundred within
+ * microseconds, so each one is only counted and the warning is a summary.
+ * Must be called with the lock. */
+static void
+gst_rtp_rtx_send_unsent_request (GstRtpRtxSend * rtx, SSRCRtxData * data,
+    guint16 seqnum)
+{
+  GST_DEBUG_OBJECT (rtx, "requested seqnum %u has not been transmitted yet "
+      "in the original stream", seqnum);
+
+  if (data->unsent_requests == 0) {
+    data->unsent_first = data->unsent_last = seqnum;
+  } else {
+    if (gst_rtp_buffer_compare_seqnum (seqnum, data->unsent_first) > 0)
+      data->unsent_first = seqnum;
+    if (gst_rtp_buffer_compare_seqnum (seqnum, data->unsent_last) < 0)
+      data->unsent_last = seqnum;
+  }
+  data->unsent_requests++;
+
+  gst_rtp_rtx_send_report_unsent (rtx, data);
+}
+
 static gboolean
 gst_rtp_rtx_send_src_event (GstPad * pad, GstObject * parent, GstEvent * event)
 {
@@ -950,21 +1035,25 @@ gst_rtp_rtx_send_src_event (GstPad * pad, GstObject * parent, GstEvent * event)
           }
 #ifndef GST_DISABLE_DEBUG
           else {
-            BufferQueueItem *item = NULL;
+            guint16 oldest = 0, newest = 0;
+            gboolean have_range =
+                ssrc_rtx_data_get_queue_range (data, &oldest, &newest);
 
-            iter = g_sequence_get_begin_iter (data->queue);
-            if (!g_sequence_iter_is_end (iter))
-              item = g_sequence_get (iter);
-
-            if (item && seqnum < item->seqnum) {
+            /* compare_seqnum is positive when the first seqnum is the older */
+            if (have_range &&
+                gst_rtp_buffer_compare_seqnum (search_item.seqnum,
+                    oldest) > 0) {
               GST_DEBUG_OBJECT (rtx, "requested seqnum %u has already been "
                   "removed from the rtx queue; the first available is %u",
-                  seqnum, item->seqnum);
+                  seqnum, oldest);
+            } else if (have_range &&
+                gst_rtp_buffer_compare_seqnum (search_item.seqnum,
+                    newest) >= 0) {
+              GST_DEBUG_OBJECT (rtx, "requested seqnum %u was never stored "
+                  "in the rtx queue, it falls between the first available %u "
+                  "and the last %u", seqnum, oldest, newest);
             } else {
-              GST_WARNING_OBJECT (rtx, "requested seqnum %u has not been "
-                  "transmitted yet in the original stream; either the remote end "
-                  "is not configured correctly, or the source is too slow",
-                  seqnum);
+              gst_rtp_rtx_send_unsent_request (rtx, data, search_item.seqnum);
             }
           }
 #endif
@@ -1184,6 +1273,9 @@ process_buffer (GstRtpRtxSend * rtx, GstBuffer * buffer)
   /* do not store the buffer if it's payload type is unknown */
   if (g_hash_table_contains (rtx->rtx_pt_map, GUINT_TO_POINTER (payload_type))) {
     data = gst_rtp_rtx_send_get_ssrc_data (rtx, ssrc);
+
+    /* the rest of a burst of requests is reported by the media that follows */
+    gst_rtp_rtx_send_report_unsent (rtx, data);
 
     if (data->clock_rate == 0 && rtx->clock_rate_map_structure) {
       data->clock_rate =
