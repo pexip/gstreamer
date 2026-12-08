@@ -11,6 +11,11 @@ benchmarks = [
   'gstbufferstress',
 ]
 
+# needs the tracer hooks of the pads to be there
+if tracer_hooks
+  benchmarks += ['tracerdispatch']
+endif
+
 foreach b : benchmarks
   executable(b, '@0@.c'.format(b),
     c_args : gst_c_args,
