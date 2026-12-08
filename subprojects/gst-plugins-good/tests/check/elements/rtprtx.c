@@ -1087,7 +1087,7 @@ GST_START_TEST (test_rtxreceive_shares_payload_memory)
 
 GST_END_TEST;
 
-GST_START_TEST (test_rtxreceive_keeps_padding)
+GST_START_TEST (test_rtxreceive_drops_padding)
 {
   const guint32 master_ssrc = 1234567;
   const guint master_pt = 96;
@@ -1117,12 +1117,11 @@ GST_START_TEST (test_rtxreceive_keeps_padding)
 
   buf = gst_harness_push_and_pull (h, buf);
 
+  /* the padding is that of the RTX packet, not of the original packet */
+  fail_unless_equals_uint64 (gst_buffer_get_size (buf), 12 + 29);
   fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
-  fail_unless (gst_rtp_buffer_get_padding (&rtp));
+  fail_if (gst_rtp_buffer_get_padding (&rtp));
   gst_rtp_buffer_unmap (&rtp);
-  fail_unless_equals_int (gst_buffer_memcmp (buf,
-          gst_buffer_get_size (buf) - sizeof (padding), padding,
-          sizeof (padding)), 0);
   check_payload_shared (buf, packet + 12 + 2, 29);
 
   verify_buf (buf, FALSE, master_ssrc, master_pt, 100, 0, 0);
@@ -2657,7 +2656,7 @@ rtprtx_suite (void)
   tcase_add_test (tc_chain, test_rtxreceive_chain_list_empty_rtx_packet);
   tcase_add_test (tc_chain, test_rtxreceive_shares_payload);
   tcase_add_test (tc_chain, test_rtxreceive_shares_payload_memory);
-  tcase_add_test (tc_chain, test_rtxreceive_keeps_padding);
+  tcase_add_test (tc_chain, test_rtxreceive_drops_padding);
   tcase_add_test (tc_chain, test_rtxsend_rtxreceive);
   tcase_add_test (tc_chain, test_rtxsend_rtxreceive_with_packet_loss);
   tcase_add_test (tc_chain, test_multi_rtxsend_rtxreceive_with_packet_loss);
