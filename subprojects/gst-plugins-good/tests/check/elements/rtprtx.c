@@ -2156,6 +2156,167 @@ GST_START_TEST (test_rtxsend_header_extensions)
 
 GST_END_TEST;
 
+static gssize
+failing_write (G_GNUC_UNUSED GstRTPHeaderExtension * ext,
+    G_GNUC_UNUSED const GstBuffer * input_meta,
+    G_GNUC_UNUSED GstRTPHeaderExtensionFlags write_flags,
+    G_GNUC_UNUSED GstBuffer * output, G_GNUC_UNUSED guint8 * data,
+    G_GNUC_UNUSED gsize size)
+{
+  return -1;
+}
+
+static void
+failing_ext_class_init (gpointer klass, G_GNUC_UNUSED gpointer class_data)
+{
+  GST_RTP_HEADER_EXTENSION_CLASS (klass)->write = failing_write;
+}
+
+/* Creates the header extension for @uri, failing to write, as
+ * gst_rtp_header_extension_write() does on errors. */
+static GstRTPHeaderExtension *
+create_failing_ext (const gchar * uri)
+{
+  GstRTPHeaderExtension *ext = gst_rtp_header_extension_create_from_uri (uri);
+  gchar *name = g_strconcat ("Failing", G_OBJECT_TYPE_NAME (ext), NULL);
+  GType type = g_type_from_name (name);
+
+  if (!type) {
+    GTypeQuery query;
+
+    g_type_query (G_OBJECT_TYPE (ext), &query);
+    type = g_type_register_static_simple (G_OBJECT_TYPE (ext), name,
+        query.class_size, failing_ext_class_init, query.instance_size, NULL, 0);
+  }
+  g_free (name);
+  gst_object_unref (ext);
+
+  return g_object_new (type, NULL);
+}
+
+/* Adds the header extension @ext, as id @id, to the element of @h. */
+static void
+add_extension (GstHarness * h, GstRTPHeaderExtension * ext, guint8 id)
+{
+  gst_rtp_header_extension_set_id (ext, id);
+  g_signal_emit_by_name (h->element, "add-extension", ext);
+  gst_object_unref (ext);
+}
+
+/* Adds a one or two byte header extension with element @id holding @data to
+ * @buf, which is returned. */
+static GstBuffer *
+add_ext_element (GstBuffer * buf, gboolean two_byte, guint8 id,
+    const gchar * data)
+{
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  guint size = (guint) strlen (data);
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_WRITE, &rtp));
+  if (two_byte)
+    fail_unless (gst_rtp_buffer_add_extension_twobytes_header (&rtp, 0, id,
+            data, size));
+  else
+    fail_unless (gst_rtp_buffer_add_extension_onebyte_header (&rtp, id, data,
+            size));
+  gst_rtp_buffer_unmap (&rtp);
+
+  return buf;
+}
+
+/* Checks that the header extension of @buf is that of @orig, as is. */
+static void
+check_ext_copied_as_is (GstBuffer * buf, GstBuffer * orig)
+{
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstRTPBuffer orig_rtp = GST_RTP_BUFFER_INIT;
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+  fail_unless (gst_rtp_buffer_map (orig, GST_MAP_READ, &orig_rtp));
+  fail_unless_equals_uint64 (rtp.size[1], orig_rtp.size[1]);
+  fail_unless_equals_int (memcmp (rtp.data[1], orig_rtp.data[1],
+          orig_rtp.size[1]), 0);
+  gst_rtp_buffer_unmap (&orig_rtp);
+  gst_rtp_buffer_unmap (&rtp);
+}
+
+GST_START_TEST (test_rtxsend_rid_write_failure)
+{
+  GstHarness *h = gst_harness_new ("rtprtxsend");
+  GstStructure *ssrc_map =
+      create_rtx_map ("application/x-rtp-ssrc-map", 1234567, 7654321);
+  GstStructure *pt_map = create_rtx_map ("application/x-rtp-pt-map", 96, 99);
+  guint16 seqnum;
+
+  g_object_set (h->element, "ssrc-map", ssrc_map, "payload-type-map", pt_map,
+      NULL);
+  gst_structure_free (ssrc_map);
+  gst_structure_free (pt_map);
+  gst_harness_set_src_caps_str (h, "application/x-rtp, "
+      "clock-rate = (int)90000");
+  add_extension (h,
+      gst_rtp_header_extension_create_from_uri (RTPHDREXT_STREAM_ID), 1);
+  add_extension (h, create_failing_ext (RTPHDREXT_REPAIRED_STREAM_ID), 2);
+
+  /* the rid in a one byte extension, then in a two byte one */
+  for (seqnum = 100; seqnum <= 101; seqnum++) {
+    GstBuffer *buf = add_ext_element (create_rtp_buffer (1234567, 96, seqnum),
+        seqnum == 101, 1, "0");
+    GstBuffer *rtxbuf;
+
+    push_pull_and_verify (h, gst_buffer_ref (buf), FALSE, 1234567, 96, seqnum,
+        0, 0);
+    gst_harness_push_upstream_event (h, create_rtx_event (1234567, 96, seqnum));
+    rtxbuf = gst_harness_pull (h);
+    verify_buf (rtxbuf, TRUE, 7654321, 99, seqnum, 1234567, seqnum);
+    check_ext_copied_as_is (rtxbuf, buf);
+    gst_buffer_unref (rtxbuf);
+    gst_buffer_unref (buf);
+  }
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtxreceive_rid_write_failure)
+{
+  GstHarness *h = create_rtxreceive_harness (1234567, 96, 100);
+  guint16 osn;
+
+  add_extension (h, create_failing_ext (RTPHDREXT_STREAM_ID), 1);
+  add_extension (h,
+      gst_rtp_header_extension_create_from_uri (RTPHDREXT_REPAIRED_STREAM_ID),
+      2);
+
+  /* the rid in a one byte extension, then in a two byte one; the RTX stream
+   * is associated with the original one by the first packet */
+  for (osn = 100; osn <= 101; osn++) {
+    GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+    GstBuffer *buf = gst_rtp_buffer_new_allocate (2 + 29, 0, 0);
+    GstBuffer *outbuf;
+
+    fail_unless (gst_rtp_buffer_map (buf, GST_MAP_WRITE, &rtp));
+    gst_rtp_buffer_set_ssrc (&rtp, 7654321);
+    gst_rtp_buffer_set_payload_type (&rtp, 99);
+    gst_rtp_buffer_set_seq (&rtp, osn + 100);
+    memset (gst_rtp_buffer_get_payload (&rtp), 0x29, 2 + 29);
+    GST_WRITE_UINT16_BE (gst_rtp_buffer_get_payload (&rtp), osn);
+    gst_rtp_buffer_unmap (&rtp);
+    add_ext_element (buf, osn == 101, 2, "0");
+
+    outbuf = gst_harness_push_and_pull (h, gst_buffer_ref (buf));
+    verify_buf (outbuf, FALSE, 1234567, 96, osn, 0, 0);
+    check_ext_copied_as_is (outbuf, buf);
+    gst_buffer_unref (outbuf);
+    gst_buffer_unref (buf);
+  }
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_rtxsender_stuffing)
 {
   guint master_ssrc = 1234567;
@@ -2668,6 +2829,8 @@ rtprtx_suite (void)
   tcase_add_test (tc_chain, test_rtxqueue_max_size_time);
   tcase_add_test (tc_chain, test_rtxsender_clock_rate_map);
   tcase_add_test (tc_chain, test_rtxsend_header_extensions);
+  tcase_add_test (tc_chain, test_rtxsend_rid_write_failure);
+  tcase_add_test (tc_chain, test_rtxreceive_rid_write_failure);
   tcase_add_test (tc_chain, test_rtxsend_header_extensions_copy);
   tcase_add_test (tc_chain, test_rtxsender_copy_twcc_exthdr);
   tcase_add_test (tc_chain, test_rtxsender_copy_roi_exthdr);
