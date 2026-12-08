@@ -11,8 +11,8 @@ benchmarks = [
   'gstbufferstress',
 ]
 
-# needs the tracer hooks of the pads to be there
-if tracer_hooks
+# needs the pad push and chain hooks: the scheduling category
+if tracer_hooks and not get_option('tracer_hooks_disabled').contains('scheduling')
   benchmarks += ['tracerdispatch']
 endif
 
