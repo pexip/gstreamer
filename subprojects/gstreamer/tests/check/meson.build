@@ -55,6 +55,7 @@ core_tests = [
   [ 'gst/gsttoc.c' ],
   [ 'gst/gsttocsetter.c' ],
   [ 'gst/gsttracerrecord.c', not tracer_hooks or not gst_debug],
+  [ 'gst/gsttracerhooks.c', not tracer_hooks ],
   [ 'gst/gsturi.c' ],
   [ 'gst/gstutils.c', not gst_registry ],
   [ 'gst/gstvalue.c' ],
