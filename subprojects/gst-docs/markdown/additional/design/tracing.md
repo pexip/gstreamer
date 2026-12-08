@@ -127,6 +127,12 @@ the provided data. Expensive computation should be avoided to not affect
 the execution too much. Most trace plugins will log data to a trace
 channel.
 
+A hook that does not use the timestamp can register with
+`gst_tracing_register_hook_full()` and `GST_TRACER_HOOK_FLAG_NO_TIMESTAMP`.
+Reading the clock is not free on hooks that run for every buffer. Such a hook
+is called with `GST_CLOCK_TIME_NONE`, and the clock is not read when no hook to
+call for a hook point wants the timestamp.
+
 instance destruction Tracers can output results and release data. This
 would ideally be done at the end of the applications, but `gst_deinit()`
 is not mandatory. `gst_tracelib` was using a `gcc_destructor`. Ideally
