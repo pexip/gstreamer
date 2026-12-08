@@ -63,9 +63,32 @@ struct _GstTracerClass {
 GST_API
 GType gst_tracer_get_type          (void);
 
+/**
+ * GstTracerHookFlags:
+ * @GST_TRACER_HOOK_FLAG_NONE: no flags
+ * @GST_TRACER_HOOK_FLAG_NO_TIMESTAMP: the hook does not use its timestamp
+ *   argument. It is called with %GST_CLOCK_TIME_NONE instead of the current
+ *   time, and the clock is not read when this is the case for every hook that
+ *   has to be called.
+ *
+ * Flags that tell how a hook registered with gst_tracing_register_hook_full()
+ * uses the data it is called with.
+ *
+ * Since: 1.28
+ */
+typedef enum
+{
+  GST_TRACER_HOOK_FLAG_NONE = 0,
+  GST_TRACER_HOOK_FLAG_NO_TIMESTAMP = (1 << 0),
+} GstTracerHookFlags;
+
 GST_API
 void gst_tracing_register_hook (GstTracer *tracer, const gchar *detail,
   GCallback func);
+
+GST_API
+void gst_tracing_register_hook_full (GstTracer *tracer, const gchar *detail,
+  GCallback func, GstTracerHookFlags flags);
 
 /* tracing modules */
 

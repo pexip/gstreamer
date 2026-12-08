@@ -27,7 +27,8 @@
  * Tracing modules will subclass #GstTracer and register through
  * gst_tracer_register(). Modules can attach to various hook-types - see
  * gst_tracing_register_hook(). When invoked they receive hook specific
- * contextual data, which they must not modify.
+ * contextual data, which they must not modify. A hook that does not use the
+ * timestamp it receives can skip it, see gst_tracing_register_hook_full().
  *
  * Since: 1.8
  */

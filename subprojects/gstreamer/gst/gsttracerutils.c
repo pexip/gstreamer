@@ -359,12 +359,28 @@ _priv_gst_tracing_init (void)
   }
 }
 
+/* Appends the hooks of @hooks, a list of GstTracerHook, to @snapshot, which
+ * has room for them */
+static void
+gst_tracing_snapshot_add_hooks (GstTracerHookSnapshot * snapshot, GList * hooks)
+{
+  GList *l;
+
+  for (l = hooks; l; l = g_list_next (l)) {
+    GstTracerHook *hook = (GstTracerHook *) l->data;
+
+    snapshot->hooks[snapshot->n_hooks++] = *hook;
+    if (!(hook->flags & GST_TRACER_HOOK_FLAG_NO_TIMESTAMP))
+      snapshot->needs_ts = TRUE;
+  }
+}
+
 /* Builds the snapshot of the hook point @id from the registered hooks and
  * publishes it. Must be called with hooks_lock held. */
 static void
 gst_tracing_publish_snapshot (guint id)
 {
-  GList *specific, *wildcard, *l;
+  GList *specific, *wildcard;
   GstTracerHookSnapshot *snapshot = NULL, *old;
   guint n_hooks;
 
@@ -377,10 +393,9 @@ gst_tracing_publish_snapshot (guint id)
     snapshot = g_malloc (sizeof (GstTracerHookSnapshot) +
         n_hooks * sizeof (GstTracerHook));
     snapshot->n_hooks = 0;
-    for (l = specific; l; l = g_list_next (l))
-      snapshot->hooks[snapshot->n_hooks++] = *(GstTracerHook *) l->data;
-    for (l = wildcard; l; l = g_list_next (l))
-      snapshot->hooks[snapshot->n_hooks++] = *(GstTracerHook *) l->data;
+    snapshot->needs_ts = FALSE;
+    gst_tracing_snapshot_add_hooks (snapshot, specific);
+    gst_tracing_snapshot_add_hooks (snapshot, wildcard);
   }
 
   old = _priv_tracer_hooks[id];
@@ -452,7 +467,8 @@ _priv_gst_tracing_deinit (void)
 }
 
 static void
-gst_tracing_register_hook_id (GstTracer * tracer, GQuark detail, GCallback func)
+gst_tracing_register_hook_id (GstTracer * tracer, GQuark detail,
+    GCallback func, GstTracerHookFlags flags)
 {
   gpointer key = GINT_TO_POINTER (detail);
   GList *list;
@@ -462,6 +478,7 @@ gst_tracing_register_hook_id (GstTracer * tracer, GQuark detail, GCallback func)
    * called for it may register hooks too */
   hook->tracer = gst_object_ref (tracer);
   hook->func = func;
+  hook->flags = flags;
 
   g_mutex_lock (&hooks_lock);
   list = g_hash_table_lookup (_priv_tracers, key);
@@ -491,7 +508,31 @@ void
 gst_tracing_register_hook (GstTracer * tracer, const gchar * detail,
     GCallback func)
 {
-  gst_tracing_register_hook_id (tracer, g_quark_try_string (detail), func);
+  gst_tracing_register_hook_full (tracer, detail, func,
+      GST_TRACER_HOOK_FLAG_NONE);
+}
+
+/**
+ * gst_tracing_register_hook_full:
+ * @tracer: the tracer
+ * @detail: the detailed hook
+ * @func: (scope async): the callback
+ * @flags: how @func uses the data it is called with
+ *
+ * Like gst_tracing_register_hook(), with @flags. A @func registered with
+ * %GST_TRACER_HOOK_FLAG_NO_TIMESTAMP is called with %GST_CLOCK_TIME_NONE as its
+ * timestamp. Reading the clock for every hook is not free on hooks that run
+ * for every buffer, and it is skipped when none of the hooks to call wants
+ * the timestamp.
+ *
+ * Since: 1.28
+ */
+void
+gst_tracing_register_hook_full (GstTracer * tracer, const gchar * detail,
+    GCallback func, GstTracerHookFlags flags)
+{
+  gst_tracing_register_hook_id (tracer, g_quark_try_string (detail), func,
+      flags);
 }
 
 /**
@@ -537,6 +578,12 @@ gst_tracing_get_active_tracers (void)
 void
 gst_tracing_register_hook (GstTracer * tracer, const gchar * detail,
     GCallback func)
+{
+}
+
+void
+gst_tracing_register_hook_full (GstTracer * tracer, const gchar * detail,
+    GCallback func, GstTracerHookFlags flags)
 {
 }
 

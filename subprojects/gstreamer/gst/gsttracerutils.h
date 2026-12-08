@@ -28,6 +28,7 @@
 #include <gst/gstconfig.h>
 #include <gst/gstbin.h>
 #include <gst/gstutils.h>
+#include <gst/gsttracer.h>
 
 G_BEGIN_DECLS
 
@@ -141,6 +142,7 @@ extern GQuark _priv_gst_tracer_quark_table[GST_TRACER_QUARK_MAX + 1];
 typedef struct {
   GObject *tracer;
   GCallback func;
+  GstTracerHookFlags flags;
 } GstTracerHook;
 
 extern gboolean _priv_tracer_enabled;
@@ -154,6 +156,8 @@ extern GHashTable *_priv_tracers;
  * when a hook is registered, so hook points read it without locking. */
 typedef struct {
   guint n_hooks;
+  /* a hook does not have GST_TRACER_HOOK_FLAG_NO_TIMESTAMP */
+  gboolean needs_ts;
   GstTracerHook hooks[];
 } GstTracerHookSnapshot;
 
@@ -169,13 +173,17 @@ extern GstTracerHookSnapshot *_priv_tracer_hooks[GST_TRACER_QUARK_MAX];
 /* tracing hooks */
 
 /* @key must be GST_TRACER_QUARK(<hook point>): it is a member of the quark
- * table, and its position in the table is the index of the hook point */
-#define GST_TRACER_ARGS h->tracer, ts
+ * table, and its position in the table is the index of the hook point.
+ * The clock is only read if a hook wants the timestamp, and the others get
+ * GST_CLOCK_TIME_NONE. */
+#define GST_TRACER_ARGS h->tracer, \
+    ((h->flags & GST_TRACER_HOOK_FLAG_NO_TIMESTAMP) ? GST_CLOCK_TIME_NONE : ts)
 #define GST_TRACER_DISPATCH(key,type,args) G_STMT_START{ \
   GstTracerHookSnapshot *__s = g_atomic_pointer_get (                  \
       &_priv_tracer_hooks[&(key) - _priv_gst_tracer_quark_table]);     \
   if (__s) {                                                           \
-    GstClockTime ts = GST_TRACER_TS;                                   \
+    GstClockTime ts = __s->needs_ts ? GST_TRACER_TS :                  \
+        GST_CLOCK_TIME_NONE;                                           \
     GstTracerHook *h = __s->hooks, *__e = __s->hooks + __s->n_hooks;  \
     for (; h != __e; h++)                                              \
       ((type)(h->func)) args;                                          \
