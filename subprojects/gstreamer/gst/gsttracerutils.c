@@ -71,6 +71,15 @@ GQuark _priv_gst_tracer_quark_table[GST_TRACER_QUARK_MAX + 1];
 
 gboolean _priv_tracer_enabled = FALSE;
 GHashTable *_priv_tracers = NULL;
+GstTracerHookSnapshot *_priv_tracer_hooks[GST_TRACER_QUARK_MAX];
+
+/* Serializes the registration of hooks, hook points never take it */
+static GMutex hooks_lock;
+
+/* Snapshots that a newer one replaced. A hook point may still be reading one
+ * of them, so they are only freed when the tracing subsystem is shut down.
+ * Hooks cannot be unregistered, which keeps this small. */
+static GPtrArray *retired_snapshots = NULL;
 
 static gchar *
 list_available_tracer_properties (GObjectClass * class)
@@ -350,6 +359,71 @@ _priv_gst_tracing_init (void)
   }
 }
 
+/* Builds the snapshot of the hook point @id from the registered hooks and
+ * publishes it. Must be called with hooks_lock held. */
+static void
+gst_tracing_publish_snapshot (guint id)
+{
+  GList *specific, *wildcard, *l;
+  GstTracerHookSnapshot *snapshot = NULL, *old;
+  guint n_hooks;
+
+  specific = g_hash_table_lookup (_priv_tracers,
+      GINT_TO_POINTER (_priv_gst_tracer_quark_table[id]));
+  wildcard = g_hash_table_lookup (_priv_tracers, NULL);
+  n_hooks = g_list_length (specific) + g_list_length (wildcard);
+
+  if (n_hooks > 0) {
+    snapshot = g_malloc (sizeof (GstTracerHookSnapshot) +
+        n_hooks * sizeof (GstTracerHook));
+    snapshot->n_hooks = 0;
+    for (l = specific; l; l = g_list_next (l))
+      snapshot->hooks[snapshot->n_hooks++] = *(GstTracerHook *) l->data;
+    for (l = wildcard; l; l = g_list_next (l))
+      snapshot->hooks[snapshot->n_hooks++] = *(GstTracerHook *) l->data;
+  }
+
+  old = _priv_tracer_hooks[id];
+  g_atomic_pointer_set (&_priv_tracer_hooks[id], snapshot);
+
+  if (old) {
+    if (!retired_snapshots)
+      retired_snapshots = g_ptr_array_new_with_free_func (g_free);
+    g_ptr_array_add (retired_snapshots, old);
+  }
+}
+
+/* Publishes again the snapshots that depend on the hooks registered for
+ * @detail: all of them for %0, which stands for all hook points, the one of
+ * the hook point otherwise. Must be called with hooks_lock held. */
+static void
+gst_tracing_publish_hooks (GQuark detail)
+{
+  guint id;
+
+  for (id = 0; id < GST_TRACER_QUARK_MAX; id++) {
+    if (detail == 0 || detail == _priv_gst_tracer_quark_table[id])
+      gst_tracing_publish_snapshot (id);
+  }
+}
+
+/* Takes every snapshot out of use and frees it */
+static void
+gst_tracing_free_snapshots (void)
+{
+  guint id;
+
+  g_mutex_lock (&hooks_lock);
+  for (id = 0; id < GST_TRACER_QUARK_MAX; id++) {
+    GstTracerHookSnapshot *snapshot = _priv_tracer_hooks[id];
+
+    g_atomic_pointer_set (&_priv_tracer_hooks[id], NULL);
+    g_free (snapshot);
+  }
+  g_clear_pointer (&retired_snapshots, g_ptr_array_unref);
+  g_mutex_unlock (&hooks_lock);
+}
+
 void
 _priv_gst_tracing_deinit (void)
 {
@@ -357,6 +431,8 @@ _priv_gst_tracing_deinit (void)
   GstTracerHook *hook;
 
   _priv_tracer_enabled = FALSE;
+  /* before the tracers go away, so that nothing dispatches to them anymore */
+  gst_tracing_free_snapshots ();
   if (!_priv_tracers)
     return;
 
@@ -379,16 +455,25 @@ static void
 gst_tracing_register_hook_id (GstTracer * tracer, GQuark detail, GCallback func)
 {
   gpointer key = GINT_TO_POINTER (detail);
-  GList *list = g_hash_table_lookup (_priv_tracers, key);
+  GList *list;
   GstTracerHook *hook = g_new0 (GstTracerHook, 1);
+
+  /* Referenced before taking the lock: the reference is traced, and a hook
+   * called for it may register hooks too */
   hook->tracer = gst_object_ref (tracer);
   hook->func = func;
 
+  g_mutex_lock (&hooks_lock);
+  list = g_hash_table_lookup (_priv_tracers, key);
   list = g_list_prepend (list, hook);
   g_hash_table_replace (_priv_tracers, key, list);
+  gst_tracing_publish_hooks (detail);
+  _priv_tracer_enabled = TRUE;
+  g_mutex_unlock (&hooks_lock);
+
+  /* the list only ever grows at its head, so it can be read without the lock */
   GST_DEBUG ("registering tracer for '%s', list.len=%d",
       (detail ? g_quark_to_string (detail) : "*"), g_list_length (list));
-  _priv_tracer_enabled = TRUE;
 }
 
 /**
