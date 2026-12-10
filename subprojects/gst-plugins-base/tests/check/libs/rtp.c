@@ -2523,6 +2523,83 @@ GST_START_TEST (test_rtp_buffer_extlen_wraparound)
 
 GST_END_TEST;
 
+typedef struct
+{
+  guint8 csrc_count;
+  gboolean with_ext;
+  /* size of the first memory, the rest of the packet is in a second one */
+  gsize first_mem_size;
+  gboolean maps;
+} CsrcLayoutCase;
+
+static const CsrcLayoutCase csrc_layout_cases[] = {
+  /* the CSRC list is in the second memory */
+  {2, FALSE, 12, FALSE},
+  /* the CSRC list starts in the first memory and ends in the second */
+  {2, FALSE, 16, FALSE},
+  /* the extension, looked up from the end of the CSRC list, is found in the
+   * second memory as well */
+  {2, TRUE, 12, FALSE},
+  /* the header and the CSRC list fill the first memory */
+  {2, FALSE, 20, TRUE},
+  {2, TRUE, 20, TRUE},
+  {0, FALSE, 12, TRUE},
+};
+
+GST_START_TEST (test_rtp_buffer_map_csrc_in_first_memory)
+{
+  const CsrcLayoutCase *c = &csrc_layout_cases[__i__];
+  static const guint8 ext[] =
+      { 0xbe, 0xde, 0x00, 0x01, 0x10, 0x01, 0x00, 0x00 };
+  static const guint8 payload[] = { 0xde, 0xad, 0xbe, 0xef };
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  /* fixed header, at most 15 CSRCs, extension and payload */
+  guint8 packet[12 + 15 * 4 + sizeof (ext) + sizeof (payload)];
+  GstBuffer *buf;
+  gsize len = 0;
+  guint i;
+
+  packet[len++] = 0x80 | (c->with_ext ? 0x10 : 0) | c->csrc_count;
+  packet[len++] = 0x60;
+  GST_WRITE_UINT16_BE (packet + len, 1);
+  len += 2;
+  GST_WRITE_UINT32_BE (packet + len, 0);
+  len += 4;
+  GST_WRITE_UINT32_BE (packet + len, 0x11111111);
+  len += 4;
+  for (i = 0; i < c->csrc_count; i++, len += 4)
+    GST_WRITE_UINT32_BE (packet + len, 0xaaaaaa00 + i);
+  if (c->with_ext) {
+    memcpy (packet + len, ext, sizeof (ext));
+    len += sizeof (ext);
+  }
+  memcpy (packet + len, payload, sizeof (payload));
+  len += sizeof (payload);
+
+  buf = gst_buffer_append (gst_buffer_new_memdup (packet, c->first_mem_size),
+      gst_buffer_new_memdup (packet + c->first_mem_size,
+          len - c->first_mem_size));
+  fail_unless_equals_int (gst_buffer_n_memory (buf), 2);
+
+  if (!c->maps) {
+    fail_if (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+    gst_buffer_unref (buf);
+    return;
+  }
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+  fail_unless_equals_int (gst_rtp_buffer_get_csrc_count (&rtp), c->csrc_count);
+  for (i = 0; i < c->csrc_count; i++)
+    fail_unless_equals_int (gst_rtp_buffer_get_csrc (&rtp, i), 0xaaaaaa00 + i);
+  fail_unless_equals_int (gst_rtp_buffer_get_extension (&rtp), c->with_ext);
+  fail_unless_equals_int (gst_rtp_buffer_get_payload_len (&rtp),
+      sizeof (payload));
+  gst_rtp_buffer_unmap (&rtp);
+  gst_buffer_unref (buf);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_rtp_buffer_remove_extension_data)
 {
   GstBuffer *buf;
@@ -3321,6 +3398,8 @@ rtp_suite (void)
 
   tcase_add_test (tc_chain, test_rtcp_compound_padding);
   tcase_add_test (tc_chain, test_rtp_buffer_extlen_wraparound);
+  tcase_add_loop_test (tc_chain, test_rtp_buffer_map_csrc_in_first_memory, 0,
+      G_N_ELEMENTS (csrc_layout_cases));
   tcase_add_test (tc_chain, test_rtp_buffer_remove_extension_data);
   tcase_add_test (tc_chain, test_rtp_buffer_set_extension_data_shrink_data);
 
