@@ -312,6 +312,10 @@ gst_rtp_buffer_calc_payload_len (guint packet_len, guint8 pad_len,
  *
  * Map the contents of @buffer into @rtp.
  *
+ * The fixed RTP header and the CSRC list must be in the first memory of
+ * @buffer, and the header extension, if any, in a single memory. Otherwise
+ * @buffer is not mapped.
+ *
  * Returns: %TRUE if @buffer could be mapped.
  */
 gboolean
@@ -362,6 +366,11 @@ gst_rtp_buffer_map (GstBuffer * buffer, GstMapFlags flags, GstRTPBuffer * rtp)
   /* calc header length with csrc */
   csrc_count = (data[0] & 0x0f);
   header_len += csrc_count * sizeof (guint32);
+
+  /* the CSRC list must be in the first memory as well: it is read, written
+   * and copied with the header through rtp->data[0] */
+  if (G_UNLIKELY (size < header_len))
+    goto wrong_length;
 
   rtp->size[0] = header_len;
 
