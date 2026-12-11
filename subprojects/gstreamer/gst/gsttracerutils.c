@@ -370,8 +370,7 @@ gst_tracing_snapshot_add_hooks (GstTracerHookSnapshot * snapshot, GList * hooks)
     GstTracerHook *hook = (GstTracerHook *) l->data;
 
     snapshot->hooks[snapshot->n_hooks++] = *hook;
-    if (!(hook->flags & GST_TRACER_HOOK_FLAG_NO_TIMESTAMP))
-      snapshot->needs_ts = TRUE;
+    snapshot->needs_ts |= !(hook->flags & GST_TRACER_HOOK_FLAG_NO_TIMESTAMP);
   }
 }
 
