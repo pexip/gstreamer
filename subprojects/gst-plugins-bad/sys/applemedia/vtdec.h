@@ -65,6 +65,8 @@ struct _GstVtdec
   gboolean is_flushing;
   gboolean is_draining;
   gboolean pause_task;
+  gboolean output_loop_stopped;
+  GThread *output_thread;
 
 #if defined(APPLEMEDIA_MOLTENVK)
   GstVulkanInstance *instance;
