@@ -559,6 +559,69 @@ create_buffer (guint8 * data, gsize size)
       data, size, 0, size, NULL, NULL);
 }
 
+/* A non-empty @padding sets the P bit, its last byte is the padding count */
+static GstBuffer *
+generate_padded_fb_rtcp (GstRTCPType type, guint8 fmt, guint32 sender_ssrc,
+    guint32 media_ssrc, const guint8 * fci, guint fci_length,
+    const guint8 * padding, guint pad_length)
+{
+  guint8 data[64];
+  guint size = 12 + fci_length + pad_length;
+
+  fail_unless (size <= sizeof (data));
+  fail_unless_equals_int (size % 4, 0);
+
+  data[0] = (GST_RTCP_VERSION << 6) | (pad_length > 0 ? 0x20 : 0x00) | fmt;
+  data[1] = type;
+  GST_WRITE_UINT16_BE (&data[2], size / 4 - 1);
+  GST_WRITE_UINT32_BE (&data[4], sender_ssrc);
+  GST_WRITE_UINT32_BE (&data[8], media_ssrc);
+  if (fci_length > 0)
+    memcpy (&data[12], fci, fci_length);
+  if (pad_length > 0)
+    memcpy (&data[12 + fci_length], padding, pad_length);
+
+  return gst_rtcp_buffer_new_copy_data (data, size);
+}
+
+static GPtrArray *
+pull_upstream_custom_events (GstHarness * h, const gchar * name)
+{
+  GPtrArray *events =
+      g_ptr_array_new_with_free_func ((GDestroyNotify) gst_event_unref);
+  GstEvent *event;
+
+  while ((event = gst_harness_try_pull_upstream_event (h))) {
+    if (GST_EVENT_TYPE (event) == GST_EVENT_RECONFIGURE) {
+      gst_event_unref (event);
+      continue;
+    }
+    fail_unless (gst_event_has_name (event, name),
+        "Unexpected upstream event %s", GST_EVENT_TYPE_NAME (event));
+    g_ptr_array_add (events, event);
+  }
+
+  return events;
+}
+
+typedef struct
+{
+  guint count;
+  GstBuffer *fci;
+} FeedbackFCIData;
+
+static void
+record_feedback_fci_cb (G_GNUC_UNUSED GObject * session,
+    G_GNUC_UNUSED guint type, G_GNUC_UNUSED guint fbtype,
+    G_GNUC_UNUSED guint sender_ssrc, G_GNUC_UNUSED guint media_ssrc,
+    GstBuffer * fci, FeedbackFCIData * data)
+{
+  data->count++;
+  gst_clear_buffer (&data->fci);
+  if (fci)
+    data->fci = gst_buffer_ref (fci);
+}
+
 GST_START_TEST (test_multiple_ssrc_rr)
 {
   SessionHarness *h = session_harness_new ();
@@ -1500,6 +1563,57 @@ GST_START_TEST (test_receive_pli_no_sender_ssrc)
 
 GST_END_TEST;
 
+GST_START_TEST (test_receive_pli_padding)
+{
+  SessionHarness *h = session_harness_new ();
+  /* The low byte of the SSRC is also a valid RTCP padding count */
+  const guint32 ssrc = 0x37569304;
+  const guint8 pli_with_padding[] = {
+    0xa1,                       /* P=1, PLI */
+    0xce,                       /* Type 206 Application layer feedback */
+    0x00, 0x03,                 /* Length */
+    0x37, 0x56, 0x93, 0x04,     /* Sender SSRC */
+    0x37, 0x56, 0x93, 0x04,     /* Media SSRC */
+    0x00, 0x00, 0x00, 0x04,     /* Padding */
+  };
+  const guint8 pli_padding_over_ssrc[] = {
+    0xa1,                       /* P=1, PLI */
+    0xce,                       /* Type 206 Application layer feedback */
+    0x00, 0x02,                 /* Length */
+    0x37, 0x56, 0x93, 0x04,     /* Sender SSRC */
+    0x37, 0x56, 0x93, 0x04,     /* Media SSRC, ends with the padding count */
+  };
+  gboolean valid_padding = (__i__ == 0);
+  FeedbackFCIData fb = { 0, NULL };
+  GPtrArray *events;
+  GstBuffer *buf;
+
+  g_signal_connect (h->internal_session, "on-feedback-rtcp",
+      G_CALLBACK (record_feedback_fci_cb), &fb);
+  fail_unless_equals_int (GST_FLOW_OK,
+      session_harness_send_rtp (h, generate_test_buffer (0, ssrc)));
+
+  if (valid_padding)
+    buf = gst_rtcp_buffer_new_copy_data (pli_with_padding,
+        sizeof (pli_with_padding));
+  else
+    buf = gst_rtcp_buffer_new_copy_data (pli_padding_over_ssrc,
+        sizeof (pli_padding_over_ssrc));
+  fail_unless (gst_rtcp_buffer_validate_reduced (buf));
+  fail_unless_equals_int (GST_FLOW_OK, session_harness_recv_rtcp (h, buf));
+
+  events = pull_upstream_custom_events (h->send_rtp_h, "GstForceKeyUnit");
+  fail_unless_equals_int (events->len, valid_padding ? 1 : 0);
+  fail_unless_equals_int (fb.count, valid_padding ? 1 : 0);
+  /* Padding is not FCI */
+  fail_unless (fb.fci == NULL);
+  g_ptr_array_unref (events);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
 static void
 add_rtcp_sdes_packet (GstBuffer * gstbuf, guint32 ssrc, const char *cname)
 {
@@ -2327,6 +2441,1355 @@ GST_START_TEST (test_illegal_rtcp_type_packet)
   fail_unless_equals_int (GST_FLOW_OK, session_harness_recv_rtcp (h, buf));
 
   session_harness_free (h);
+}
+
+GST_END_TEST;
+
+static const struct
+{
+  guint8 fci[8];
+  guint fci_length;
+  guint8 padding[4];
+  guint pad_length;
+  guint n_seqnums;
+  guint seqnum;
+} nack_padding_cases[] = {
+  /* A padding word must not become a NACK for #0 and #3 */
+  {{0x00, 0x64, 0x00, 0x00}, 4, {0x00, 0x00, 0x00, 0x04}, 4, 1, 100},
+  /* A partial entry before the padding drops the NACK, whole entries too */
+  {{0x00, 0x64, 0x00, 0x00, 0x07}, 5, {0x00, 0x00, 0x03}, 3, 0, 0},
+  /* Padding reaching into the feedback header drops the packet */
+  {{0x00, 0x64, 0x00, 0x00}, 4, {0x00, 0x00, 0x00, 0x09}, 4, 0, 0},
+};
+
+GST_START_TEST (test_receive_nack_padding)
+{
+  SessionHarness *h = session_harness_new ();
+  const guint32 media_ssrc = 0xDEADBEEF;
+  GPtrArray *events;
+
+  /* NACKs are only handled for our own sources */
+  fail_unless_equals_int (GST_FLOW_OK,
+      session_harness_send_rtp (h, generate_test_buffer (0, media_ssrc)));
+
+  fail_unless_equals_int (GST_FLOW_OK, session_harness_recv_rtcp (h,
+          generate_padded_fb_rtcp (GST_RTCP_TYPE_RTPFB,
+              GST_RTCP_RTPFB_TYPE_NACK, 0x12345678, media_ssrc,
+              nack_padding_cases[__i__].fci,
+              nack_padding_cases[__i__].fci_length,
+              nack_padding_cases[__i__].padding,
+              nack_padding_cases[__i__].pad_length)));
+
+  events = pull_upstream_custom_events (h->send_rtp_h,
+      "GstRTPRetransmissionRequest");
+  fail_unless_equals_int (events->len, nack_padding_cases[__i__].n_seqnums);
+  if (events->len > 0) {
+    const GstStructure *s =
+        gst_event_get_structure (g_ptr_array_index (events, 0));
+    guint seqnum, ssrc;
+
+    fail_unless (gst_structure_get_uint (s, "seqnum", &seqnum));
+    fail_unless_equals_int (seqnum, nack_padding_cases[__i__].seqnum);
+    fail_unless (gst_structure_get_uint (s, "ssrc", &ssrc));
+    fail_unless_equals_uint64 (ssrc, media_ssrc);
+  }
+  g_ptr_array_unref (events);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+static const struct
+{
+  guint8 fci[12];
+  guint fci_length;
+  guint8 padding[8];
+  guint pad_length;
+  guint n_requests;
+} fir_padding_cases[] = {
+  /* FIR for our SSRC followed by a word of padding */
+  {{0x12, 0x34, 0x56, 0x02, 0x01, 0, 0, 0}, 8,
+      {0x00, 0x00, 0x00, 0x04}, 4, 1},
+  /* Padding that looks like a FIR entry for our SSRC */
+  {{0xca, 0xfe, 0xba, 0xbe, 0x01, 0, 0, 0}, 8,
+      {0x12, 0x34, 0x56, 0x02, 0x00, 0x00, 0x00, 0x08}, 8, 0},
+  /* Our SSRC split between a partial FCI entry and the padding */
+  {{0xca, 0xfe, 0xba, 0xbe, 0x01, 0, 0, 0, 0x12, 0x34}, 10,
+      {0x56, 0x02}, 2, 0},
+  /* A half entry before the padding drops the FIR, whole entries too */
+  {{0x12, 0x34, 0x56, 0x02, 0x01, 0, 0, 0, 0x12, 0x34, 0x56, 0x02}, 12,
+      {0x00, 0x00, 0x00, 0x04}, 4, 0},
+};
+
+GST_START_TEST (test_receive_fir_padding)
+{
+  SessionHarness *h = session_harness_new ();
+  /* The low byte doubles as the padding count of the last case */
+  const guint32 media_ssrc = 0x12345602;
+  const guint32 sender_ssrc = 0x87654321;
+  GPtrArray *events;
+  guint i;
+
+  fail_unless_equals_int (GST_FLOW_OK,
+      session_harness_send_rtp (h, generate_test_buffer (0, media_ssrc)));
+  /* FIR is only handled from a known sender */
+  fail_unless_equals_int (GST_FLOW_OK,
+      session_harness_recv_rtp (h, generate_test_buffer (0, sender_ssrc)));
+
+  fail_unless_equals_int (GST_FLOW_OK, session_harness_recv_rtcp (h,
+          generate_padded_fb_rtcp (GST_RTCP_TYPE_PSFB, GST_RTCP_PSFB_TYPE_FIR,
+              sender_ssrc, 0, fir_padding_cases[__i__].fci,
+              fir_padding_cases[__i__].fci_length,
+              fir_padding_cases[__i__].padding,
+              fir_padding_cases[__i__].pad_length)));
+
+  events = pull_upstream_custom_events (h->send_rtp_h, "GstForceKeyUnit");
+  fail_unless_equals_int (events->len, fir_padding_cases[__i__].n_requests);
+  for (i = 0; i < events->len; i++) {
+    const GstStructure *s =
+        gst_event_get_structure (g_ptr_array_index (events, i));
+    guint ssrc;
+    gboolean all_headers;
+
+    fail_unless (gst_structure_get_uint (s, "ssrc", &ssrc));
+    fail_unless_equals_uint64 (ssrc, media_ssrc);
+    fail_unless (gst_structure_get_boolean (s, "all-headers", &all_headers));
+    fail_unless (all_headers);
+  }
+  g_ptr_array_unref (events);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* Key unit requests from a remote source, about the streams of a session that
+ * sends several (as when simulcasting). A session has a single sender SSRC
+ * for its feedback, so these are all requested by the same remote source. */
+#define KEY_UNIT_REQUESTER 0xAAAAAAAA
+#define KEY_UNIT_REQUESTER_2 0xBBBBBBBB
+#define KEY_UNIT_SSRC_A 0x11111111
+#define KEY_UNIT_SSRC_B 0x22222222
+#define KEY_UNIT_SSRC_C 0x33333333
+#define KEY_UNIT_START_TIME (10 * GST_SECOND)
+/* Requests are throttled for 2 RTT, which is 500 ms with this round-trip */
+#define KEY_UNIT_RTT (250 * GST_MSECOND)
+
+static const guint32 key_unit_ssrcs[] =
+    { KEY_UNIT_SSRC_A, KEY_UNIT_SSRC_B, KEY_UNIT_SSRC_C };
+
+typedef struct
+{
+  guint32 ssrc;
+  /* 0 if the report has no LSR, which makes the round-trip time unknown */
+  GstClockTime rtt;
+} KeyUnitReport;
+
+/* The NTP time as rtp_source_process_rb() computes it from @ntpns */
+static guint32
+ntp_short_format (GstClockTime ntpns)
+{
+  guint64 ntp =
+      gst_util_uint64_scale (ntpns, G_GUINT64_CONSTANT (1) << 32, GST_SECOND);
+
+  return ((ntp + 0xffff) >> 16) & 0xffffffff;
+}
+
+/* An RR with a report block per entry in @reports. When received at @ntpns,
+ * each gets the round-trip time of its entry. */
+static void
+add_rtcp_rr_packet (GstBuffer * gstbuf, guint32 sender_ssrc,
+    GstClockTime ntpns, const KeyUnitReport * reports, guint n_reports)
+{
+  GstRTCPPacket packet;
+  GstRTCPBuffer buffer = GST_RTCP_BUFFER_INIT;
+  guint i;
+
+  gst_rtcp_buffer_map (gstbuf, GST_MAP_READWRITE, &buffer);
+  fail_unless (gst_rtcp_buffer_add_packet (&buffer, GST_RTCP_TYPE_RR, &packet));
+  gst_rtcp_packet_rr_set_ssrc (&packet, sender_ssrc);
+  for (i = 0; i < n_reports; i++) {
+    guint32 lsr = 0;
+
+    if (reports[i].rtt != 0)
+      lsr = ntp_short_format (ntpns) -
+          gst_util_uint64_scale (reports[i].rtt, 65536, GST_SECOND);
+    fail_unless (gst_rtcp_packet_add_rb (&packet, reports[i].ssrc, 0, 0, 0, 0,
+            lsr, 0));
+  }
+  gst_rtcp_buffer_unmap (&buffer);
+}
+
+static void
+add_rtcp_pli_packet (GstBuffer * gstbuf, guint32 sender_ssrc,
+    guint32 media_ssrc)
+{
+  GstRTCPPacket packet;
+  GstRTCPBuffer buffer = GST_RTCP_BUFFER_INIT;
+
+  gst_rtcp_buffer_map (gstbuf, GST_MAP_READWRITE, &buffer);
+  fail_unless (gst_rtcp_buffer_add_packet (&buffer, GST_RTCP_TYPE_PSFB,
+          &packet));
+  gst_rtcp_packet_fb_set_type (&packet, GST_RTCP_PSFB_TYPE_PLI);
+  gst_rtcp_packet_fb_set_sender_ssrc (&packet, sender_ssrc);
+  gst_rtcp_packet_fb_set_media_ssrc (&packet, media_ssrc);
+  gst_rtcp_buffer_unmap (&buffer);
+}
+
+static void
+add_rtcp_fir_packet (GstBuffer * gstbuf, guint32 sender_ssrc,
+    const guint32 * media_ssrcs, guint n_ssrcs)
+{
+  GstRTCPPacket packet;
+  GstRTCPBuffer buffer = GST_RTCP_BUFFER_INIT;
+  guint8 *fci;
+  guint i;
+
+  gst_rtcp_buffer_map (gstbuf, GST_MAP_READWRITE, &buffer);
+  fail_unless (gst_rtcp_buffer_add_packet (&buffer, GST_RTCP_TYPE_PSFB,
+          &packet));
+  gst_rtcp_packet_fb_set_type (&packet, GST_RTCP_PSFB_TYPE_FIR);
+  gst_rtcp_packet_fb_set_sender_ssrc (&packet, sender_ssrc);
+  /* the media SSRCs are in the FCI */
+  gst_rtcp_packet_fb_set_media_ssrc (&packet, 0);
+  fail_unless (gst_rtcp_packet_fb_set_fci_length (&packet, 2 * n_ssrcs));
+  fci = gst_rtcp_packet_fb_get_fci (&packet);
+  for (i = 0; i < n_ssrcs; i++) {
+    GST_WRITE_UINT32_BE (fci + 8 * i, media_ssrcs[i]);
+    /* sequence number and reserved bytes */
+    GST_WRITE_UINT32_BE (fci + 8 * i + 4, 0x01000000);
+  }
+  gst_rtcp_buffer_unmap (&buffer);
+}
+
+static void
+session_harness_recv_rr (SessionHarness * h, guint32 sender_ssrc,
+    const KeyUnitReport * reports, guint n_reports)
+{
+  GstBuffer *buf = gst_rtcp_buffer_new (1000);
+
+  add_rtcp_rr_packet (buf, sender_ssrc,
+      gst_clock_get_time (GST_CLOCK (h->testclock)), reports, n_reports);
+  fail_unless_equals_int (GST_FLOW_OK, session_harness_recv_rtcp (h, buf));
+}
+
+static void
+session_harness_recv_pli (SessionHarness * h, guint32 sender_ssrc,
+    guint32 media_ssrc)
+{
+  GstBuffer *buf = gst_rtcp_buffer_new (1000);
+
+  add_rtcp_pli_packet (buf, sender_ssrc, media_ssrc);
+  fail_unless_equals_int (GST_FLOW_OK, session_harness_recv_rtcp (h, buf));
+}
+
+static void
+session_harness_recv_fir (SessionHarness * h, guint32 sender_ssrc,
+    const guint32 * media_ssrcs, guint n_ssrcs)
+{
+  GstBuffer *buf = gst_rtcp_buffer_new (1000);
+
+  add_rtcp_fir_packet (buf, sender_ssrc, media_ssrcs, n_ssrcs);
+  fail_unless_equals_int (GST_FLOW_OK, session_harness_recv_rtcp (h, buf));
+}
+
+/* A session sending the 3 streams, with an NTP time that follows the
+ * TestClock to be able to craft reports with a known round-trip time. */
+static SessionHarness *
+session_harness_new_key_unit_sender (void)
+{
+  SessionHarness *h = session_harness_new ();
+  guint i;
+
+  gst_util_set_object_arg (G_OBJECT (h->session), "ntp-time-source",
+      "clock-time");
+  gst_test_clock_set_time (h->testclock, KEY_UNIT_START_TIME);
+
+  for (i = 0; i < G_N_ELEMENTS (key_unit_ssrcs); i++)
+    fail_unless_equals_int (GST_FLOW_OK,
+        session_harness_send_rtp (h, generate_test_buffer (i,
+                key_unit_ssrcs[i])));
+
+  return h;
+}
+
+/* Verify, and consume, the key units requested from upstream since the last
+ * call: exactly the ones for @ssrcs, in that order. */
+static void
+fail_unless_key_unit_requests (SessionHarness * h, const guint32 * ssrcs,
+    guint n_ssrcs)
+{
+  GPtrArray *events =
+      pull_upstream_custom_events (h->send_rtp_h, "GstForceKeyUnit");
+  guint i;
+
+  fail_unless_equals_int (events->len, n_ssrcs);
+  for (i = 0; i < n_ssrcs; i++)
+    fail_unless_equals_uint64 (_get_ssrc_from_event (g_ptr_array_index (events,
+                i)), ssrcs[i]);
+
+  g_ptr_array_unref (events);
+}
+
+static guint
+session_harness_get_throttled_key_units (SessionHarness * h, guint32 ssrc)
+{
+  GObject *source = NULL;
+  GstStructure *stats = NULL;
+  guint count = G_MAXUINT;
+
+  g_signal_emit_by_name (h->internal_session, "get-source-by-ssrc", ssrc,
+      &source);
+  fail_unless (source != NULL);
+  g_object_get (source, "stats", &stats, NULL);
+  fail_unless (gst_structure_get_uint (stats, "recv-key-unit-throttled-count",
+          &count));
+
+  gst_structure_free (stats);
+  g_object_unref (source);
+
+  return count;
+}
+
+/* One PLI per stream used to be throttled as a single request, as they all
+ * come from the same remote source, so only the first one made it. */
+GST_START_TEST (test_receive_key_unit_several_ssrcs)
+{
+  SessionHarness *h = session_harness_new_key_unit_sender ();
+  const KeyUnitReport reports[] = {
+    {KEY_UNIT_SSRC_A, KEY_UNIT_RTT},
+    {KEY_UNIT_SSRC_B, KEY_UNIT_RTT},
+    {KEY_UNIT_SSRC_C, KEY_UNIT_RTT},
+  };
+  guint i;
+
+  if (__i__ == 0) {
+    /* all in the same compound packet */
+    GstBuffer *buf = gst_rtcp_buffer_new (1000);
+
+    add_rtcp_rr_packet (buf, KEY_UNIT_REQUESTER,
+        gst_clock_get_time (GST_CLOCK (h->testclock)), reports,
+        G_N_ELEMENTS (reports));
+    for (i = 0; i < G_N_ELEMENTS (key_unit_ssrcs); i++)
+      add_rtcp_pli_packet (buf, KEY_UNIT_REQUESTER, key_unit_ssrcs[i]);
+    fail_unless_equals_int (GST_FLOW_OK, session_harness_recv_rtcp (h, buf));
+  } else {
+    /* or in a packet each, a millisecond apart */
+    session_harness_recv_rr (h, KEY_UNIT_REQUESTER, reports,
+        G_N_ELEMENTS (reports));
+    for (i = 0; i < G_N_ELEMENTS (key_unit_ssrcs); i++) {
+      session_harness_recv_pli (h, KEY_UNIT_REQUESTER, key_unit_ssrcs[i]);
+      gst_test_clock_advance_time (h->testclock, GST_MSECOND);
+    }
+  }
+
+  fail_unless_key_unit_requests (h, key_unit_ssrcs,
+      G_N_ELEMENTS (key_unit_ssrcs));
+  for (i = 0; i < G_N_ELEMENTS (key_unit_ssrcs); i++)
+    fail_unless_equals_int (0,
+        session_harness_get_throttled_key_units (h, key_unit_ssrcs[i]));
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_receive_key_unit_throttled_per_ssrc)
+{
+  SessionHarness *h = session_harness_new_key_unit_sender ();
+  const KeyUnitReport reports[] = { {KEY_UNIT_SSRC_A, KEY_UNIT_RTT} };
+  const guint32 a[] = { KEY_UNIT_SSRC_A };
+
+  session_harness_recv_rr (h, KEY_UNIT_REQUESTER, reports,
+      G_N_ELEMENTS (reports));
+
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, a, 1);
+
+  /* repeating it within 2 RTT is dropped, whether as PLI or FIR... */
+  gst_test_clock_advance_time (h->testclock, 100 * GST_MSECOND);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  gst_test_clock_advance_time (h->testclock, 100 * GST_MSECOND);
+  session_harness_recv_fir (h, KEY_UNIT_REQUESTER, a, 1);
+  fail_unless_key_unit_requests (h, NULL, 0);
+  fail_unless_equals_int (2,
+      session_harness_get_throttled_key_units (h, KEY_UNIT_SSRC_A));
+
+  /* ...and dropped requests do not extend the window, this is 550 ms after
+   * the forwarded one */
+  gst_test_clock_advance_time (h->testclock, 350 * GST_MSECOND);
+  session_harness_recv_fir (h, KEY_UNIT_REQUESTER, a, 1);
+  fail_unless_key_unit_requests (h, a, 1);
+
+  /* a PLI is throttled by that FIR */
+  gst_test_clock_advance_time (h->testclock, 100 * GST_MSECOND);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, NULL, 0);
+  fail_unless_equals_int (3,
+      session_harness_get_throttled_key_units (h, KEY_UNIT_SSRC_A));
+
+  /* the window is less than 2 RTT, relative to the forwarded FIR */
+  gst_test_clock_advance_time (h->testclock, 400 * GST_MSECOND - GST_NSECOND);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, NULL, 0);
+  gst_test_clock_advance_time (h->testclock, GST_NSECOND);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, a, 1);
+  fail_unless_equals_int (4,
+      session_harness_get_throttled_key_units (h, KEY_UNIT_SSRC_A));
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* The streams are throttled independently of each other */
+GST_START_TEST (test_receive_key_unit_throttled_per_ssrc_interleaved)
+{
+  SessionHarness *h = session_harness_new_key_unit_sender ();
+  const KeyUnitReport reports[] = {
+    {KEY_UNIT_SSRC_A, KEY_UNIT_RTT},
+    {KEY_UNIT_SSRC_B, KEY_UNIT_RTT},
+    {KEY_UNIT_SSRC_C, KEY_UNIT_RTT},
+  };
+  const guint32 a[] = { KEY_UNIT_SSRC_A };
+  const guint32 b[] = { KEY_UNIT_SSRC_B };
+  const guint32 c[] = { KEY_UNIT_SSRC_C };
+
+  session_harness_recv_rr (h, KEY_UNIT_REQUESTER, reports,
+      G_N_ELEMENTS (reports));
+
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, a, 1);
+
+  gst_test_clock_advance_time (h->testclock, 300 * GST_MSECOND);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_B);
+  fail_unless_key_unit_requests (h, b, 1);
+  /* still throttled for A */
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, NULL, 0);
+
+  gst_test_clock_advance_time (h->testclock, 300 * GST_MSECOND);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_C);
+  fail_unless_key_unit_requests (h, c, 1);
+  /* A is over, and B is still throttled */
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_B);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, a, 1);
+
+  fail_unless_equals_int (1,
+      session_harness_get_throttled_key_units (h, KEY_UNIT_SSRC_A));
+  fail_unless_equals_int (1,
+      session_harness_get_throttled_key_units (h, KEY_UNIT_SSRC_B));
+  fail_unless_equals_int (0,
+      session_harness_get_throttled_key_units (h, KEY_UNIT_SSRC_C));
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_receive_key_unit_two_requesters)
+{
+  SessionHarness *h = session_harness_new_key_unit_sender ();
+  const KeyUnitReport reports[] = { {KEY_UNIT_SSRC_A, KEY_UNIT_RTT} };
+  const guint32 a_twice[] = { KEY_UNIT_SSRC_A, KEY_UNIT_SSRC_A };
+
+  session_harness_recv_rr (h, KEY_UNIT_REQUESTER, reports,
+      G_N_ELEMENTS (reports));
+  session_harness_recv_rr (h, KEY_UNIT_REQUESTER_2, reports,
+      G_N_ELEMENTS (reports));
+
+  /* two remote sources can ask for the same stream */
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER_2, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, a_twice, 2);
+
+  /* and each is throttled by its own previous request */
+  gst_test_clock_advance_time (h->testclock, 100 * GST_MSECOND);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER_2, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, NULL, 0);
+  fail_unless_equals_int (2,
+      session_harness_get_throttled_key_units (h, KEY_UNIT_SSRC_A));
+
+  gst_test_clock_advance_time (h->testclock, 500 * GST_MSECOND);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER_2, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, a_twice, 2);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* A FIR for several streams is evaluated per stream, it was all or nothing */
+GST_START_TEST (test_receive_key_unit_fir_several_ssrcs)
+{
+  SessionHarness *h = session_harness_new_key_unit_sender ();
+  const KeyUnitReport reports[] = {
+    {KEY_UNIT_SSRC_A, KEY_UNIT_RTT},
+    {KEY_UNIT_SSRC_B, KEY_UNIT_RTT},
+    {KEY_UNIT_SSRC_C, KEY_UNIT_RTT},
+  };
+  const guint32 b[] = { KEY_UNIT_SSRC_B };
+  const guint32 a_and_c[] = { KEY_UNIT_SSRC_A, KEY_UNIT_SSRC_C };
+
+  session_harness_recv_rr (h, KEY_UNIT_REQUESTER, reports,
+      G_N_ELEMENTS (reports));
+
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_B);
+  fail_unless_key_unit_requests (h, b, 1);
+
+  /* only B is throttled */
+  gst_test_clock_advance_time (h->testclock, 100 * GST_MSECOND);
+  session_harness_recv_fir (h, KEY_UNIT_REQUESTER, key_unit_ssrcs,
+      G_N_ELEMENTS (key_unit_ssrcs));
+  fail_unless_key_unit_requests (h, a_and_c, 2);
+  fail_unless_equals_int (0,
+      session_harness_get_throttled_key_units (h, KEY_UNIT_SSRC_A));
+  fail_unless_equals_int (1,
+      session_harness_get_throttled_key_units (h, KEY_UNIT_SSRC_B));
+  fail_unless_equals_int (0,
+      session_harness_get_throttled_key_units (h, KEY_UNIT_SSRC_C));
+
+  /* 600 ms after A and C, 700 ms after B */
+  gst_test_clock_advance_time (h->testclock, 600 * GST_MSECOND);
+  session_harness_recv_fir (h, KEY_UNIT_REQUESTER, key_unit_ssrcs,
+      G_N_ELEMENTS (key_unit_ssrcs));
+  fail_unless_key_unit_requests (h, key_unit_ssrcs,
+      G_N_ELEMENTS (key_unit_ssrcs));
+
+  /* all are throttled */
+  gst_test_clock_advance_time (h->testclock, 100 * GST_MSECOND);
+  session_harness_recv_fir (h, KEY_UNIT_REQUESTER, key_unit_ssrcs,
+      G_N_ELEMENTS (key_unit_ssrcs));
+  fail_unless_key_unit_requests (h, NULL, 0);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_receive_key_unit_unknown_rtt)
+{
+  SessionHarness *h = session_harness_new_key_unit_sender ();
+  /* No LSR, so the round-trip time can not be computed */
+  const KeyUnitReport reports[] = { {KEY_UNIT_SSRC_A, 0} };
+  const guint32 a[] = { KEY_UNIT_SSRC_A };
+  const guint32 a_thrice[] =
+      { KEY_UNIT_SSRC_A, KEY_UNIT_SSRC_A, KEY_UNIT_SSRC_A };
+
+  session_harness_recv_rr (h, KEY_UNIT_REQUESTER, reports,
+      G_N_ELEMENTS (reports));
+
+  /* nothing to throttle with */
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  session_harness_recv_fir (h, KEY_UNIT_REQUESTER, a, 1);
+  fail_unless_key_unit_requests (h, a_thrice, 3);
+  fail_unless_equals_int (0,
+      session_harness_get_throttled_key_units (h, KEY_UNIT_SSRC_A));
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* An absurd round-trip time must not disable the key units */
+GST_START_TEST (test_receive_key_unit_rtt_capped)
+{
+  SessionHarness *h = session_harness_new_key_unit_sender ();
+  const KeyUnitReport reports[] = { {KEY_UNIT_SSRC_A, 6 * GST_SECOND} };
+  const guint32 a[] = { KEY_UNIT_SSRC_A };
+
+  session_harness_recv_rr (h, KEY_UNIT_REQUESTER, reports,
+      G_N_ELEMENTS (reports));
+
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, a, 1);
+
+  /* it is considered to be 500 ms, so 1 s of throttling */
+  gst_test_clock_advance_time (h->testclock, 500 * GST_MSECOND);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, NULL, 0);
+
+  gst_test_clock_advance_time (h->testclock, 600 * GST_MSECOND);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, a, 1);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* Without the sender SSRC, each stream is its own requester */
+GST_START_TEST (test_receive_key_unit_no_sender_ssrc)
+{
+  SessionHarness *h = session_harness_new_key_unit_sender ();
+  const KeyUnitReport reports[] = {
+    {KEY_UNIT_SSRC_A, KEY_UNIT_RTT},
+    {KEY_UNIT_SSRC_B, KEY_UNIT_RTT},
+    {KEY_UNIT_SSRC_C, KEY_UNIT_RTT},
+  };
+  const guint32 a[] = { KEY_UNIT_SSRC_A };
+
+  session_harness_recv_rr (h, KEY_UNIT_REQUESTER, reports,
+      G_N_ELEMENTS (reports));
+
+  session_harness_recv_pli (h, 0, KEY_UNIT_SSRC_A);
+  session_harness_recv_pli (h, 0, KEY_UNIT_SSRC_B);
+  session_harness_recv_pli (h, 0, KEY_UNIT_SSRC_C);
+  fail_unless_key_unit_requests (h, key_unit_ssrcs,
+      G_N_ELEMENTS (key_unit_ssrcs));
+
+  /* the round-trip time is known from the last report about that stream */
+  gst_test_clock_advance_time (h->testclock, 100 * GST_MSECOND);
+  session_harness_recv_pli (h, 0, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, NULL, 0);
+  fail_unless_equals_int (1,
+      session_harness_get_throttled_key_units (h, KEY_UNIT_SSRC_A));
+
+  gst_test_clock_advance_time (h->testclock, 500 * GST_MSECOND);
+  session_harness_recv_pli (h, 0, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, a, 1);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* Only the streams that the session sends can be requested */
+GST_START_TEST (test_receive_key_unit_not_our_ssrc)
+{
+  SessionHarness *h = session_harness_new_key_unit_sender ();
+  const KeyUnitReport reports[] = { {KEY_UNIT_SSRC_A, KEY_UNIT_RTT} };
+  const guint32 remote_ssrc = 0xCCCCCCCC;
+  const guint32 unknown_ssrc = 0xDDDDDDDD;
+  const guint32 fir_ssrcs[] = { remote_ssrc, unknown_ssrc, KEY_UNIT_SSRC_A };
+  const guint32 a[] = { KEY_UNIT_SSRC_A };
+
+  /* a stream that we receive */
+  fail_unless_equals_int (GST_FLOW_OK,
+      session_harness_recv_rtp (h, generate_test_buffer (0, remote_ssrc)));
+  session_harness_recv_rr (h, KEY_UNIT_REQUESTER, reports,
+      G_N_ELEMENTS (reports));
+
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, remote_ssrc);
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, unknown_ssrc);
+  session_harness_recv_fir (h, KEY_UNIT_REQUESTER, fir_ssrcs,
+      G_N_ELEMENTS (fir_ssrcs));
+  fail_unless_key_unit_requests (h, a, 1);
+  fail_unless_equals_int (0,
+      session_harness_get_throttled_key_units (h, KEY_UNIT_SSRC_A));
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* The round-trip time is the one of the report about the requested stream,
+ * or if there is none, of the last report that the requester sent. */
+GST_START_TEST (test_receive_key_unit_rtt_source)
+{
+  SessionHarness *h = session_harness_new_key_unit_sender ();
+  const guint32 a[] = { KEY_UNIT_SSRC_A };
+  const guint32 b[] = { KEY_UNIT_SSRC_B };
+  const guint32 a_and_b[] = { KEY_UNIT_SSRC_A, KEY_UNIT_SSRC_B };
+
+  if (__i__ == 0) {
+    /* The last report is about B, with a round-trip time that gives a
+     * 100 ms window. That one is not for A. */
+    const KeyUnitReport reports[] = {
+      {KEY_UNIT_SSRC_A, KEY_UNIT_RTT},
+      {KEY_UNIT_SSRC_B, KEY_UNIT_RTT / 5},
+    };
+
+    session_harness_recv_rr (h, KEY_UNIT_REQUESTER, reports,
+        G_N_ELEMENTS (reports));
+    session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+    session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_B);
+    fail_unless_key_unit_requests (h, a_and_b, 2);
+
+    gst_test_clock_advance_time (h->testclock, 300 * GST_MSECOND);
+    session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+    session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_B);
+    fail_unless_key_unit_requests (h, b, 1);
+  } else {
+    /* The report about A has no LSR, use the last report which is about B */
+    const KeyUnitReport reports[] = {
+      {KEY_UNIT_SSRC_A, 0},
+      {KEY_UNIT_SSRC_B, KEY_UNIT_RTT},
+    };
+
+    session_harness_recv_rr (h, KEY_UNIT_REQUESTER, reports,
+        G_N_ELEMENTS (reports));
+    session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+    fail_unless_key_unit_requests (h, a, 1);
+
+    gst_test_clock_advance_time (h->testclock, 100 * GST_MSECOND);
+    session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+    fail_unless_key_unit_requests (h, NULL, 0);
+    fail_unless_equals_int (1,
+        session_harness_get_throttled_key_units (h, KEY_UNIT_SSRC_A));
+  }
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_receive_key_unit_stream_replacement)
+{
+  SessionHarness *h = session_harness_new_key_unit_sender ();
+  const KeyUnitReport reports[] = { {KEY_UNIT_SSRC_A, KEY_UNIT_RTT} };
+  const guint32 a[] = { KEY_UNIT_SSRC_A };
+  GstClockTime request_time;
+  GstBuffer *buf;
+  GObject *source;
+  guint i;
+
+  g_object_set (h->session, "rtcp-min-interval", 20 * GST_MSECOND, NULL);
+  session_harness_recv_rr (h, KEY_UNIT_REQUESTER, reports,
+      G_N_ELEMENTS (reports));
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, a, 1);
+  request_time = gst_clock_get_time (GST_CLOCK (h->testclock));
+
+  g_signal_emit_by_name (h->session, "send-bye");
+  for (i = 0; i < 8; i++) {
+    session_harness_produce_rtcp (h, 1);
+    buf = session_harness_pull_rtcp (h);
+    fail_unless (buf != NULL);
+    gst_buffer_unref (buf);
+
+    source = NULL;
+    g_signal_emit_by_name (h->internal_session, "get-source-by-ssrc",
+        KEY_UNIT_SSRC_A, &source);
+    if (source == NULL)
+      break;
+    g_object_unref (source);
+  }
+  fail_unless (source == NULL);
+  fail_unless (gst_clock_get_time (GST_CLOCK (h->testclock)) - request_time <
+      2 * KEY_UNIT_RTT);
+
+  fail_unless_equals_int (GST_FLOW_OK,
+      session_harness_send_rtp (h, generate_test_buffer (0, KEY_UNIT_SSRC_A)));
+  session_harness_recv_pli (h, KEY_UNIT_REQUESTER, KEY_UNIT_SSRC_A);
+  fail_unless_key_unit_requests (h, a, 1);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* Key unit requests made by a session, for the streams it receives */
+#define KEY_UNIT_OWN_SSRC 0xDEADBEEF
+
+typedef enum
+{
+  /* FIR rather than PLI */
+  KEY_UNIT_FIR = 1 << 0,
+  KEY_UNIT_REDUCED_SIZE = 1 << 1,
+  /* rtcp-key-unit-max-delay is 0, rather than the default */
+  KEY_UNIT_INSTANT = 1 << 2,
+} KeyUnitFlags;
+
+/* The packets of an RTCP buffer, like "RR SDES PLI(deadbeef>11111111)". The
+ * feedback has its sender SSRC and what it is about. A FIR has an item for
+ * each entry, with its sequence number: "FIR(deadbeef>11111111#1)". */
+static gchar *
+rtcp_buffer_describe (GstBuffer * buf)
+{
+  GstRTCPBuffer rtcp = GST_RTCP_BUFFER_INIT;
+  GstRTCPPacket packet;
+  GString *desc = g_string_new (NULL);
+  gboolean more;
+
+  fail_unless (gst_rtcp_buffer_validate_reduced (buf));
+  gst_rtcp_buffer_map (buf, GST_MAP_READ, &rtcp);
+
+  for (more = gst_rtcp_buffer_get_first_packet (&rtcp, &packet); more;
+      more = gst_rtcp_packet_move_to_next (&packet)) {
+    GstRTCPType type = gst_rtcp_packet_get_type (&packet);
+
+    if (desc->len > 0)
+      g_string_append_c (desc, ' ');
+
+    if (type == GST_RTCP_TYPE_SR) {
+      g_string_append (desc, "SR");
+    } else if (type == GST_RTCP_TYPE_RR) {
+      g_string_append (desc, "RR");
+    } else if (type == GST_RTCP_TYPE_SDES) {
+      g_string_append (desc, "SDES");
+    } else if (type == GST_RTCP_TYPE_PSFB
+        && gst_rtcp_packet_fb_get_type (&packet) == GST_RTCP_PSFB_TYPE_PLI) {
+      g_string_append_printf (desc, "PLI(%08x>%08x)",
+          gst_rtcp_packet_fb_get_sender_ssrc (&packet),
+          gst_rtcp_packet_fb_get_media_ssrc (&packet));
+    } else if (type == GST_RTCP_TYPE_PSFB
+        && gst_rtcp_packet_fb_get_type (&packet) == GST_RTCP_PSFB_TYPE_FIR) {
+      const guint8 *fci = gst_rtcp_packet_fb_get_fci (&packet);
+      guint n_entries = gst_rtcp_packet_fb_get_fci_length (&packet) / 2;
+      guint i;
+
+      for (i = 0; i < n_entries; i++)
+        g_string_append_printf (desc, "%sFIR(%08x>%08x#%u)", i > 0 ? " " : "",
+            gst_rtcp_packet_fb_get_sender_ssrc (&packet),
+            GST_READ_UINT32_BE (fci + 8 * i), fci[8 * i + 4]);
+    } else if (type == GST_RTCP_TYPE_RTPFB
+        && gst_rtcp_packet_fb_get_type (&packet) == GST_RTCP_RTPFB_TYPE_NACK) {
+      g_string_append_printf (desc, "NACK(%08x>%08x)",
+          gst_rtcp_packet_fb_get_sender_ssrc (&packet),
+          gst_rtcp_packet_fb_get_media_ssrc (&packet));
+    } else {
+      g_string_append_printf (desc, "?%u", type);
+    }
+  }
+
+  gst_rtcp_buffer_unmap (&rtcp);
+
+  return g_string_free (desc, FALSE);
+}
+
+typedef struct
+{
+  guint regular;
+  guint early;
+} RtcpPacketCounts;
+
+static gboolean
+count_rtcp_packets (G_GNUC_UNUSED GObject * rtpsession,
+    G_GNUC_UNUSED GstBuffer * rtcp_buffer, gboolean is_early,
+    RtcpPacketCounts * counts)
+{
+  if (is_early)
+    counts->early++;
+  else
+    counts->regular++;
+
+  return TRUE;
+}
+
+/* A session requesting key units for the first @n_streams streams of
+ * KEY_UNIT_SSRC_A, B and C. It has the RTCP timing of the session default, or
+ * the one of the instant path with KEY_UNIT_INSTANT. */
+static SessionHarness *
+session_harness_new_key_unit_requester (KeyUnitFlags flags, guint n_streams)
+{
+  SessionHarness *h = session_harness_new ();
+  guint i;
+
+  gst_caps_set_simple (h->caps,
+      (flags & KEY_UNIT_FIR) ? "rtcp-fb-ccm-fir" : "rtcp-fb-nack-pli",
+      G_TYPE_BOOLEAN, TRUE, NULL);
+  /* clear pt-map to remove the cached caps without the feedback */
+  g_signal_emit_by_name (h->session, "clear-pt-map");
+
+  g_object_set (h->internal_session, "internal-ssrc", KEY_UNIT_OWN_SSRC,
+      "rtcp-reduced-size", (flags & KEY_UNIT_REDUCED_SIZE) != 0, NULL);
+  if (flags & KEY_UNIT_INSTANT)
+    g_object_set (h->internal_session, "rtcp-key-unit-max-delay", (guint64) 0,
+        NULL);
+
+  for (i = 0; i < n_streams; i++)
+    fail_unless_equals_int (GST_FLOW_OK,
+        session_harness_recv_rtp (h, generate_test_buffer (0,
+                key_unit_ssrcs[i])));
+
+  /* wait for the RTCP thread to have settled, to ensure that the key unit
+   * requests are considered once they are made */
+  gst_test_clock_wait_for_next_pending_id (h->testclock, NULL);
+
+  return h;
+}
+
+/* The feedback of a key unit request, like "PLI(deadbeef>11111111)" */
+static gchar *
+key_unit_feedback (KeyUnitFlags flags, guint32 ssrc, guint fir_seqnum)
+{
+  if (flags & KEY_UNIT_FIR)
+    return g_strdup_printf ("FIR(%08x>%08x#%u)", KEY_UNIT_OWN_SSRC, ssrc,
+        fir_seqnum);
+
+  return g_strdup_printf ("PLI(%08x>%08x)", KEY_UNIT_OWN_SSRC, ssrc);
+}
+
+/* The whole packet for a key unit request. An early one has no report with
+ * reduced-size RTCP, unlike a regular one. */
+static gchar *
+key_unit_rtcp (KeyUnitFlags flags, gboolean early, guint32 ssrc,
+    guint fir_seqnum)
+{
+  gchar *feedback = key_unit_feedback (flags, ssrc, fir_seqnum);
+  gchar *rtcp;
+
+  if (early && (flags & KEY_UNIT_REDUCED_SIZE))
+    return feedback;
+
+  rtcp = g_strconcat ("RR SDES ", feedback, NULL);
+  g_free (feedback);
+
+  return rtcp;
+}
+
+/* A regular RTCP packet, then 1 ms on. An early packet at the time of the
+ * regular one looks like it to the rules for the early ones that follow, which
+ * would then not be held. */
+static void
+session_harness_send_regular_rtcp (SessionHarness * h)
+{
+  session_harness_produce_rtcp (h, 1);
+  gst_buffer_unref (session_harness_pull_rtcp (h));
+  gst_test_clock_advance_time (h->testclock, GST_MSECOND);
+}
+
+/* The description of the single packet that the RTCP thread has sent by the
+ * time it has settled */
+static gchar *
+session_harness_pull_rtcp_description (SessionHarness * h)
+{
+  GstBuffer *buf;
+  gchar *desc;
+
+  gst_test_clock_wait_for_next_pending_id (h->testclock, NULL);
+  fail_unless_equals_int (1, gst_harness_buffers_in_queue (h->rtcp_h));
+  buf = session_harness_pull_rtcp (h);
+  desc = rtcp_buffer_describe (buf);
+  gst_buffer_unref (buf);
+
+  return desc;
+}
+
+static void
+fail_unless_key_unit_rtcp_sent (SessionHarness * h, KeyUnitFlags flags,
+    gboolean early, guint32 ssrc, guint fir_seqnum)
+{
+  gchar *desc = session_harness_pull_rtcp_description (h);
+  gchar *expected = key_unit_rtcp (flags, early, ssrc, fir_seqnum);
+
+  fail_unless_equals_string (desc, expected);
+  g_free (desc);
+  g_free (expected);
+}
+
+static void
+fail_unless_no_rtcp_sent (SessionHarness * h)
+{
+  gst_test_clock_wait_for_next_pending_id (h->testclock, NULL);
+  fail_unless_equals_int (0, gst_harness_buffers_in_queue (h->rtcp_h));
+}
+
+#define fail_unless_clock_time(h, expected) \
+    fail_unless_equals_uint64 (expected, \
+        gst_clock_get_time (GST_CLOCK ((h)->testclock)))
+
+GST_START_TEST (test_rtcp_key_unit_max_delay_property)
+{
+  SessionHarness *h = session_harness_new ();
+  guint64 max_delay;
+
+  /* 5 s, as it was before there was a property */
+  g_object_get (h->internal_session, "rtcp-key-unit-max-delay", &max_delay,
+      NULL);
+  fail_unless_equals_uint64 (5 * GST_SECOND, max_delay);
+
+  g_object_set (h->internal_session, "rtcp-key-unit-max-delay", (guint64) 0,
+      NULL);
+  g_object_get (h->internal_session, "rtcp-key-unit-max-delay", &max_delay,
+      NULL);
+  fail_unless_equals_uint64 (0, max_delay);
+
+  g_object_set (h->internal_session, "rtcp-key-unit-max-delay",
+      200 * GST_MSECOND, NULL);
+  g_object_get (h->internal_session, "rtcp-key-unit-max-delay", &max_delay,
+      NULL);
+  fail_unless_equals_uint64 (200 * GST_MSECOND, max_delay);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* The first request after a regular RTCP packet is sent at once, in an early
+ * packet. The one for another stream right after it is sent at once too with
+ * the instant path. By default, the rules of RFC 4585 hold it until about T_rr
+ * after the early packet. */
+GST_START_TEST (test_request_key_unit_after_early_rtcp)
+{
+  KeyUnitFlags flags = __i__;
+  SessionHarness *h = session_harness_new_key_unit_requester (flags, 2);
+  GstClockTime start;
+  gchar *desc, *feedback;
+
+  session_harness_send_regular_rtcp (h);
+  start = gst_clock_get_time (GST_CLOCK (h->testclock));
+
+  session_harness_force_key_unit (h, 0, KEY_UNIT_SSRC_A, TEST_BUF_PT, NULL,
+      NULL);
+  fail_unless_key_unit_rtcp_sent (h, flags, TRUE, KEY_UNIT_SSRC_A, 1);
+  fail_unless_clock_time (h, start);
+
+  session_harness_force_key_unit (h, 0, KEY_UNIT_SSRC_B, TEST_BUF_PT, NULL,
+      NULL);
+  if (flags & KEY_UNIT_INSTANT) {
+    fail_unless_key_unit_rtcp_sent (h, flags, TRUE, KEY_UNIT_SSRC_B, 1);
+    fail_unless_clock_time (h, start);
+  } else {
+    fail_unless_no_rtcp_sent (h);
+
+    /* T_rr is several seconds with this session. The packet is an early one,
+     * or a regular one if it is also time for a report, so only the end of it
+     * is compared. */
+    session_harness_produce_rtcp (h, 1);
+    desc = session_harness_pull_rtcp_description (h);
+    feedback = key_unit_feedback (flags, KEY_UNIT_SSRC_B, 1);
+    fail_unless (g_str_has_suffix (desc, feedback), "unexpected %s", desc);
+    fail_unless (gst_clock_get_time (GST_CLOCK (h->testclock)) >=
+        start + GST_SECOND);
+    g_free (desc);
+    g_free (feedback);
+  }
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* There is no early packet before the first regular one: a request is sent in
+ * the first one, which is made at once with the instant path. */
+GST_START_TEST (test_request_key_unit_first_rtcp)
+{
+  KeyUnitFlags flags = __i__;
+  SessionHarness *h = session_harness_new_key_unit_requester (flags, 1);
+  RtcpPacketCounts counts = { 0, };
+  GstClockTime start = gst_clock_get_time (GST_CLOCK (h->testclock));
+
+  g_signal_connect (h->internal_session, "on-sending-rtcp",
+      G_CALLBACK (count_rtcp_packets), &counts);
+  fail_unless (gst_test_clock_get_next_entry_time (h->testclock) > start);
+
+  session_harness_force_key_unit (h, 0, KEY_UNIT_SSRC_A, TEST_BUF_PT, NULL,
+      NULL);
+  if (flags & KEY_UNIT_INSTANT) {
+    fail_unless_clock_time (h, start);
+  } else {
+    fail_unless_no_rtcp_sent (h);
+    session_harness_produce_rtcp (h, 1);
+    fail_unless (gst_clock_get_time (GST_CLOCK (h->testclock)) > start);
+  }
+
+  /* with the report, even with reduced-size RTCP */
+  fail_unless_key_unit_rtcp_sent (h, flags, FALSE, KEY_UNIT_SSRC_A, 1);
+  fail_unless_equals_int (1, counts.regular);
+  fail_unless_equals_int (0, counts.early);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* The streams of a bundled or simulcast session that a key unit is requested
+ * for together do not wait for the RTCP of one another: right after one is
+ * sent, the others are sent at once too, with the same sender SSRC. */
+GST_START_TEST (test_request_key_unit_several_ssrcs_instantly)
+{
+  KeyUnitFlags flags = KEY_UNIT_INSTANT | __i__;
+  SessionHarness *h = session_harness_new_key_unit_requester (flags, 3);
+  gboolean sent[3] = { FALSE, };
+  guint n_sent = 0, attempts, i;
+  GstClockTime start;
+
+  session_harness_send_regular_rtcp (h);
+  start = gst_clock_get_time (GST_CLOCK (h->testclock));
+
+  /* The first request is sent at once in any case, being after a regular
+   * packet. As it is sent before the next ones are made, they are held by
+   * default whatever the scheduling of the RTCP thread. */
+  session_harness_force_key_unit (h, 0, KEY_UNIT_SSRC_A, TEST_BUF_PT, NULL,
+      NULL);
+  fail_unless_key_unit_rtcp_sent (h, flags, TRUE, KEY_UNIT_SSRC_A, 1);
+
+  for (i = 1; i < 3; i++)
+    session_harness_force_key_unit (h, 0, key_unit_ssrcs[i], TEST_BUF_PT, NULL,
+        NULL);
+
+  /* in a packet or in several ones, depending on when the RTCP thread gets to
+   * them */
+  for (attempts = 0; n_sent < 2 && attempts < 10; attempts++) {
+    gst_test_clock_wait_for_next_pending_id (h->testclock, NULL);
+
+    while (gst_harness_buffers_in_queue (h->rtcp_h) > 0) {
+      GstBuffer *buf = session_harness_pull_rtcp (h);
+      gchar *desc = rtcp_buffer_describe (buf);
+
+      for (i = 1; i < 3; i++) {
+        gchar *feedback = key_unit_feedback (flags, key_unit_ssrcs[i], 1);
+
+        if (strstr (desc, feedback)) {
+          fail_if (sent[i], "%s sent twice", feedback);
+          sent[i] = TRUE;
+          n_sent++;
+        }
+        g_free (feedback);
+      }
+
+      g_free (desc);
+      gst_buffer_unref (buf);
+    }
+
+    if (n_sent < 2) {
+      /* A request that is made while the RTCP thread makes a packet is waited
+       * for at the time it was made, which the test clock does not release by
+       * itself. It is due, as that is the current time. */
+      GstClockID id = gst_test_clock_process_next_clock_id (h->testclock);
+
+      fail_unless (id != NULL, "%u of 2 sent, the others are held", n_sent);
+      gst_clock_id_unref (id);
+    }
+  }
+
+  fail_unless_equals_int (2, n_sent);
+  fail_unless_clock_time (h, start);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* A FIR has the sequence number of the stream, that goes up with each one */
+GST_START_TEST (test_request_fir_instantly)
+{
+  KeyUnitFlags flags =
+      KEY_UNIT_INSTANT | KEY_UNIT_FIR | (__i__ ? KEY_UNIT_REDUCED_SIZE : 0);
+  SessionHarness *h = session_harness_new_key_unit_requester (flags, 2);
+  GstClockTime start;
+
+  session_harness_send_regular_rtcp (h);
+  start = gst_clock_get_time (GST_CLOCK (h->testclock));
+
+  session_harness_force_key_unit (h, 0, KEY_UNIT_SSRC_A, TEST_BUF_PT, NULL,
+      NULL);
+  fail_unless_key_unit_rtcp_sent (h, flags, TRUE, KEY_UNIT_SSRC_A, 1);
+  session_harness_force_key_unit (h, 0, KEY_UNIT_SSRC_B, TEST_BUF_PT, NULL,
+      NULL);
+  fail_unless_key_unit_rtcp_sent (h, flags, TRUE, KEY_UNIT_SSRC_B, 1);
+  session_harness_force_key_unit (h, 0, KEY_UNIT_SSRC_A, TEST_BUF_PT, NULL,
+      NULL);
+  fail_unless_key_unit_rtcp_sent (h, flags, TRUE, KEY_UNIT_SSRC_A, 2);
+  fail_unless_clock_time (h, start);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* Early packets postpone the regular ones, which are still sent about as often
+ * as without them: an early packet becomes a regular one once an interval has
+ * passed since the last regular one. */
+GST_START_TEST (test_request_key_unit_instantly_regular_rtcp)
+{
+  KeyUnitFlags flags = KEY_UNIT_INSTANT | (__i__ ? KEY_UNIT_REDUCED_SIZE : 0);
+  SessionHarness *h = session_harness_new_key_unit_requester (flags, 1);
+  gchar *feedback = key_unit_feedback (flags, KEY_UNIT_SSRC_A, 1);
+  RtcpPacketCounts counts = { 0, };
+  GstClockTime now, last_regular, max_gap = 0;
+  guint i;
+
+  g_signal_connect (h->internal_session, "on-sending-rtcp",
+      G_CALLBACK (count_rtcp_packets), &counts);
+
+  session_harness_send_regular_rtcp (h);
+  last_regular = now = gst_clock_get_time (GST_CLOCK (h->testclock));
+
+  /* 10 seconds with a request every 100 ms, while regular RTCP is every 0.5 s
+   * or so for the session */
+  for (i = 0; i < 100; i++) {
+    guint regular = counts.regular;
+    gchar *desc;
+
+    gst_test_clock_advance_time (h->testclock, 100 * GST_MSECOND);
+    session_harness_force_key_unit (h, 0, KEY_UNIT_SSRC_A, TEST_BUF_PT, NULL,
+        NULL);
+    desc = session_harness_pull_rtcp_description (h);
+    fail_unless (g_str_has_suffix (desc, feedback), "unexpected %s", desc);
+    g_free (desc);
+
+    now = gst_clock_get_time (GST_CLOCK (h->testclock));
+    if (counts.regular > regular) {
+      max_gap = MAX (max_gap, now - last_regular);
+      last_regular = now;
+    }
+  }
+  max_gap = MAX (max_gap, now - last_regular);
+
+  fail_unless (max_gap <= 2 * GST_SECOND, "%u regular packets, up to %"
+      GST_TIME_FORMAT " apart", counts.regular, GST_TIME_ARGS (max_gap));
+
+  g_free (feedback);
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* NACK is sent at once whatever rtcp-key-unit-max-delay is, also right after a
+ * key unit request */
+GST_START_TEST (test_request_nack_after_key_unit)
+{
+  KeyUnitFlags flags = __i__ ? KEY_UNIT_INSTANT : 0;
+  SessionHarness *h = session_harness_new_key_unit_requester (flags, 1);
+  GstClockTime start;
+  gchar *desc;
+
+  session_harness_send_regular_rtcp (h);
+  start = gst_clock_get_time (GST_CLOCK (h->testclock));
+
+  session_harness_force_key_unit (h, 0, KEY_UNIT_SSRC_A, TEST_BUF_PT, NULL,
+      NULL);
+  fail_unless_key_unit_rtcp_sent (h, flags, TRUE, KEY_UNIT_SSRC_A, 1);
+
+  session_harness_rtp_retransmission_request (h, KEY_UNIT_SSRC_A, 1234, 0, 0,
+      0);
+  desc = session_harness_pull_rtcp_description (h);
+  fail_unless_equals_string (desc, "RR SDES NACK(deadbeef>11111111)");
+  fail_unless_clock_time (h, start);
+  g_free (desc);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* Memory that can be mapped, but neither shared nor copied */
+typedef struct
+{
+  GstMemory mem;
+  guint8 *data;
+} NoCopyMemory;
+
+typedef struct
+{
+  GstAllocator parent;
+} NoCopyAllocator;
+
+typedef struct
+{
+  GstAllocatorClass parent_class;
+} NoCopyAllocatorClass;
+
+GType no_copy_allocator_get_type (void);
+G_DEFINE_TYPE (NoCopyAllocator, no_copy_allocator, GST_TYPE_ALLOCATOR);
+
+static gpointer
+no_copy_mem_map (GstMemory * mem, G_GNUC_UNUSED gsize maxsize,
+    G_GNUC_UNUSED GstMapFlags flags)
+{
+  return ((NoCopyMemory *) mem)->data;
+}
+
+static void
+no_copy_mem_unmap (G_GNUC_UNUSED GstMemory * mem)
+{
+}
+
+static GstMemory *
+no_copy_mem_share (G_GNUC_UNUSED GstMemory * mem,
+    G_GNUC_UNUSED gssize offset, G_GNUC_UNUSED gssize size)
+{
+  return NULL;
+}
+
+static void
+no_copy_allocator_free (G_GNUC_UNUSED GstAllocator * allocator,
+    GstMemory * mem)
+{
+  g_free (((NoCopyMemory *) mem)->data);
+  g_free (mem);
+}
+
+static void
+no_copy_allocator_class_init (NoCopyAllocatorClass * klass)
+{
+  klass->parent_class.free = no_copy_allocator_free;
+}
+
+static void
+no_copy_allocator_init (NoCopyAllocator * self)
+{
+  GstAllocator *allocator = GST_ALLOCATOR_CAST (self);
+
+  allocator->mem_type = "NoCopyMemory";
+  allocator->mem_map = no_copy_mem_map;
+  allocator->mem_unmap = no_copy_mem_unmap;
+  allocator->mem_share = no_copy_mem_share;
+  allocator->mem_copy = no_copy_mem_share;
+}
+
+/* Moves the bytes of @buf into one memory from @allocator */
+static GstBuffer *
+buffer_in_no_copy_memory (GstAllocator * allocator, GstBuffer * buf)
+{
+  NoCopyMemory *mem = g_new0 (NoCopyMemory, 1);
+  gsize size = gst_buffer_get_size (buf);
+  GstBuffer *out = gst_buffer_new ();
+
+  mem->data = g_malloc (size);
+  gst_buffer_extract (buf, 0, mem->data, size);
+  gst_buffer_unref (buf);
+  gst_memory_init (GST_MEMORY_CAST (mem), 0, allocator, NULL, size, 0, 0,
+      size);
+  gst_buffer_append_memory (out, GST_MEMORY_CAST (mem));
+
+  return out;
+}
+
+GST_START_TEST (test_receive_feedback_copy_failure)
+{
+  SessionHarness *h = session_harness_new ();
+  GstAllocator *allocator = g_object_new (no_copy_allocator_get_type (), NULL);
+  const guint8 rr[] = { 0x80, 0xc9, 0x00, 0x01, 0x12, 0x34, 0x56, 0x78 };
+  const guint8 fci[] = { 0x00, 0x64, 0x00, 0x00 };
+  const guint32 media_ssrc = 0xDEADBEEF;
+  FeedbackFCIData fb = { 0, NULL };
+  GPtrArray *events;
+  GstBuffer *buf;
+
+  gst_object_ref_sink (allocator);
+  /* #0 only retains the NACK, #1 also copies its FCI for the signal */
+  if (__i__ == 1)
+    g_signal_connect (h->internal_session, "on-feedback-rtcp",
+        G_CALLBACK (record_feedback_fci_cb), &fb);
+
+  fail_unless_equals_int (GST_FLOW_OK,
+      session_harness_send_rtp (h, generate_test_buffer (0, media_ssrc)));
+
+  /* After an RR, so that neither copy covers the whole buffer */
+  buf = gst_buffer_append (gst_rtcp_buffer_new_copy_data (rr, sizeof (rr)),
+      generate_padded_fb_rtcp (GST_RTCP_TYPE_RTPFB, GST_RTCP_RTPFB_TYPE_NACK,
+          0x12345678, media_ssrc, fci, sizeof (fci), NULL, 0));
+  buf = buffer_in_no_copy_memory (allocator, buf);
+  fail_unless (gst_buffer_copy_region (buf, GST_BUFFER_COPY_MEMORY, 8,
+          16) == NULL);
+  fail_unless_equals_int (GST_FLOW_OK, session_harness_recv_rtcp (h, buf));
+
+  /* The NACK is still handled and the signal gets a copy of its FCI */
+  events = pull_upstream_custom_events (h->send_rtp_h,
+      "GstRTPRetransmissionRequest");
+  fail_unless_equals_int (events->len, 1);
+  g_ptr_array_unref (events);
+  fail_unless_equals_int (fb.count, __i__);
+  if (__i__ == 1) {
+    fail_unless (fb.fci != NULL);
+    fail_unless_equals_int (gst_buffer_get_size (fb.fci), sizeof (fci));
+    fail_unless_equals_int (gst_buffer_memcmp (fb.fci, 0, fci, sizeof (fci)),
+        0);
+  }
+  gst_clear_buffer (&fb.fci);
+
+  session_harness_free (h);
+  gst_object_unref (allocator);
 }
 
 GST_END_TEST;
@@ -4669,6 +6132,188 @@ GST_START_TEST (test_twcc_feedback_compact_runs)
   gst_event_unref (event);
   fail_unless (gst_harness_try_pull_upstream_event (h->send_rtp_h) == NULL);
   session_harness_free (h);
+}
+
+GST_END_TEST;
+
+typedef enum
+{
+  /* TWCC parses the FCI without the padding */
+  FB_PADDING_PARSED,
+  /* the padding covers the whole FCI */
+  FB_PADDING_EMPTY_FCI,
+  /* the padding reaches into the feedback header */
+  FB_PADDING_DROPPED,
+  /* rejected by gst_rtcp_buffer_validate_reduced() */
+  FB_PADDING_INVALID_RTCP,
+} FBPaddingResult;
+
+typedef struct
+{
+  guint8 fci[16];
+  guint fci_length;
+  guint8 padding[4];
+  guint pad_length;
+  FBPaddingResult result;
+  gint n_packets;
+  /* cumulative, -1 for received without delta */
+  gint delta_units[4];
+  guint packets_sent;
+  guint packets_recv;
+} TWCCFeedbackPaddingCase;
+
+static const TWCCFeedbackPaddingCase twcc_feedback_padding_cases[] = {
+  /* Chrome-style padding after three small deltas */
+  {{0xff, 0x00, 0x00, 0x03, 0, 0, 0, 0, 0x20, 0x03, 0x00, 0x50, 0x50}, 13,
+      {0x00, 0x00, 0x03}, 3, FB_PADDING_PARSED, 3, {0, 80, 160}, 3, 3},
+  /* One byte of padding after two chunks */
+  {{0xff, 0x00, 0x00, 0x03, 0, 0, 0, 0, 0x20, 0x01, 0x20, 0x02, 0x00, 0x50,
+          0x50}, 15, {0x01}, 1, FB_PADDING_PARSED, 3, {0, 80, 160}, 3, 3},
+  /* A whole word of padding */
+  {{0xff, 0x00, 0x00, 0x02, 0, 0, 0, 0, 0x20, 0x02, 0x00, 0x50}, 12,
+      {0x00, 0x00, 0x00, 0x04}, 4, FB_PADDING_PARSED, 2, {0, 80}, 2, 2},
+  /* A large delta ending where the padding starts */
+  {{0xff, 0x00, 0x00, 0x02, 0, 0, 0, 0, 0xd8, 0x00, 0x00, 0x00, 0x50}, 13,
+      {0x00, 0x00, 0x03}, 3, FB_PADDING_PARSED, 2, {0, 80}, 2, 2},
+  /* A compact run without deltas in the shortest possible FCI */
+  {{0xff, 0x00, 0x00, 0x04, 0, 0, 0, 0, 0x60, 0x04}, 10, {0x00, 0x02}, 2,
+      FB_PADDING_PARSED, 4, {-1, -1, -1, -1}, 4, 4},
+  /* The fourth small delta is missing, not taken from the padding */
+  {{0xff, 0x00, 0x00, 0x04, 0, 0, 0, 0, 0x20, 0x04, 0x00, 0x50, 0x50}, 13,
+      {0x00, 0x00, 0x03}, 3, FB_PADDING_PARSED, 3, {0, 80, 160}, 3, 3},
+  /* The fourth small delta is missing, not taken from the padding count */
+  {{0xff, 0x00, 0x00, 0x04, 0, 0, 0, 0, 0x20, 0x02, 0x20, 0x02, 0x00, 0x50,
+          0x50}, 15, {0x01}, 1, FB_PADDING_PARSED, 3, {0, 80, 160}, 3, 3},
+  /* A large delta truncated by the end of the FCI */
+  {{0xff, 0x00, 0x00, 0x03, 0, 0, 0, 0, 0xd6, 0x00, 0x00, 0x50, 0x01}, 13,
+      {0x00, 0x00, 0x03}, 3, FB_PADDING_PARSED, 2, {0, 80}, 2, 2},
+  /* A large delta missing, not taken from the padding */
+  {{0xff, 0x00, 0x00, 0x03, 0, 0, 0, 0, 0xd6, 0x00, 0x00, 0x50}, 12,
+      {0x00, 0x00, 0x00, 0x04}, 4, FB_PADDING_PARSED, 2, {0, 80}, 2, 2},
+  /* Padding count one byte longer than the FCI */
+  {{0xff, 0x00, 0x00, 0x02, 0, 0, 0, 0, 0x20, 0x02, 0x00, 0x50}, 12,
+      {0x00, 0x00, 0x00, 0x11}, 4, FB_PADDING_DROPPED, 0, {0}, 0, 0},
+  /* Padding count as long as the whole packet payload */
+  {{0xff, 0x00, 0x00, 0x02, 0, 0, 0, 0, 0x20, 0x02, 0x00, 0x50}, 12,
+      {0x00, 0x00, 0x00, 0x18}, 4, FB_PADDING_DROPPED, 0, {0}, 0, 0},
+  /* Padding count as long as the FCI */
+  {{0xff, 0x00, 0x00, 0x02, 0, 0, 0, 0, 0x20, 0x02, 0x00, 0x50}, 12,
+      {0x00, 0x00, 0x00, 0x10}, 4, FB_PADDING_EMPTY_FCI, 0, {0}, 0, 0},
+  /* Zero padding count */
+  {{0xff, 0x00, 0x00, 0x02, 0, 0, 0, 0, 0x20, 0x02, 0x00, 0x50}, 12,
+      {0x00, 0x00, 0x00, 0x00}, 4, FB_PADDING_INVALID_RTCP, 0, {0}, 0, 0},
+  /* Padding count longer than the packet */
+  {{0xff, 0x00, 0x00, 0x02, 0, 0, 0, 0, 0x20, 0x02, 0x00, 0x50}, 12,
+      {0x00, 0x00, 0x00, 0x19}, 4, FB_PADDING_INVALID_RTCP, 0, {0}, 0, 0},
+};
+
+GST_START_TEST (test_twcc_feedback_padding)
+{
+  const TWCCFeedbackPaddingCase *tc = &twcc_feedback_padding_cases[__i__];
+  const guint8 rr[] = { 0x80, 0xc9, 0x00, 0x01, 0, 0, 0, 1 };
+  guint layout;
+
+  /* standalone, last in a compound packet, not last in a compound packet */
+  for (layout = 0; layout < 3; layout++) {
+    SessionHarness *h = session_harness_new ();
+    FBPaddingResult result = tc->result;
+    FeedbackFCIData fb = { 0, NULL };
+    GPtrArray *events;
+    GstStructure *stats;
+    GstBuffer *buf;
+    gboolean have_twcc_stats;
+    guint packets_sent, packets_recv;
+    guint i;
+
+    /* TWCC seqnums BASE_SEQNUM .. BASE_SEQNUM + 3, as in the feedback */
+    session_harness_add_twcc_caps_for_pt (h, TEST_BUF_PT);
+    for (i = 0; i < 4; i++) {
+      fail_unless_equals_int (GST_FLOW_OK,
+          session_harness_send_rtp (h, generate_twcc_send_buffer (i, FALSE)));
+      session_harness_advance_and_crank (h, TEST_BUF_DURATION);
+    }
+    g_signal_connect (h->internal_session, "on-feedback-rtcp",
+        G_CALLBACK (record_feedback_fci_cb), &fb);
+
+    buf = generate_padded_fb_rtcp (GST_RTCP_TYPE_RTPFB,
+        GST_RTCP_RTPFB_TYPE_TWCC, TEST_BUF_SSRC, 0, tc->fci, tc->fci_length,
+        tc->padding, tc->pad_length);
+    if (layout == 1) {
+      buf = gst_buffer_append (gst_rtcp_buffer_new_copy_data (rr,
+              sizeof (rr)), buf);
+    } else if (layout == 2) {
+      buf = gst_buffer_append (buf, gst_rtcp_buffer_new_copy_data (rr,
+              sizeof (rr)));
+      result = FB_PADDING_INVALID_RTCP;
+    }
+    fail_unless_equals_int (gst_rtcp_buffer_validate_reduced (buf),
+        result != FB_PADDING_INVALID_RTCP);
+    fail_unless_equals_int (session_harness_recv_rtcp (h, buf), GST_FLOW_OK);
+
+    events = pull_upstream_custom_events (h->send_rtp_h, "RTPTWCCPackets");
+    fail_unless_equals_int (events->len, result == FB_PADDING_PARSED);
+    if (events->len > 0) {
+      GValueArray *packets =
+          g_value_get_boxed (gst_structure_get_value (gst_event_get_structure
+              (g_ptr_array_index (events, 0)), "packets"));
+
+      fail_unless_equals_int (packets->n_values, tc->n_packets);
+      for (i = 0; i < packets->n_values; i++) {
+        const GstStructure *packet =
+            gst_value_get_structure (g_value_array_get_nth (packets, i));
+        guint seqnum;
+        GstClockTime timestamp;
+        gboolean lost;
+
+        fail_unless (gst_structure_get_uint (packet, "seqnum", &seqnum));
+        fail_unless_equals_int (seqnum, (guint16) (BASE_SEQNUM + i));
+        fail_unless (gst_structure_get_clock_time (packet, "remote-ts",
+                &timestamp));
+        fail_unless (gst_structure_get_boolean (packet, "lost", &lost));
+        if (tc->delta_units[i] < 0) {
+          fail_unless_equals_clocktime (timestamp, GST_CLOCK_TIME_NONE);
+          fail_unless (lost);
+        } else {
+          fail_unless_equals_clocktime (timestamp,
+              TWCC_REF_TIME_INITIAL_OFFSET +
+              tc->delta_units[i] * TWCC_DELTA_UNIT);
+          fail_if (lost);
+        }
+      }
+    }
+    g_ptr_array_unref (events);
+
+    if (result == FB_PADDING_PARSED) {
+      fail_unless_equals_int (fb.count, 1);
+      fail_unless (fb.fci != NULL);
+      fail_unless_equals_int (gst_buffer_get_size (fb.fci), tc->fci_length);
+      fail_unless_equals_int (gst_buffer_memcmp (fb.fci, 0, tc->fci,
+              tc->fci_length), 0);
+    } else if (result == FB_PADDING_EMPTY_FCI) {
+      fail_unless_equals_int (fb.count, 1);
+      fail_unless (fb.fci == NULL);
+    } else {
+      fail_unless_equals_int (fb.count, 0);
+    }
+    gst_clear_buffer (&fb.fci);
+
+    g_mutex_lock (&h->lock);
+    have_twcc_stats = h->last_twcc_stats != NULL;
+    g_mutex_unlock (&h->lock);
+    fail_unless_equals_int (have_twcc_stats, result == FB_PADDING_PARSED);
+
+    stats = session_harness_get_twcc_stats_full (h, 4 * TEST_BUF_DURATION, 0);
+    fail_unless (gst_structure_get (stats,
+            "packets-sent", G_TYPE_UINT, &packets_sent,
+            "packets-recv", G_TYPE_UINT, &packets_recv, NULL));
+    fail_unless_equals_int (packets_sent,
+        result == FB_PADDING_PARSED ? tc->packets_sent : 0);
+    fail_unless_equals_int (packets_recv,
+        result == FB_PADDING_PARSED ? tc->packets_recv : 0);
+    gst_structure_free (stats);
+
+    session_harness_free (h);
+  }
 }
 
 GST_END_TEST;
@@ -7047,6 +8692,259 @@ GST_START_TEST (test_twcc_seqnum_wrap_gap_detection)
 
 GST_END_TEST;
 
+static void
+_count_rtptwcc_warns_log_func (GstDebugCategory * category,
+    GstDebugLevel level, G_GNUC_UNUSED const gchar * file,
+    G_GNUC_UNUSED const gchar * function, G_GNUC_UNUSED gint line,
+    G_GNUC_UNUSED GObject * object, G_GNUC_UNUSED GstDebugMessage * message,
+    gpointer user_data)
+{
+  if (level == GST_LEVEL_WARNING &&
+      g_strcmp0 (gst_debug_category_get_name (category), "rtptwcc") == 0)
+    g_atomic_int_inc ((gint *) user_data);
+}
+
+/* After a gap of more than 32768 packets some endpoints unwraps backwards and keeps
+ * reporting a stale block "ahead" of what we have sent: feedback starting at
+ * our in-flight packets, a long not-received run past our latest packet, then
+ * the stale block. */
+GST_START_TEST (test_twcc_feedback_beyond_sent)
+{
+  SessionHarness *h = session_harness_new ();
+  GstStructure *twcc_stats;
+  gint logged_warnings = 0;
+  gdouble loss_pct;
+  GArray *fci;
+  guint i;
+  const guint nbuffs = 20;
+  const guint16 base = BASE_SEQNUM + nbuffs - 10;
+  const guint16 count = 10 + 3000 + 4;
+  guint8 phantom[] = {
+    base >> 8, base & 0xff,
+    count >> 8, count & 0xff,
+    0x00, 0x00, 0x00,           /* reference time */
+    0x00,                       /* feedback packet count */
+    0x0b, 0xc2,                 /* run-length, not received: 3010 */
+    0x60, 0x04,                 /* run-length, received without delta: 4 */
+  };
+
+  session_harness_add_twcc_caps_for_pt (h, TEST_BUF_PT);
+  for (i = 0; i < nbuffs; i++) {
+    session_harness_send_rtp (h, generate_twcc_send_buffer (i, FALSE));
+    session_harness_advance_and_crank (h, TEST_BUF_DURATION);
+  }
+
+  gst_debug_set_threshold_for_name ("rtptwcc", GST_LEVEL_WARNING);
+  gst_debug_add_log_function (_count_rtptwcc_warns_log_func, &logged_warnings,
+      NULL);
+  /* the receiver repeats it on every report interval */
+  for (i = 0; i < 3; i++)
+    session_harness_recv_rtcp (h,
+        generate_twcc_feedback_rtcp (phantom, sizeof (phantom)));
+  gst_debug_remove_log_function_by_data (&logged_warnings);
+  gst_debug_unset_threshold_for_name ("rtptwcc");
+#ifndef GST_DISABLE_GST_DEBUG
+  fail_unless_equals_int (logged_warnings, 1);
+#endif
+
+  /* the 10 in-flight packets are not lost */
+  twcc_stats = session_harness_get_twcc_stats_full (h,
+      nbuffs * TEST_BUF_DURATION, 0);
+  fail_unless (gst_structure_get_double (twcc_stats, "packet-loss-pct",
+          &loss_pct));
+  fail_unless_equals_float (loss_pct, 0.0);
+  gst_structure_free (twcc_stats);
+
+  /* a normal feedback acknowledging all of them still counts */
+  fci = cook_fci (BASE_SEQNUM, 0, nbuffs, TRUE);
+  session_harness_recv_rtcp (h, generate_twcc_feedback_rtcp ((guint8 *)
+          fci->data, g_array_get_element_size (fci) * fci->len));
+  g_array_free (fci, TRUE);
+  twcc_stats = session_harness_get_twcc_stats_full (h,
+      nbuffs * TEST_BUF_DURATION, 0);
+  twcc_verify_stats (twcc_stats, TEST_BUF_BPS, TEST_BUF_BPS, nbuffs, nbuffs,
+      0.f, 0);
+  gst_structure_free (twcc_stats);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* In a feedback that reaches past our latest packet, not-received statuses
+ * followed by one of our received packets are still real losses. */
+GST_START_TEST (test_twcc_feedback_beyond_sent_keeps_loss)
+{
+  SessionHarness *h = session_harness_new ();
+  GstStructure *twcc_stats;
+  guint packets_sent, packets_recv;
+  gdouble loss_pct;
+  guint i;
+  const guint nbuffs = 20;
+  const guint16 count = 5 + 3 + 2 + 2000;
+  guint8 fci[] = {
+    BASE_SEQNUM >> 8, BASE_SEQNUM & 0xff,
+    count >> 8, count & 0xff,
+    0x00, 0x00, 0x00,           /* reference time */
+    0x00,                       /* feedback packet count */
+    0x60, 0x05,                 /* received without delta: 0..4 */
+    0x00, 0x03,                 /* not received: 5..7 */
+    0x60, 0x02,                 /* received without delta: 8..9 */
+    0x07, 0xd0,                 /* not received: 10..19, then never sent */
+  };
+
+  session_harness_add_twcc_caps_for_pt (h, TEST_BUF_PT);
+  for (i = 0; i < nbuffs; i++) {
+    session_harness_send_rtp (h, generate_twcc_send_buffer (i, FALSE));
+    session_harness_advance_and_crank (h, TEST_BUF_DURATION);
+  }
+
+  session_harness_recv_rtcp (h, generate_twcc_feedback_rtcp (fci,
+          sizeof (fci)));
+
+  /* 5..7 lost, 10..19 untouched */
+  twcc_stats = session_harness_get_twcc_stats_full (h,
+      nbuffs * TEST_BUF_DURATION, 0);
+  fail_unless (gst_structure_get (twcc_stats,
+          "packets-sent", G_TYPE_UINT, &packets_sent,
+          "packets-recv", G_TYPE_UINT, &packets_recv,
+          "packet-loss-pct", G_TYPE_DOUBLE, &loss_pct, NULL));
+  fail_unless_equals_int (packets_sent, 10);
+  fail_unless_equals_int (packets_recv, 7);
+  fail_unless_equals_float (loss_pct, 30.0);
+  gst_structure_free (twcc_stats);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+static GstBuffer *
+generate_twcc_run_feedback_rtcp (guint16 base_seqnum, guint16 count,
+    guint8 fb_pkt_count, gboolean received)
+{
+  const guint16 chunk = count | (received ? 0x6000 : 0x0000);
+  guint8 fci[] = {
+    base_seqnum >> 8, base_seqnum & 0xff,
+    count >> 8, count & 0xff,
+    0x00, 0x00, 0x00,           /* reference time */
+    fb_pkt_count,
+    chunk >> 8, chunk & 0xff,   /* one run-length chunk */
+  };
+
+  return generate_twcc_feedback_rtcp (fci, sizeof (fci));
+}
+
+/* A feedback covering none of our packets, whether it starts right after our
+ * latest packet or further ahead, must not mark our in-flight packets lost,
+ * nor stop the next feedback from finding real losses. The send history
+ * crosses the 0xFFFF -> 0 wrap. */
+GST_START_TEST (test_twcc_feedback_outside_sent)
+{
+  SessionHarness *h = session_harness_new ();
+  GstStructure *twcc_stats;
+  guint packets_sent, packets_recv;
+  gdouble loss_pct;
+  guint i;
+  const guint nbuffs = 256 + 20;        /* TWCC seqnums 0xFF00..0x0013 */
+  const guint16 last = (guint16) (BASE_SEQNUM + nbuffs - 1);
+
+  session_harness_add_twcc_caps_for_pt (h, TEST_BUF_PT);
+  for (i = 0; i < nbuffs; i++) {
+    session_harness_send_rtp (h, generate_twcc_send_buffer (i, FALSE));
+    session_harness_advance_and_crank (h, TEST_BUF_DURATION);
+  }
+
+  /* 0xFF00..0x0009 received, 0x000a..0x0013 in flight */
+  session_harness_recv_rtcp (h,
+      generate_twcc_run_feedback_rtcp (BASE_SEQNUM, nbuffs - 10, 0, TRUE));
+  session_harness_recv_rtcp (h,
+      generate_twcc_run_feedback_rtcp (last + 1, 50, 1, FALSE));
+  session_harness_recv_rtcp (h,
+      generate_twcc_run_feedback_rtcp (last + 11, 50, 2, FALSE));
+
+  twcc_stats = session_harness_get_twcc_stats_full (h,
+      nbuffs * TEST_BUF_DURATION, 0);
+  fail_unless (gst_structure_get (twcc_stats,
+          "packets-sent", G_TYPE_UINT, &packets_sent,
+          "packets-recv", G_TYPE_UINT, &packets_recv,
+          "packet-loss-pct", G_TYPE_DOUBLE, &loss_pct, NULL));
+  fail_unless_equals_int (packets_sent, nbuffs - 10);
+  fail_unless_equals_int (packets_recv, nbuffs - 10);
+  fail_unless_equals_float (loss_pct, 0.0);
+  gst_structure_free (twcc_stats);
+
+  /* the next feedback skips 0x000a..0x000e: those are lost */
+  session_harness_recv_rtcp (h,
+      generate_twcc_run_feedback_rtcp (last - 4, 5, 3, TRUE));
+
+  twcc_stats = session_harness_get_twcc_stats_full (h,
+      nbuffs * TEST_BUF_DURATION, 0);
+  fail_unless (gst_structure_get (twcc_stats,
+          "packets-sent", G_TYPE_UINT, &packets_sent,
+          "packets-recv", G_TYPE_UINT, &packets_recv, NULL));
+  fail_unless_equals_int (packets_sent, nbuffs);
+  fail_unless_equals_int (packets_recv, nbuffs - 5);
+  gst_structure_free (twcc_stats);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* A feedback reaching past our latest packet is only trusted up to the last
+ * of our packets it reports as received. The next feedback is expected to
+ * start right after that, so the packets it skips are still found lost. */
+GST_START_TEST (test_twcc_feedback_beyond_sent_then_gap)
+{
+  SessionHarness *h = session_harness_new ();
+  GstStructure *twcc_stats;
+  guint packets_sent, packets_recv;
+  gdouble loss_pct;
+  guint i;
+  const guint nbuffs = 20;
+  const guint16 base = BASE_SEQNUM + 10;
+  const guint16 count = 10 + 3000 + 4;
+  guint8 phantom[] = {
+    base >> 8, base & 0xff,
+    count >> 8, count & 0xff,
+    0x00, 0x00, 0x00,           /* reference time */
+    0x01,                       /* feedback packet count */
+    0x0b, 0xc2,                 /* run-length, not received: 3010 */
+    0x60, 0x04,                 /* run-length, received without delta: 4 */
+  };
+
+  session_harness_add_twcc_caps_for_pt (h, TEST_BUF_PT);
+  for (i = 0; i < nbuffs; i++) {
+    session_harness_send_rtp (h, generate_twcc_send_buffer (i, FALSE));
+    session_harness_advance_and_crank (h, TEST_BUF_DURATION);
+  }
+
+  /* 0..9 received, 10..19 in flight */
+  session_harness_recv_rtcp (h,
+      generate_twcc_run_feedback_rtcp (BASE_SEQNUM, 10, 0, TRUE));
+  session_harness_recv_rtcp (h,
+      generate_twcc_feedback_rtcp (phantom, sizeof (phantom)));
+  /* the next feedback skips 10..14: those are lost */
+  session_harness_recv_rtcp (h,
+      generate_twcc_run_feedback_rtcp (BASE_SEQNUM + 15, 5, 2, TRUE));
+
+  twcc_stats = session_harness_get_twcc_stats_full (h,
+      nbuffs * TEST_BUF_DURATION, 0);
+  fail_unless (gst_structure_get (twcc_stats,
+          "packets-sent", G_TYPE_UINT, &packets_sent,
+          "packets-recv", G_TYPE_UINT, &packets_recv,
+          "packet-loss-pct", G_TYPE_DOUBLE, &loss_pct, NULL));
+  fail_unless_equals_int (packets_sent, nbuffs);
+  fail_unless_equals_int (packets_recv, nbuffs - 5);
+  fail_unless_equals_float (loss_pct, 25.0);
+  gst_structure_free (twcc_stats);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
 /*
  * Stress-test for the race between rtp_twcc_stats_sent_pkt() (called from the
  * session thread under RTP_SESSION_LOCK) and rtp_twcc_stats_set_sock_ts()
@@ -7952,9 +9850,36 @@ rtpsession_suite (void)
   tcase_add_test (tc_chain, test_request_nack_packing);
   tcase_add_test (tc_chain, test_illegal_rtcp_fb_packet);
   tcase_add_test (tc_chain, test_illegal_rtcp_type_packet);
+  tcase_add_loop_test (tc_chain, test_receive_nack_padding, 0,
+      G_N_ELEMENTS (nack_padding_cases));
+  tcase_add_loop_test (tc_chain, test_receive_fir_padding, 0,
+      G_N_ELEMENTS (fir_padding_cases));
+  tcase_add_loop_test (tc_chain, test_receive_feedback_copy_failure, 0, 2);
   tcase_add_test (tc_chain, test_feedback_rtcp_race);
   tcase_add_test (tc_chain, test_receive_regular_pli);
   tcase_add_test (tc_chain, test_receive_pli_no_sender_ssrc);
+  tcase_add_loop_test (tc_chain, test_receive_pli_padding, 0, 2);
+  tcase_add_loop_test (tc_chain, test_receive_key_unit_several_ssrcs, 0, 2);
+  tcase_add_test (tc_chain, test_receive_key_unit_throttled_per_ssrc);
+  tcase_add_test (tc_chain,
+      test_receive_key_unit_throttled_per_ssrc_interleaved);
+  tcase_add_test (tc_chain, test_receive_key_unit_two_requesters);
+  tcase_add_test (tc_chain, test_receive_key_unit_fir_several_ssrcs);
+  tcase_add_test (tc_chain, test_receive_key_unit_unknown_rtt);
+  tcase_add_test (tc_chain, test_receive_key_unit_rtt_capped);
+  tcase_add_test (tc_chain, test_receive_key_unit_no_sender_ssrc);
+  tcase_add_test (tc_chain, test_receive_key_unit_not_our_ssrc);
+  tcase_add_loop_test (tc_chain, test_receive_key_unit_rtt_source, 0, 2);
+  tcase_add_test (tc_chain, test_receive_key_unit_stream_replacement);
+  tcase_add_test (tc_chain, test_rtcp_key_unit_max_delay_property);
+  tcase_add_loop_test (tc_chain, test_request_key_unit_after_early_rtcp, 0, 8);
+  tcase_add_loop_test (tc_chain, test_request_key_unit_first_rtcp, 0, 8);
+  tcase_add_loop_test (tc_chain,
+      test_request_key_unit_several_ssrcs_instantly, 0, 4);
+  tcase_add_loop_test (tc_chain, test_request_fir_instantly, 0, 2);
+  tcase_add_loop_test (tc_chain, test_request_key_unit_instantly_regular_rtcp,
+      0, 2);
+  tcase_add_loop_test (tc_chain, test_request_nack_after_key_unit, 0, 2);
   tcase_add_test (tc_chain, test_dont_send_rtcp_while_idle);
   tcase_add_test (tc_chain, test_send_rtcp_when_signalled);
   tcase_add_test (tc_chain, test_change_sent_sdes);
@@ -7994,6 +9919,8 @@ rtpsession_suite (void)
   tcase_add_loop_test (tc_chain, test_twcc_feedback_bounds, 0,
       G_N_ELEMENTS (twcc_feedback_bounds_cases));
   tcase_add_test (tc_chain, test_twcc_feedback_compact_runs);
+  tcase_add_loop_test (tc_chain, test_twcc_feedback_padding, 0,
+      G_N_ELEMENTS (twcc_feedback_padding_cases));
   tcase_add_test (tc_chain, test_twcc_delta_ts_rounding);
   tcase_add_test (tc_chain, test_twcc_double_gap);
   tcase_add_test (tc_chain, test_twcc_recv_packets_reordered);
@@ -8030,6 +9957,10 @@ rtpsession_suite (void)
   tcase_add_test (tc_chain, test_twcc_sent_packets_wrap);
   tcase_add_test (tc_chain, test_twcc_keep_queue_size);
   tcase_add_test (tc_chain, test_twcc_seqnum_wrap_gap_detection);
+  tcase_add_test (tc_chain, test_twcc_feedback_beyond_sent);
+  tcase_add_test (tc_chain, test_twcc_feedback_beyond_sent_keeps_loss);
+  tcase_add_test (tc_chain, test_twcc_feedback_outside_sent);
+  tcase_add_test (tc_chain, test_twcc_feedback_beyond_sent_then_gap);
   tcase_add_test (tc_chain, test_twcc_set_sock_ts_race);
   tcase_add_test (tc_chain, test_twcc_set_sock_ts_stats_race);
 

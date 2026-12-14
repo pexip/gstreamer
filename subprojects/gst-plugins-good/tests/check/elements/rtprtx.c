@@ -370,6 +370,227 @@ GST_START_TEST (test_rtxsend_configured_not_playing_cleans_up)
 
 GST_END_TEST;
 
+/* Creates an RTP packet as payloaders do, with the payload in its own
+ * read-only memory wrapping @payload. */
+static GstBuffer *
+create_rtp_buffer_with_payload_memory (guint32 ssrc, guint8 payload_type,
+    guint16 seqnum, guint8 csrc_count, guint8 * payload, gsize payload_size)
+{
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstBuffer *buf = gst_rtp_buffer_new_allocate (0, 0, csrc_count);
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_WRITE, &rtp));
+  gst_rtp_buffer_set_ssrc (&rtp, ssrc);
+  gst_rtp_buffer_set_payload_type (&rtp, payload_type);
+  gst_rtp_buffer_set_seq (&rtp, seqnum);
+  gst_rtp_buffer_unmap (&rtp);
+
+  gst_buffer_append_memory (buf, gst_memory_new_wrapped
+      (GST_MEMORY_FLAG_READONLY, payload, payload_size, 0, payload_size, NULL,
+          NULL));
+
+  return buf;
+}
+
+/* Checks that the payload of @rtxbuf after the OSN is @payload itself, not a
+ * copy of it. */
+static void
+check_rtx_payload_shared (GstBuffer * rtxbuf, const guint8 * payload,
+    gsize payload_size)
+{
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstMemory *mem;
+  GstMapInfo map;
+  guint idx, length;
+  gsize offset, skip;
+
+  /* doesn't map the payload, which would merge its memories */
+  fail_unless (gst_rtp_buffer_map (rtxbuf, GST_MAP_READ, &rtp));
+  fail_unless_equals_uint64 (gst_rtp_buffer_get_payload_len (&rtp),
+      2 + payload_size);
+  offset = gst_rtp_buffer_get_header_len (&rtp) + 2;
+  gst_rtp_buffer_unmap (&rtp);
+
+  fail_unless (gst_buffer_find_memory (rtxbuf, offset, payload_size, &idx,
+          &length, &skip));
+  fail_unless_equals_int (length, 1);
+  mem = gst_buffer_peek_memory (rtxbuf, idx);
+  fail_unless (gst_memory_map (mem, &map, GST_MAP_READ));
+  fail_unless (map.data + skip == payload);
+  gst_memory_unmap (mem, &map);
+}
+
+GST_START_TEST (test_rtxsend_shares_payload)
+{
+  const guint32 main_ssrc = 1234567;
+  const guint main_pt = 96;
+  const guint32 rtx_ssrc = 7654321;
+  const guint rtx_pt = 106;
+  static guint8 payload[100];
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstBuffer *buf;
+  gpointer ext_data;
+  guint ext_size;
+  GstHarness *h = gst_harness_new ("rtprtxsend");
+  GstStructure *ssrc_map =
+      create_rtx_map ("application/x-rtp-ssrc-map", main_ssrc, rtx_ssrc);
+  GstStructure *pt_map =
+      create_rtx_map ("application/x-rtp-pt-map", main_pt, rtx_pt);
+
+  g_object_set (h->element, "ssrc-map", ssrc_map, NULL);
+  g_object_set (h->element, "payload-type-map", pt_map, NULL);
+
+  gst_harness_set_src_caps_str (h, "application/x-rtp, "
+      "clock-rate = (int)90000");
+
+  memset (payload, 0x29, sizeof (payload));
+  buf = create_rtp_buffer_with_payload_memory (main_ssrc, main_pt, 5, 1,
+      payload, sizeof (payload));
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_WRITE, &rtp));
+  gst_rtp_buffer_set_timestamp (&rtp, 0x11223344);
+  gst_rtp_buffer_set_marker (&rtp, TRUE);
+  gst_rtp_buffer_set_csrc (&rtp, 0, 0xc5c5c5c5);
+  fail_unless (gst_rtp_buffer_add_extension_onebyte_header (&rtp, 1, "ext", 3));
+  gst_rtp_buffer_unmap (&rtp);
+
+  push_pull_and_verify (h, buf, FALSE, main_ssrc, main_pt, 5, 0, 0);
+
+  gst_harness_push_upstream_event (h, create_rtx_event (main_ssrc, main_pt, 5));
+  buf = gst_harness_pull (h);
+
+  check_rtx_payload_shared (buf, payload, sizeof (payload));
+
+  /* only the SSRC, sequence number and payload type are rewritten */
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+  fail_unless_equals_uint64 (gst_rtp_buffer_get_timestamp (&rtp), 0x11223344);
+  fail_unless (gst_rtp_buffer_get_marker (&rtp));
+  fail_if (gst_rtp_buffer_get_padding (&rtp));
+  fail_unless_equals_int (gst_rtp_buffer_get_csrc_count (&rtp), 1);
+  fail_unless_equals_uint64 (gst_rtp_buffer_get_csrc (&rtp, 0), 0xc5c5c5c5);
+  fail_unless (gst_rtp_buffer_get_extension_onebyte_header (&rtp, 1, 0,
+          &ext_data, &ext_size));
+  fail_unless_equals_int (ext_size, 3);
+  fail_unless_equals_int (memcmp (ext_data, "ext", 3), 0);
+  gst_rtp_buffer_unmap (&rtp);
+
+  verify_buf (buf, TRUE, rtx_ssrc, rtx_pt, 5, main_ssrc, 5);
+  gst_buffer_unref (buf);
+
+  gst_structure_free (ssrc_map);
+  gst_structure_free (pt_map);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtxsend_stuffing_shares_payload)
+{
+  const guint32 main_ssrc = 1234567;
+  const guint main_pt = 96;
+  const guint32 rtx_ssrc = 7654321;
+  const guint rtx_pt = 106;
+  static guint8 payload[20];
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstBuffer *buf;
+  GstHarness *h = gst_harness_new ("rtprtxsend");
+  GstStructure *ssrc_map =
+      create_rtx_map ("application/x-rtp-ssrc-map", main_ssrc, rtx_ssrc);
+  GstStructure *pt_map =
+      create_rtx_map ("application/x-rtp-pt-map", main_pt, rtx_pt);
+
+  g_object_set (h->element, "ssrc-map", ssrc_map, "payload-type-map", pt_map,
+      "stuffing-kbps", 2000, "stuffing-max-burst-packets", 1, NULL);
+
+  gst_harness_set_src_caps_str (h, "application/x-rtp, "
+      "clock-rate = (int)90000");
+
+  memset (payload, 0x29, sizeof (payload));
+  gst_harness_set_time (h, 0);
+  push_pull_and_verify (h, create_rtp_buffer_with_payload_memory (main_ssrc,
+          main_pt, 0, 0, payload, sizeof (payload)), FALSE, main_ssrc, main_pt,
+      0, 0, 0);
+
+  /* a second later, the budget is spent on stuffing: a padded RTX packet */
+  gst_harness_set_time (h, GST_SECOND);
+  push_pull_and_verify (h, create_rtp_buffer_with_payload_memory (main_ssrc,
+          main_pt, 1, 0, payload, sizeof (payload)), FALSE, main_ssrc, main_pt,
+      1, 0, 0);
+  buf = gst_harness_pull (h);
+
+  check_rtx_payload_shared (buf, payload, sizeof (payload));
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+  fail_unless (gst_rtp_buffer_get_padding (&rtp));
+  fail_unless_equals_uint64 (gst_buffer_get_size (buf),
+      gst_rtp_buffer_get_header_len (&rtp) + 2 + sizeof (payload) + 255);
+  gst_rtp_buffer_unmap (&rtp);
+
+  verify_buf (buf, TRUE, rtx_ssrc, rtx_pt, 0, -1, -1);
+  gst_buffer_unref (buf);
+
+  gst_structure_free (ssrc_map);
+  gst_structure_free (pt_map);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtxsend_original_with_padding)
+{
+  const guint32 main_ssrc = 1234567;
+  const guint main_pt = 96;
+  const guint32 rtx_ssrc = 7654321;
+  const guint rtx_pt = 106;
+  static guint8 packet[12 + 29 + 4];
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstBuffer *buf = gst_rtp_buffer_new_allocate (29, 4, 0);
+  GstHarness *h = gst_harness_new ("rtprtxsend");
+  GstStructure *ssrc_map =
+      create_rtx_map ("application/x-rtp-ssrc-map", main_ssrc, rtx_ssrc);
+  GstStructure *pt_map =
+      create_rtx_map ("application/x-rtp-pt-map", main_pt, rtx_pt);
+
+  g_object_set (h->element, "ssrc-map", ssrc_map, NULL);
+  g_object_set (h->element, "payload-type-map", pt_map, NULL);
+
+  gst_harness_set_src_caps_str (h, "application/x-rtp, "
+      "clock-rate = (int)90000");
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_WRITE, &rtp));
+  gst_rtp_buffer_set_ssrc (&rtp, main_ssrc);
+  gst_rtp_buffer_set_payload_type (&rtp, main_pt);
+  gst_rtp_buffer_set_seq (&rtp, 0);
+  memset (gst_rtp_buffer_get_payload (&rtp), 0x29, 29);
+  gst_rtp_buffer_unmap (&rtp);
+
+  /* in one memory, as packets received from the network are */
+  gst_buffer_extract (buf, 0, packet, sizeof (packet));
+  gst_buffer_unref (buf);
+  buf = gst_buffer_new_wrapped_full (GST_MEMORY_FLAG_READONLY, packet,
+      sizeof (packet), 0, sizeof (packet), NULL, NULL);
+
+  push_pull_and_verify (h, buf, FALSE, main_ssrc, main_pt, 0, 0, 0);
+
+  gst_harness_push_upstream_event (h, create_rtx_event (main_ssrc, main_pt, 0));
+  buf = gst_harness_pull (h);
+
+  /* the payload is shared, but the padding of the original packet is not
+   * retransmitted */
+  check_rtx_payload_shared (buf, packet + 12, 29);
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+  fail_if (gst_rtp_buffer_get_padding (&rtp));
+  gst_rtp_buffer_unmap (&rtp);
+
+  verify_buf (buf, TRUE, rtx_ssrc, rtx_pt, 0, main_ssrc, 0);
+  gst_buffer_unref (buf);
+
+  gst_structure_free (ssrc_map);
+  gst_structure_free (pt_map);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 
 GST_START_TEST (test_rtxreceive_empty_rtx_packet)
 {
@@ -721,6 +942,191 @@ GST_START_TEST (test_rtxreceive_chain_list_empty_rtx_packet)
 
   gst_buffer_list_unref (out_list);
   gst_structure_free (pt_map);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+/* Creates an rtprtxreceive harness, with RTX payload type 99 for
+ * @master_pt, that has requested the retransmission of packet #@seqnum. */
+static GstHarness *
+create_rtxreceive_harness (guint32 master_ssrc, guint master_pt, guint16 seqnum)
+{
+  GstHarness *h = gst_harness_new ("rtprtxreceive");
+  GstStructure *pt_map =
+      create_rtx_map ("application/x-rtp-pt-map", master_pt, 99);
+
+  g_object_set (h->element, "payload-type-map", pt_map, NULL);
+  gst_structure_free (pt_map);
+  gst_harness_set_src_caps_str (h, "application/x-rtp, "
+      "clock-rate = (int)90000");
+
+  gst_harness_push_upstream_event (h,
+      create_rtx_event (master_ssrc, master_pt, seqnum));
+
+  return h;
+}
+
+/* Checks that the payload of @buf is @payload itself, not a copy of it. */
+static void
+check_payload_shared (GstBuffer * buf, const guint8 * payload,
+    gsize payload_size)
+{
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstMemory *mem;
+  GstMapInfo map;
+  guint idx, length;
+  gsize offset, skip;
+
+  /* doesn't map the payload, which would merge its memories */
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+  fail_unless_equals_uint64 (gst_rtp_buffer_get_payload_len (&rtp),
+      payload_size);
+  offset = gst_rtp_buffer_get_header_len (&rtp);
+  gst_rtp_buffer_unmap (&rtp);
+
+  fail_unless (gst_buffer_find_memory (buf, offset, payload_size, &idx,
+          &length, &skip));
+  fail_unless_equals_int (length, 1);
+  mem = gst_buffer_peek_memory (buf, idx);
+  fail_unless (gst_memory_map (mem, &map, GST_MAP_READ));
+  fail_unless (map.data + skip == payload);
+  gst_memory_unmap (mem, &map);
+}
+
+GST_START_TEST (test_rtxreceive_shares_payload)
+{
+  const guint32 master_ssrc = 1234567;
+  const guint master_pt = 96;
+  /* header with a CSRC and a header extension, OSN and payload */
+  static guint8 packet[12 + 4 + 8 + 2 + 29];
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstBuffer *buf = gst_rtp_buffer_new_allocate (2 + 29, 0, 1);
+  gpointer ext_data;
+  guint ext_size;
+  GstHarness *h = create_rtxreceive_harness (master_ssrc, master_pt, 100);
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_WRITE, &rtp));
+  gst_rtp_buffer_set_ssrc (&rtp, 7654321);
+  gst_rtp_buffer_set_payload_type (&rtp, 99);
+  gst_rtp_buffer_set_seq (&rtp, 200);
+  gst_rtp_buffer_set_timestamp (&rtp, 0x11223344);
+  gst_rtp_buffer_set_marker (&rtp, TRUE);
+  gst_rtp_buffer_set_csrc (&rtp, 0, 0xc5c5c5c5);
+  fail_unless (gst_rtp_buffer_add_extension_onebyte_header (&rtp, 1, "ext", 3));
+  memset (gst_rtp_buffer_get_payload (&rtp), 0x29, 2 + 29);
+  GST_WRITE_UINT16_BE (gst_rtp_buffer_get_payload (&rtp), 100);
+  gst_rtp_buffer_unmap (&rtp);
+
+  /* in one memory, as packets received from the network are */
+  fail_unless_equals_uint64 (gst_buffer_get_size (buf), sizeof (packet));
+  gst_buffer_extract (buf, 0, packet, sizeof (packet));
+  gst_buffer_unref (buf);
+  buf = gst_buffer_new_wrapped_full (GST_MEMORY_FLAG_READONLY, packet,
+      sizeof (packet), 0, sizeof (packet), NULL, NULL);
+  GST_BUFFER_PTS (buf) = 10 * GST_MSECOND;
+
+  buf = gst_harness_push_and_pull (h, buf);
+
+  check_payload_shared (buf, packet + sizeof (packet) - 29, 29);
+
+  /* only the SSRC, sequence number and payload type are restored */
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+  fail_unless_equals_uint64 (gst_rtp_buffer_get_timestamp (&rtp), 0x11223344);
+  fail_unless (gst_rtp_buffer_get_marker (&rtp));
+  fail_if (gst_rtp_buffer_get_padding (&rtp));
+  fail_unless_equals_int (gst_rtp_buffer_get_csrc_count (&rtp), 1);
+  fail_unless_equals_uint64 (gst_rtp_buffer_get_csrc (&rtp, 0), 0xc5c5c5c5);
+  fail_unless (gst_rtp_buffer_get_extension_onebyte_header (&rtp, 1, 0,
+          &ext_data, &ext_size));
+  fail_unless_equals_int (ext_size, 3);
+  fail_unless_equals_int (memcmp (ext_data, "ext", 3), 0);
+  gst_rtp_buffer_unmap (&rtp);
+  fail_unless_equals_uint64 (GST_BUFFER_PTS (buf), 10 * GST_MSECOND);
+  fail_unless (GST_BUFFER_FLAG_IS_SET (buf,
+          GST_RTP_BUFFER_FLAG_RETRANSMISSION));
+
+  verify_buf (buf, FALSE, master_ssrc, master_pt, 100, 0, 0);
+  gst_buffer_unref (buf);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtxreceive_shares_payload_memory)
+{
+  const guint32 master_ssrc = 1234567;
+  const guint master_pt = 96;
+  static guint8 payload[100];
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstBuffer *buf = gst_rtp_buffer_new_allocate (2, 0, 0);
+  GstHarness *h = create_rtxreceive_harness (master_ssrc, master_pt, 100);
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_WRITE, &rtp));
+  gst_rtp_buffer_set_ssrc (&rtp, 7654321);
+  gst_rtp_buffer_set_payload_type (&rtp, 99);
+  gst_rtp_buffer_set_seq (&rtp, 200);
+  GST_WRITE_UINT16_BE (gst_rtp_buffer_get_payload (&rtp), 100);
+  gst_rtp_buffer_unmap (&rtp);
+
+  /* the payload after the OSN in its own memory */
+  memset (payload, 0x29, sizeof (payload));
+  gst_buffer_append_memory (buf, gst_memory_new_wrapped
+      (GST_MEMORY_FLAG_READONLY, payload, sizeof (payload), 0,
+          sizeof (payload), NULL, NULL));
+
+  buf = gst_harness_push_and_pull (h, buf);
+
+  check_payload_shared (buf, payload, sizeof (payload));
+  verify_buf (buf, FALSE, master_ssrc, master_pt, 100, 0, 0);
+  gst_buffer_unref (buf);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtxreceive_drops_padding)
+{
+  const guint32 master_ssrc = 1234567;
+  const guint master_pt = 96;
+  /* its last byte is its length */
+  const guint8 padding[] = { 0xaa, 0xbb, 0xcc, 0x04 };
+  /* header, OSN, payload and padding */
+  static guint8 packet[12 + 2 + 29 + sizeof (padding)];
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstBuffer *buf = gst_rtp_buffer_new_allocate (2 + 29, sizeof (padding), 0);
+  GstHarness *h = create_rtxreceive_harness (master_ssrc, master_pt, 100);
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_WRITE, &rtp));
+  gst_rtp_buffer_set_ssrc (&rtp, 7654321);
+  gst_rtp_buffer_set_payload_type (&rtp, 99);
+  gst_rtp_buffer_set_seq (&rtp, 200);
+  memset (gst_rtp_buffer_get_payload (&rtp), 0x29, 2 + 29);
+  GST_WRITE_UINT16_BE (gst_rtp_buffer_get_payload (&rtp), 100);
+  gst_rtp_buffer_unmap (&rtp);
+  gst_buffer_fill (buf, sizeof (packet) - sizeof (padding), padding,
+      sizeof (padding));
+
+  /* in one memory, as packets received from the network are */
+  gst_buffer_extract (buf, 0, packet, sizeof (packet));
+  gst_buffer_unref (buf);
+  buf = gst_buffer_new_wrapped_full (GST_MEMORY_FLAG_READONLY, packet,
+      sizeof (packet), 0, sizeof (packet), NULL, NULL);
+
+  buf = gst_harness_push_and_pull (h, buf);
+
+  /* the padding is that of the RTX packet, not of the original packet */
+  fail_unless_equals_uint64 (gst_buffer_get_size (buf), 12 + 29);
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+  fail_if (gst_rtp_buffer_get_padding (&rtp));
+  gst_rtp_buffer_unmap (&rtp);
+  check_payload_shared (buf, packet + 12 + 2, 29);
+
+  verify_buf (buf, FALSE, master_ssrc, master_pt, 100, 0, 0);
+  gst_buffer_unref (buf);
+
   gst_harness_teardown (h);
 }
 
@@ -1750,6 +2156,167 @@ GST_START_TEST (test_rtxsend_header_extensions)
 
 GST_END_TEST;
 
+static gssize
+failing_write (G_GNUC_UNUSED GstRTPHeaderExtension * ext,
+    G_GNUC_UNUSED const GstBuffer * input_meta,
+    G_GNUC_UNUSED GstRTPHeaderExtensionFlags write_flags,
+    G_GNUC_UNUSED GstBuffer * output, G_GNUC_UNUSED guint8 * data,
+    G_GNUC_UNUSED gsize size)
+{
+  return -1;
+}
+
+static void
+failing_ext_class_init (gpointer klass, G_GNUC_UNUSED gpointer class_data)
+{
+  GST_RTP_HEADER_EXTENSION_CLASS (klass)->write = failing_write;
+}
+
+/* Creates the header extension for @uri, failing to write, as
+ * gst_rtp_header_extension_write() does on errors. */
+static GstRTPHeaderExtension *
+create_failing_ext (const gchar * uri)
+{
+  GstRTPHeaderExtension *ext = gst_rtp_header_extension_create_from_uri (uri);
+  gchar *name = g_strconcat ("Failing", G_OBJECT_TYPE_NAME (ext), NULL);
+  GType type = g_type_from_name (name);
+
+  if (!type) {
+    GTypeQuery query;
+
+    g_type_query (G_OBJECT_TYPE (ext), &query);
+    type = g_type_register_static_simple (G_OBJECT_TYPE (ext), name,
+        query.class_size, failing_ext_class_init, query.instance_size, NULL, 0);
+  }
+  g_free (name);
+  gst_object_unref (ext);
+
+  return g_object_new (type, NULL);
+}
+
+/* Adds the header extension @ext, as id @id, to the element of @h. */
+static void
+add_extension (GstHarness * h, GstRTPHeaderExtension * ext, guint8 id)
+{
+  gst_rtp_header_extension_set_id (ext, id);
+  g_signal_emit_by_name (h->element, "add-extension", ext);
+  gst_object_unref (ext);
+}
+
+/* Adds a one or two byte header extension with element @id holding @data to
+ * @buf, which is returned. */
+static GstBuffer *
+add_ext_element (GstBuffer * buf, gboolean two_byte, guint8 id,
+    const gchar * data)
+{
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  guint size = (guint) strlen (data);
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_WRITE, &rtp));
+  if (two_byte)
+    fail_unless (gst_rtp_buffer_add_extension_twobytes_header (&rtp, 0, id,
+            data, size));
+  else
+    fail_unless (gst_rtp_buffer_add_extension_onebyte_header (&rtp, id, data,
+            size));
+  gst_rtp_buffer_unmap (&rtp);
+
+  return buf;
+}
+
+/* Checks that the header extension of @buf is that of @orig, as is. */
+static void
+check_ext_copied_as_is (GstBuffer * buf, GstBuffer * orig)
+{
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstRTPBuffer orig_rtp = GST_RTP_BUFFER_INIT;
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+  fail_unless (gst_rtp_buffer_map (orig, GST_MAP_READ, &orig_rtp));
+  fail_unless_equals_uint64 (rtp.size[1], orig_rtp.size[1]);
+  fail_unless_equals_int (memcmp (rtp.data[1], orig_rtp.data[1],
+          orig_rtp.size[1]), 0);
+  gst_rtp_buffer_unmap (&orig_rtp);
+  gst_rtp_buffer_unmap (&rtp);
+}
+
+GST_START_TEST (test_rtxsend_rid_write_failure)
+{
+  GstHarness *h = gst_harness_new ("rtprtxsend");
+  GstStructure *ssrc_map =
+      create_rtx_map ("application/x-rtp-ssrc-map", 1234567, 7654321);
+  GstStructure *pt_map = create_rtx_map ("application/x-rtp-pt-map", 96, 99);
+  guint16 seqnum;
+
+  g_object_set (h->element, "ssrc-map", ssrc_map, "payload-type-map", pt_map,
+      NULL);
+  gst_structure_free (ssrc_map);
+  gst_structure_free (pt_map);
+  gst_harness_set_src_caps_str (h, "application/x-rtp, "
+      "clock-rate = (int)90000");
+  add_extension (h,
+      gst_rtp_header_extension_create_from_uri (RTPHDREXT_STREAM_ID), 1);
+  add_extension (h, create_failing_ext (RTPHDREXT_REPAIRED_STREAM_ID), 2);
+
+  /* the rid in a one byte extension, then in a two byte one */
+  for (seqnum = 100; seqnum <= 101; seqnum++) {
+    GstBuffer *buf = add_ext_element (create_rtp_buffer (1234567, 96, seqnum),
+        seqnum == 101, 1, "0");
+    GstBuffer *rtxbuf;
+
+    push_pull_and_verify (h, gst_buffer_ref (buf), FALSE, 1234567, 96, seqnum,
+        0, 0);
+    gst_harness_push_upstream_event (h, create_rtx_event (1234567, 96, seqnum));
+    rtxbuf = gst_harness_pull (h);
+    verify_buf (rtxbuf, TRUE, 7654321, 99, seqnum, 1234567, seqnum);
+    check_ext_copied_as_is (rtxbuf, buf);
+    gst_buffer_unref (rtxbuf);
+    gst_buffer_unref (buf);
+  }
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtxreceive_rid_write_failure)
+{
+  GstHarness *h = create_rtxreceive_harness (1234567, 96, 100);
+  guint16 osn;
+
+  add_extension (h, create_failing_ext (RTPHDREXT_STREAM_ID), 1);
+  add_extension (h,
+      gst_rtp_header_extension_create_from_uri (RTPHDREXT_REPAIRED_STREAM_ID),
+      2);
+
+  /* the rid in a one byte extension, then in a two byte one; the RTX stream
+   * is associated with the original one by the first packet */
+  for (osn = 100; osn <= 101; osn++) {
+    GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+    GstBuffer *buf = gst_rtp_buffer_new_allocate (2 + 29, 0, 0);
+    GstBuffer *outbuf;
+
+    fail_unless (gst_rtp_buffer_map (buf, GST_MAP_WRITE, &rtp));
+    gst_rtp_buffer_set_ssrc (&rtp, 7654321);
+    gst_rtp_buffer_set_payload_type (&rtp, 99);
+    gst_rtp_buffer_set_seq (&rtp, osn + 100);
+    memset (gst_rtp_buffer_get_payload (&rtp), 0x29, 2 + 29);
+    GST_WRITE_UINT16_BE (gst_rtp_buffer_get_payload (&rtp), osn);
+    gst_rtp_buffer_unmap (&rtp);
+    add_ext_element (buf, osn == 101, 2, "0");
+
+    outbuf = gst_harness_push_and_pull (h, gst_buffer_ref (buf));
+    verify_buf (outbuf, FALSE, 1234567, 96, osn, 0, 0);
+    check_ext_copied_as_is (outbuf, buf);
+    gst_buffer_unref (outbuf);
+    gst_buffer_unref (buf);
+  }
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_rtxsender_stuffing)
 {
   guint master_ssrc = 1234567;
@@ -2238,6 +2805,9 @@ rtprtx_suite (void)
   tcase_add_test (tc_chain, test_rtxsend_basic);
   tcase_add_test (tc_chain, test_rtxsend_disabled_enabled_disabled);
   tcase_add_test (tc_chain, test_rtxsend_configured_not_playing_cleans_up);
+  tcase_add_test (tc_chain, test_rtxsend_shares_payload);
+  tcase_add_test (tc_chain, test_rtxsend_stuffing_shares_payload);
+  tcase_add_test (tc_chain, test_rtxsend_original_with_padding);
 
   tcase_add_test (tc_chain, test_rtxreceive_empty_rtx_packet);
   tcase_add_test (tc_chain, test_rtxreceive_chain_list_passthrough);
@@ -2245,6 +2815,9 @@ rtprtx_suite (void)
   tcase_add_test (tc_chain, test_rtxreceive_chain_list_all_dropped);
   tcase_add_test (tc_chain, test_rtxreceive_chain_list_no_map_passthrough);
   tcase_add_test (tc_chain, test_rtxreceive_chain_list_empty_rtx_packet);
+  tcase_add_test (tc_chain, test_rtxreceive_shares_payload);
+  tcase_add_test (tc_chain, test_rtxreceive_shares_payload_memory);
+  tcase_add_test (tc_chain, test_rtxreceive_drops_padding);
   tcase_add_test (tc_chain, test_rtxsend_rtxreceive);
   tcase_add_test (tc_chain, test_rtxsend_rtxreceive_with_packet_loss);
   tcase_add_test (tc_chain, test_multi_rtxsend_rtxreceive_with_packet_loss);
@@ -2256,6 +2829,8 @@ rtprtx_suite (void)
   tcase_add_test (tc_chain, test_rtxqueue_max_size_time);
   tcase_add_test (tc_chain, test_rtxsender_clock_rate_map);
   tcase_add_test (tc_chain, test_rtxsend_header_extensions);
+  tcase_add_test (tc_chain, test_rtxsend_rid_write_failure);
+  tcase_add_test (tc_chain, test_rtxreceive_rid_write_failure);
   tcase_add_test (tc_chain, test_rtxsend_header_extensions_copy);
   tcase_add_test (tc_chain, test_rtxsender_copy_twcc_exthdr);
   tcase_add_test (tc_chain, test_rtxsender_copy_roi_exthdr);

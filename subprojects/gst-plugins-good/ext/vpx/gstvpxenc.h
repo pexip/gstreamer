@@ -66,6 +66,25 @@ struct _GstVPXEnc
   vpx_codec_ctx_t encoder;
   GMutex encoder_lock;
 
+  /* Guards what the property getters read, so that a getter never waits for
+   * an encode (vpx_codec_encode) or an encoder init (vpx_codec_enc_init),
+   * which run under encoder_lock:
+   *  - the cfg fields that are properties. The ones the encoder sets itself
+   *    (g_w, g_h, g_profile, g_bit_depth, g_input_bit_depth, g_timebase,
+   *    rc_twopass_stats_in) are not guarded, only set_format and
+   *    destroy_encoder write them, under encoder_lock
+   *  - ts_layer_flags and ts_layer_sync_flags, with the n_ts_* counts
+   *  - multipass_cache_prefix, deadline, bits_per_pixel, timebase_n,
+   *    timebase_d and the controls from tile_columns to max_intra_bitrate_pct
+   *  - the fields of GstVP9Enc
+   *
+   * Lock order: encoder_lock, then props_lock. Writing a guarded field needs
+   * both locks, reading it needs either one. The getters take only
+   * props_lock. Hold it just to read or write fields: never call libvpx,
+   * post a bus message, call g_warning or take another lock with it held.
+   */
+  GMutex props_lock;
+
   /* properties */
   vpx_codec_enc_cfg_t cfg;
   gboolean have_default_config;

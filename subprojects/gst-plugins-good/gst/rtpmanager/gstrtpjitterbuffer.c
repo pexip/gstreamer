@@ -156,6 +156,8 @@ enum
 #define DEFAULT_RTX_STATS_TIMEOUT   1000
 #define DEFAULT_MAX_RTCP_RTP_TIME_DIFF -1
 #define DEFAULT_MAX_DROPOUT_TIME    60000
+/* 1 keeps the historical behaviour: one buffer per gst_pad_push(). */
+#define DEFAULT_MAX_PUSH_BATCH      1
 #define DEFAULT_MAX_MISORDER_TIME   2000
 #define DEFAULT_RFC7273_SYNC        FALSE
 #define DEFAULT_ADD_REFERENCE_TIMESTAMP_META FALSE
@@ -204,6 +206,7 @@ enum
   PROP_RFC7273_REFERENCE_TIMESTAMP_META_ONLY,
   PROP_MIN_SYNC_INTERVAL,
   PROP_DUMP_QUEUE_THRESHOLD,
+  PROP_MAX_PUSH_BATCH,
 };
 
 #define JBUF_LOCK(priv)   G_STMT_START {			\
@@ -359,6 +362,7 @@ struct _GstRtpJitterBufferPrivate
   gint rtx_deadline_ms;
   gint max_rtcp_rtp_time_diff;
   guint32 max_dropout_time;
+  guint max_push_batch;
   guint32 max_misorder_time;
   guint faststart_min_packets;
   gboolean add_reference_timestamp_meta;
@@ -490,6 +494,7 @@ struct _GstRtpJitterBufferPrivate
   guint estimated_latency_ms;
   GstClockTimeDiff avg_clock_diff;
   guint64 latency_ext_rtptime;
+  guint64 latency_last_sender_time;
   guint64 instant_max_jitter_top;
   guint64 instant_max_jitter_bottom;
   guint64 etimatied_max_jitter_top;
@@ -997,6 +1002,27 @@ gst_rtp_jitter_buffer_class_init (GstRtpJitterBufferClass * klass)
           0, G_MAXUINT, DEFAULT_RTX_STATS_TIMEOUT,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
+  /**
+   * GstRtpJitterBuffer:max-push-batch:
+   *
+   * How many consecutive, in-order buffers may be pushed downstream in a
+   * single #GstBufferList. All the packets of a video frame carry the same
+   * RTP timestamp and so become ready together; pushing them one by one
+   * costs a JBUF_UNLOCK/JBUF_LOCK pair and a gst_pad_push() each.
+   *
+   * A batch always stops at anything that is not a plain buffer -- a lost
+   * packet, an event or a query -- so those keep their position in the
+   * stream, and at a sequence number gap.
+   *
+   * The default of 1 is the historical behaviour: one push per buffer.
+   */
+  g_object_class_install_property (gobject_class, PROP_MAX_PUSH_BATCH,
+      g_param_spec_uint ("max-push-batch", "Max push batch",
+          "Maximum number of consecutive in-order buffers pushed downstream "
+          "as one buffer list (1 = one push per buffer)",
+          1, 1024, DEFAULT_MAX_PUSH_BATCH,
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+
   g_object_class_install_property (gobject_class, PROP_MAX_DROPOUT_TIME,
       g_param_spec_uint ("max-dropout-time", "Max dropout time",
           "The maximum time (milliseconds) of missing packets tolerated.",
@@ -1315,6 +1341,7 @@ gst_rtp_jitter_buffer_init (GstRtpJitterBuffer * jitterbuffer)
   priv->rtx_stats_timeout = DEFAULT_RTX_STATS_TIMEOUT;
   priv->max_rtcp_rtp_time_diff = DEFAULT_MAX_RTCP_RTP_TIME_DIFF;
   priv->max_dropout_time = DEFAULT_MAX_DROPOUT_TIME;
+  priv->max_push_batch = DEFAULT_MAX_PUSH_BATCH;
   priv->max_misorder_time = DEFAULT_MAX_MISORDER_TIME;
   priv->faststart_min_packets = DEFAULT_FASTSTART_MIN_PACKETS;
   priv->add_reference_timestamp_meta = DEFAULT_ADD_REFERENCE_TIMESTAMP_META;
@@ -1332,6 +1359,7 @@ gst_rtp_jitter_buffer_init (GstRtpJitterBuffer * jitterbuffer)
   priv->avg_jitter = 0;
   priv->avg_clock_diff = -1;
   priv->latency_ext_rtptime = -1;
+  priv->latency_last_sender_time = -1;
   priv->instant_max_jitter_top = 0;
   priv->instant_max_jitter_bottom = 0;
   priv->etimatied_max_jitter_top = 0;
@@ -1976,6 +2004,7 @@ gst_rtp_jitter_buffer_flush_stop (GstRtpJitterBuffer * jitterbuffer)
   priv->last_dts = -1;
   priv->avg_clock_diff = -1;
   priv->latency_ext_rtptime = -1;
+  priv->latency_last_sender_time = -1;
   priv->instant_max_jitter_top = 0;
   priv->instant_max_jitter_bottom = 0;
   priv->etimatied_max_jitter_top = 0;
@@ -3051,9 +3080,53 @@ gst_rtp_jitter_buffer_handle_missing_packets (GstRtpJitterBuffer * jitterbuffer,
  * with some non-linear factor. Non-linearity is added to smooth out the temporal
  * fluctuations in "instant_max_jitter".
  * */
+
+/* Every value above is a moving average: on each update it moves a fixed
+ * fraction (1/16, 1/64, ...) of the way towards the newest measurement.
+ * These fractions were tuned for audio, which sends one packet every 20 ms.
+ * If every packet were one update, how fast the estimate reacts would depend
+ * on the packet rate: a video stream at 15 packets/s would take three times
+ * as long as audio to forget a late packet, and all the packets of one video
+ * frame would count as separate updates.
+ *
+ * So each update is weighted by the sender time since the previous packet,
+ * counted in steps of LATENCY_ESTIMATION_STEP. A packet sent 20 ms after the
+ * previous one is one step, which is exactly the original update. A packet
+ * sent 60 ms after it is three steps, and a packet with the same timestamp
+ * (the rest of a video frame) is zero steps. */
+#define LATENCY_ESTIMATION_STEP (20 * GST_MSECOND)
+
+/* The most sender time that one packet can count for. While a sender pauses
+ * (DTX, discontinuous transmission, or a video frozen on one picture) we learn
+ * nothing about the network, so the pause must not make the estimate forget
+ * the jitter it has seen. */
+#define LATENCY_ESTIMATION_MAX_ELAPSED (500 * GST_MSECOND)
+
+/* Returns the fraction of the remaining distance that a moving average covers
+ * in 'steps' steps, if it covers 1/divisor of it per step. After n steps,
+ * (1 - 1/divisor)^n of the distance is left. */
+static inline gdouble
+moving_average_fraction (gint divisor, gdouble steps)
+{
+  return 1.0 - pow (1.0 - 1.0 / divisor, steps);
+}
+
+/* Returns how far a moving average that is 'distance' away from the newest
+ * measurement moves towards it in 'steps' steps (see
+ * moving_average_fraction()). A single step uses integer division, as the
+ * code did before steps existed, so that a stream with one packet every
+ * 20 ms gives exactly the same results as before. */
+static inline gint64
+moving_average_move (gint64 distance, gint divisor, gdouble steps)
+{
+  if (steps == 1.0)
+    return distance / divisor;
+  return (gint64) (distance * moving_average_fraction (divisor, steps));
+}
+
 static inline void
 max_jitter_estimation (guint64 jitter, guint64 * short_estimation,
-    guint64 * long_estimation, gfloat decrease_factor)
+    guint64 * long_estimation, gfloat decrease_factor, gdouble steps)
 {
   const gint fast_decrease_factor = 64;
   const gint slow_decrease_factor = 256;
@@ -3061,30 +3134,32 @@ max_jitter_estimation (guint64 jitter, guint64 * short_estimation,
   if (jitter >= *short_estimation)
     *short_estimation = jitter;
   else {
-    *short_estimation -= ((*short_estimation - jitter) / fast_decrease_factor);
+    *short_estimation -= moving_average_move (*short_estimation - jitter,
+        fast_decrease_factor, steps);
   }
   diff = *long_estimation - *short_estimation;
   if (diff <= 0)
     *long_estimation = *short_estimation;
   else {
-    guint delta = diff / slow_decrease_factor;
+    guint64 delta = moving_average_move (diff, slow_decrease_factor, steps);
     gfloat ratio =
         1.f - ((gfloat) (*short_estimation) / (gfloat) (*long_estimation));
     *long_estimation -= delta * pow (ratio, (16.f * decrease_factor));
   }
 }
 
-/* The skew calculation resyncs on a delta this big, calling it a restarted
- * sender rather than jitter. Agree with it. */
+/* A restarted sender steps both the clock difference and its own timeline by
+ * at least this much. Neither on its own means a restart. */
 #define MAX_CLOCK_DIFF_STEP GST_SECOND
-
 static void
 estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
     guint32 rtptime)
 {
   gint64 jitter = 0;
   GstClockTimeDiff clock_diff = 0;
-  guint64 ext_rtptime;
+  GstClockTimeDiff elapsed;
+  gdouble steps;
+  guint64 ext_rtptime, sender_time;
   GstRtpJitterBufferPrivate *priv = jitterbuffer->priv;
 
   if (G_UNLIKELY (dts == GST_CLOCK_TIME_NONE) || priv->clock_rate <= 0)
@@ -3094,40 +3169,61 @@ estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
    * 2^32 / clock-rate. */
   ext_rtptime =
       gst_rtp_buffer_ext_timestamp (&priv->latency_ext_rtptime, rtptime);
+  sender_time =
+      gst_util_uint64_scale_int (ext_rtptime, GST_SECOND, priv->clock_rate);
 
   /* clock_diff - consists Cd + D + J where:
    * Cd - initial clock difference between sender and recover
    * D  - constant delay.
    * J  - jitter */
-  clock_diff =
-      ((gint64) dts - (gint64) gst_util_uint64_scale_int (ext_rtptime,
-          GST_SECOND, priv->clock_rate));
+  clock_diff = ((gint64) dts - (gint64) sender_time);
   if (priv->avg_clock_diff == -1) {
+    priv->avg_clock_diff = clock_diff;
+    priv->latency_last_sender_time = sender_time;
+    return;
+  }
+
+  /* A sender that restarted picks a new random rtptime base. The network did
+   * not change, so the jitter measured so far is still the best thing we know
+   * about it -- only the mean it is measured against has to follow, and this
+   * one step must not be counted as jitter itself. Telling a restart apart
+   * takes both halves: a packet that merely turns up late moves clock_diff on
+   * its own and stays jitter however large, while a sender that pauses and
+   * resumes moves the rtptime on its own and needs no rebase at all. */
+  if (ABS (clock_diff - priv->avg_clock_diff) > MAX_CLOCK_DIFF_STEP &&
+      ABS ((gint64) sender_time - (gint64) priv->latency_last_sender_time) >
+      MAX_CLOCK_DIFF_STEP) {
+    GST_WARNING_OBJECT (jitterbuffer,
+        "clock diff step of %" GST_STIME_FORMAT " with a sender time step of %"
+        GST_STIME_FORMAT ", rebase latency estimation",
+        GST_STIME_ARGS (clock_diff - priv->avg_clock_diff),
+        GST_STIME_ARGS ((gint64) sender_time -
+            (gint64) priv->latency_last_sender_time));
+    priv->latency_last_sender_time = sender_time;
     priv->avg_clock_diff = clock_diff;
     return;
   }
 
-  /* A sender that restarted picks a new random rtptime base, which is not
-   * jitter. Resync on it, or the estimate stays pinned for minutes. */
-  if (ABS (clock_diff - priv->avg_clock_diff) > MAX_CLOCK_DIFF_STEP) {
-    GST_WARNING_OBJECT (jitterbuffer,
-        "clock diff step of %" GST_STIME_FORMAT ", reset latency estimation",
-        GST_STIME_ARGS (clock_diff - priv->avg_clock_diff));
-    priv->avg_clock_diff = clock_diff;
-    priv->instant_max_jitter_top = 0;
-    priv->instant_max_jitter_bottom = 0;
-    priv->etimatied_max_jitter_top = 0;
-    priv->etimatied_max_jitter_bottom = 0;
-    priv->dencity_ratio = 0.5f;
-    priv->estimated_latency_ms = 0;
-    return;
-  }
+  /* Count how many steps this packet weighs (see LATENCY_ESTIMATION_STEP):
+   * - The later packets of a video frame have the same timestamp as the first
+   *   one and weigh zero steps. If one of them is later than the peaks, the
+   *   peaks still rise to it at once.
+   * - A pause in sending counts for at most LATENCY_ESTIMATION_MAX_ELAPSED.
+   * - A packet with an earlier timestamp than the previous one (reordered, or
+   *   a timeline that jumped back too little to be a restart) does not tell
+   *   how much time passed. It weighs one step. */
+  elapsed = (gint64) sender_time - (gint64) priv->latency_last_sender_time;
+  if (elapsed < 0)
+    elapsed = LATENCY_ESTIMATION_STEP;
+  elapsed = MIN (elapsed, LATENCY_ESTIMATION_MAX_ELAPSED);
+  steps = (gdouble) elapsed / LATENCY_ESTIMATION_STEP;
+  priv->latency_last_sender_time = sender_time;
 
   /* By averaging clock_diff we getting  (Cd + D) + Jm
    * where 'Jm' is mean of the jitter */
   priv->avg_clock_diff -=
-      ((priv->avg_clock_diff - clock_diff) / (gint) MIN (128, MAX (1,
-              priv->jitter_count)));
+      moving_average_move (priv->avg_clock_diff - clock_diff,
+      (gint) MIN (128, MAX (1, priv->jitter_count)), steps);
 
   /* Jitter is a deviation form the average clock_diff. */
   jitter = clock_diff - priv->avg_clock_diff;
@@ -3136,18 +3232,18 @@ estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
    * The bigger 'dencity_ratio' the faster decreasing the bottom jitter estimation,
    * but top estimation slower. If it 0.5 both top and bottom has equal decreasing factor. */
   priv->dencity_ratio -=
-      ((priv->dencity_ratio - (gfloat) (clock_diff <
-              priv->avg_clock_diff)) / 16.f);
+      (priv->dencity_ratio - (gfloat) (clock_diff < priv->avg_clock_diff)) *
+      moving_average_fraction (16, steps);
   priv->dencity_ratio = MIN (1., MAX (0., priv->dencity_ratio));
 
   /* Update estimations of max jiiter above the jitter mean. */
   max_jitter_estimation (MAX (0, jitter), &priv->instant_max_jitter_top,
-      &priv->etimatied_max_jitter_top, priv->dencity_ratio);
+      &priv->etimatied_max_jitter_top, priv->dencity_ratio, steps);
 
   /* Update estimations of max jiiter below the jitter mean. */
   max_jitter_estimation (ABS (MIN (0, jitter)),
       &priv->instant_max_jitter_bottom, &priv->etimatied_max_jitter_bottom,
-      (1.f - priv->dencity_ratio));
+      (1.f - priv->dencity_ratio), steps);
 
   priv->estimated_latency_ms =
       (priv->etimatied_max_jitter_top +
@@ -4246,6 +4342,180 @@ update_estimated_eos (GstRtpJitterBuffer * jitterbuffer,
   }
 }
 
+/* Pops one ITEM_TYPE_BUFFER and does every bit of work that belongs under
+ * JBUF_LOCK: timestamps, flags, seqnum bookkeeping and stats. The caller then
+ * releases the lock, posts *msg if it is set, and pushes the buffer.
+ *
+ * Splitting this out of pop_and_push_next() is what lets several buffers be
+ * prepared under one lock and leave as a single list; it also keeps the
+ * single-buffer path and the batched path sharing one copy of the logic.
+ *
+ * Must be called with the lock held and with a BUFFER item at the head of the
+ * queue. Returns the buffer to push; never NULL. */
+static GstBuffer *
+prepare_next_buffer (GstRtpJitterBuffer * jitterbuffer, guint seqnum,
+    GstMessage ** msg)
+{
+  GstRtpJitterBufferPrivate *priv = jitterbuffer->priv;
+  RTPJitterBufferItem *item;
+  GstBuffer *outbuf;
+  GstClockTime dts, pts;
+  gint percent = -1;
+
+  item = rtp_jitter_buffer_pop (priv->jbuf, &percent);
+  g_assert (item->type == ITEM_TYPE_BUFFER);
+
+  /* we need to make writable to change the flags and timestamps */
+  outbuf = gst_buffer_make_writable (item->data);
+
+  if (G_UNLIKELY (priv->discont)) {
+    /* set DISCONT flag when we missed a packet. We pushed the buffer writable
+     * into the jitterbuffer so we can modify now. */
+    GST_DEBUG_OBJECT (jitterbuffer, "mark output buffer discont");
+    GST_BUFFER_FLAG_SET (outbuf, GST_BUFFER_FLAG_DISCONT);
+    priv->discont = FALSE;
+  }
+  if (G_UNLIKELY (priv->ts_discont)) {
+    GST_BUFFER_FLAG_SET (outbuf, GST_BUFFER_FLAG_RESYNC);
+    priv->ts_discont = FALSE;
+  }
+
+  dts =
+      gst_segment_position_from_running_time (&priv->segment,
+      GST_FORMAT_TIME, item->dts);
+  pts =
+      gst_segment_position_from_running_time (&priv->segment,
+      GST_FORMAT_TIME, item->pts);
+
+  /* if this is a new frame, check if ts_offset needs to be updated */
+  if (pts != priv->last_pts) {
+    update_offset (jitterbuffer);
+  }
+
+  /* apply timestamp with offset to buffer now */
+  GST_BUFFER_DTS (outbuf) = apply_offset (jitterbuffer, dts);
+  GST_BUFFER_PTS (outbuf) = apply_offset (jitterbuffer, pts);
+
+  /* update the elapsed time when we need to check against the npt stop time. */
+  update_estimated_eos (jitterbuffer, item);
+
+  priv->last_pts = pts;
+  priv->last_out_time = GST_BUFFER_PTS (outbuf);
+
+  if (seqnum != -1) {
+    priv->last_popped_seqnum = seqnum;
+    priv->next_out_seqnum = (seqnum + item->count) & 0xffff;
+    GST_LOG_OBJECT (jitterbuffer, "Pushed out #%u, next expected #%u",
+        priv->last_popped_seqnum, priv->next_out_seqnum);
+  }
+  /* stats are read under the lock, so update them before releasing it */
+  priv->num_pushed++;
+  *msg = check_buffering_percent (jitterbuffer, percent);
+
+  item->data = NULL;
+  rtp_jitter_buffer_free_item (item);
+
+  GST_BUFFER_DTS (outbuf) = GST_CLOCK_TIME_NONE;
+
+  return outbuf;
+}
+
+/* Pops and pushes a run of consecutive in-order buffers as one list.
+ *
+ * The run stops at the first queue item that is not a plain buffer -- a lost
+ * packet, an event or a query -- so those keep their position relative to the
+ * buffers, which is what downstream FEC recovery relies on. It also stops at
+ * a sequence number gap and at the configured batch limit, so the lock is
+ * never held for an unbounded drain.
+ *
+ * Must be called with the lock held and with a BUFFER item at the head. */
+static GstFlowReturn
+pop_and_push_batch (GstRtpJitterBuffer * jitterbuffer, guint seqnum)
+{
+  GstRtpJitterBufferPrivate *priv = jitterbuffer->priv;
+  GstBufferList *outlist = NULL;
+  GstBuffer *first;
+  GQueue messages = G_QUEUE_INIT;
+  GstMessage *msg = NULL;
+  GstFlowReturn result;
+  guint batched = 1;
+
+  /* Held on its own until a second buffer is known to be coming. A run of one
+   * is not a rare case -- media interleaved with FEC or RED produces mostly
+   * runs of one -- and it should cost no more than the single-buffer path. */
+  first = prepare_next_buffer (jitterbuffer, seqnum, &msg);
+  if (msg)
+    g_queue_push_tail (&messages, msg);
+
+  while (batched < priv->max_push_batch) {
+    RTPJitterBufferItem *item;
+    guint next_seqnum;
+
+    /* In mode=buffer every pop re-evaluates the fill level, so the packet we
+     * just took may have dropped the queue below its low watermark and
+     * restarted buffering. The single-buffer path notices that the next time
+     * handle_next_buffer() runs; the batch has to notice it here, or it would
+     * drain straight through the watermark it is supposed to respect. */
+    if (rtp_jitter_buffer_is_buffering (priv->jbuf))
+      break;
+
+    item = rtp_jitter_buffer_peek (priv->jbuf);
+    /* Anything that is not a plain buffer ends the run: it has to travel
+     * through pop_and_push_next() to keep its place in the stream. */
+    if (item == NULL || item->type != ITEM_TYPE_BUFFER)
+      break;
+
+    next_seqnum = item->seqnum;
+    if (next_seqnum == -1 || priv->next_out_seqnum == -1)
+      break;
+    if (gst_rtp_buffer_compare_seqnum (priv->next_out_seqnum, next_seqnum) != 0)
+      break;
+
+    /* Only now is a list worth paying for. Size the hint by what is actually
+     * queued rather than by the cap: with a large max-push-batch the
+     * allocation would otherwise be dominated by the limit instead of by the
+     * run. num_packets() no longer counts the buffer already in hand, so add
+     * it back. */
+    if (outlist == NULL) {
+      outlist = gst_buffer_list_new_sized (MIN (priv->max_push_batch,
+              rtp_jitter_buffer_num_packets (priv->jbuf) + 1));
+      gst_buffer_list_add (outlist, first);
+      first = NULL;
+    }
+
+    msg = NULL;
+    gst_buffer_list_add (outlist, prepare_next_buffer (jitterbuffer,
+            next_seqnum, &msg));
+    if (msg)
+      g_queue_push_tail (&messages, msg);
+    batched++;
+  }
+
+  JBUF_UNLOCK (priv);
+
+  /* Messages must not be posted with the lock held. */
+  while ((msg = g_queue_pop_head (&messages)))
+    gst_element_post_message (GST_ELEMENT_CAST (jitterbuffer), msg);
+
+  if (outlist == NULL) {
+    GST_DEBUG_OBJECT (jitterbuffer, "Pushing a single buffer");
+    result = gst_pad_push (priv->srcpad, first);
+  } else {
+    GST_DEBUG_OBJECT (jitterbuffer, "Pushing a list of %u buffers", batched);
+    result = gst_pad_push_list (priv->srcpad, outlist);
+  }
+
+  JBUF_LOCK_CHECK (priv, out_flushing);
+
+  return result;
+
+  /* ERRORS */
+out_flushing:
+  {
+    return priv->srcresult;
+  }
+}
+
 /* take a buffer from the queue and push it */
 static GstFlowReturn
 pop_and_push_next (GstRtpJitterBuffer * jitterbuffer, guint seqnum)
@@ -4256,56 +4526,36 @@ pop_and_push_next (GstRtpJitterBuffer * jitterbuffer, guint seqnum)
   GstBuffer *outbuf = NULL;
   GstEvent *outevent = NULL;
   GstQuery *outquery = NULL;
-  GstClockTime dts, pts;
   gint percent = -1;
   gboolean do_push = TRUE;
   guint type;
-  GstMessage *msg;
+  GstMessage *msg = NULL;
 
-  /* when we get here we are ready to pop and push the buffer */
+  /* A plain buffer goes through the same preparation the batched path uses,
+   * so the two cannot drift apart. */
+  item = rtp_jitter_buffer_peek (priv->jbuf);
+  if (item != NULL && item->type == ITEM_TYPE_BUFFER) {
+    outbuf = prepare_next_buffer (jitterbuffer, seqnum, &msg);
+
+    JBUF_UNLOCK (priv);
+
+    if (msg)
+      gst_element_post_message (GST_ELEMENT_CAST (jitterbuffer), msg);
+
+    GST_DEBUG_OBJECT (jitterbuffer, "Pushing buffer %d, pts %" GST_TIME_FORMAT,
+        seqnum, GST_TIME_ARGS (GST_BUFFER_PTS (outbuf)));
+    result = gst_pad_push (priv->srcpad, outbuf);
+
+    JBUF_LOCK_CHECK (priv, out_flushing);
+
+    return result;
+  }
+
+  /* when we get here we are ready to pop and push the item */
   item = rtp_jitter_buffer_pop (priv->jbuf, &percent);
   type = item->type;
 
   switch (type) {
-    case ITEM_TYPE_BUFFER:
-
-      /* we need to make writable to change the flags and timestamps */
-      outbuf = gst_buffer_make_writable (item->data);
-
-      if (G_UNLIKELY (priv->discont)) {
-        /* set DISCONT flag when we missed a packet. We pushed the buffer writable
-         * into the jitterbuffer so we can modify now. */
-        GST_DEBUG_OBJECT (jitterbuffer, "mark output buffer discont");
-        GST_BUFFER_FLAG_SET (outbuf, GST_BUFFER_FLAG_DISCONT);
-        priv->discont = FALSE;
-      }
-      if (G_UNLIKELY (priv->ts_discont)) {
-        GST_BUFFER_FLAG_SET (outbuf, GST_BUFFER_FLAG_RESYNC);
-        priv->ts_discont = FALSE;
-      }
-
-      dts =
-          gst_segment_position_from_running_time (&priv->segment,
-          GST_FORMAT_TIME, item->dts);
-      pts =
-          gst_segment_position_from_running_time (&priv->segment,
-          GST_FORMAT_TIME, item->pts);
-
-      /* if this is a new frame, check if ts_offset needs to be updated */
-      if (pts != priv->last_pts) {
-        update_offset (jitterbuffer);
-      }
-
-      /* apply timestamp with offset to buffer now */
-      GST_BUFFER_DTS (outbuf) = apply_offset (jitterbuffer, dts);
-      GST_BUFFER_PTS (outbuf) = apply_offset (jitterbuffer, pts);
-
-      /* update the elapsed time when we need to check against the npt stop time. */
-      update_estimated_eos (jitterbuffer, item);
-
-      priv->last_pts = pts;
-      priv->last_out_time = GST_BUFFER_PTS (outbuf);
-      break;
     case ITEM_TYPE_LOST:
       priv->discont = TRUE;
       if (!priv->do_lost)
@@ -4317,9 +4567,12 @@ pop_and_push_next (GstRtpJitterBuffer * jitterbuffer, guint seqnum)
     case ITEM_TYPE_QUERY:
       outquery = item->data;
       break;
+    default:
+      g_assert_not_reached ();
+      break;
   }
 
-  /* now we are ready to push the buffer. Save the seqnum and release the lock
+  /* now we are ready to push the item. Save the seqnum and release the lock
    * so the other end can push stuff in the queue again. */
   if (seqnum != -1) {
     priv->last_popped_seqnum = seqnum;
@@ -4348,18 +4601,6 @@ pop_and_push_next (GstRtpJitterBuffer * jitterbuffer, guint seqnum)
     gst_element_post_message (GST_ELEMENT_CAST (jitterbuffer), msg);
 
   switch (type) {
-    case ITEM_TYPE_BUFFER:
-      /* push buffer */
-      GST_DEBUG_OBJECT (jitterbuffer,
-          "Pushing buffer %d, dts %" GST_TIME_FORMAT ", pts %" GST_TIME_FORMAT,
-          seqnum, GST_TIME_ARGS (GST_BUFFER_DTS (outbuf)),
-          GST_TIME_ARGS (GST_BUFFER_PTS (outbuf)));
-      priv->num_pushed++;
-      GST_BUFFER_DTS (outbuf) = GST_CLOCK_TIME_NONE;
-      result = gst_pad_push (priv->srcpad, outbuf);
-
-      JBUF_LOCK_CHECK (priv, out_flushing);
-      break;
     case ITEM_TYPE_LOST:
     case ITEM_TYPE_EVENT:
       /* We got not enough consecutive packets with a huge gap, we can
@@ -4460,8 +4701,14 @@ handle_next_buffer (GstRtpJitterBuffer * jitterbuffer)
     gint gap = gst_rtp_buffer_compare_seqnum (next_seqnum, seqnum);
 
     if (G_LIKELY (gap == 0)) {
-      /* no missing packet, pop and push */
-      result = pop_and_push_next (jitterbuffer, seqnum);
+      /* no missing packet, pop and push. All the packets of a video frame
+       * share an RTP timestamp and so become ready together, so when
+       * batching is enabled take the whole run in one go: one lock cycle and
+       * one push instead of one of each per packet. */
+      if (item->type == ITEM_TYPE_BUFFER && priv->max_push_batch > 1)
+        result = pop_and_push_batch (jitterbuffer, seqnum);
+      else
+        result = pop_and_push_next (jitterbuffer, seqnum);
     } else if (G_UNLIKELY (gap < 0)) {
       /* if we have a packet that we already pushed or considered dropped, pop it
        * off and get the next packet */
@@ -5787,6 +6034,11 @@ gst_rtp_jitter_buffer_set_property (GObject * object,
       priv->max_rtcp_rtp_time_diff = g_value_get_int (value);
       JBUF_UNLOCK (priv);
       break;
+    case PROP_MAX_PUSH_BATCH:
+      JBUF_LOCK (priv);
+      priv->max_push_batch = g_value_get_uint (value);
+      JBUF_UNLOCK (priv);
+      break;
     case PROP_MAX_DROPOUT_TIME:
       JBUF_LOCK (priv);
       priv->max_dropout_time = g_value_get_uint (value);
@@ -5971,6 +6223,11 @@ gst_rtp_jitter_buffer_get_property (GObject * object,
     case PROP_MAX_RTCP_RTP_TIME_DIFF:
       JBUF_LOCK (priv);
       g_value_set_int (value, priv->max_rtcp_rtp_time_diff);
+      JBUF_UNLOCK (priv);
+      break;
+    case PROP_MAX_PUSH_BATCH:
+      JBUF_LOCK (priv);
+      g_value_set_uint (value, priv->max_push_batch);
       JBUF_UNLOCK (priv);
       break;
     case PROP_MAX_DROPOUT_TIME:

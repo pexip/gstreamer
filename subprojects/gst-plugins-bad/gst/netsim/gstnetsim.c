@@ -177,7 +177,12 @@ nsbuf_compare_time (gconstpointer a, gconstpointer b,
   const NetSimBuffer *buf_b = (NetSimBuffer *) b;
   GstClockTime ts_a = buf_a->arrival_time + buf_a->delay;
   GstClockTime ts_b = buf_b->arrival_time + buf_b->delay;
-  return ts_a - ts_b;
+
+  /* g_queue_insert_sorted() puts a buffer before the first one that compares
+   * equal, so buffers due at the same time keep their order by seqnum only */
+  if (ts_a != ts_b)
+    return ts_a < ts_b ? -1 : 1;
+  return nsbuf_compare_seqnum (a, b, NULL);
 }
 
 static gboolean
@@ -490,10 +495,15 @@ gst_new_sim_get_delay_ms (GstNetSim * netsim)
   return delay_ms;
 }
 
-static gint
-gst_new_sim_get_throttle_ms (GstNetSim * netsim, GstClockTime now)
+/* In nanoseconds rather than milliseconds: every buffer held back by a
+ * throttle is then due at exactly throttle_end_time, and they leave in the
+ * order they came in. Rounded to milliseconds, buffers that arrived at
+ * different points of a millisecond would be due at different points of the
+ * last millisecond of the throttle, and leave in any order. */
+static GstClockTime
+gst_new_sim_get_throttle_delay (GstNetSim * netsim, GstClockTime now)
 {
-  gint ret = 0;
+  GstClockTime ret = 0;
   GstClockTime start_time;
 
   /* we don't have a frequency or a delay, return 0 */
@@ -524,12 +534,13 @@ gst_new_sim_get_throttle_ms (GstNetSim * netsim, GstClockTime now)
 
   /* we are within the throttling window, delay all packets until throttle_end_time */
   if (now >= start_time) {
-    ret = GST_TIME_AS_MSECONDS (netsim->throttle_end_time - now);
+    ret = netsim->throttle_end_time - now;
   }
 
   return ret;
 }
 
+/* must be called with GST_NET_SIM_LOCK */
 static void
 gst_net_sim_queue_buffer (GstNetSim * netsim, GstBuffer * buf)
 {
@@ -541,14 +552,16 @@ gst_net_sim_queue_buffer (GstNetSim * netsim, GstBuffer * buf)
   }
 
   now = gst_clock_get_time (netsim->clock);
-  gint delay_ms = gst_new_sim_get_delay_ms (netsim);
-  delay_ms += gst_new_sim_get_throttle_ms (netsim, now);
+  GstClockTime delay = gst_new_sim_get_delay_ms (netsim) * GST_MSECOND;
+  delay += gst_new_sim_get_throttle_delay (netsim, now);
 
   NetSimBuffer *nsbuf = net_sim_buffer_new (buf, netsim->seqnum++,
-      now, delay_ms * GST_MSECOND);
+      now, delay);
 
-  if (delay_ms > 0) {
-    GST_DEBUG_OBJECT (netsim, "Delaying buffer with %dms", delay_ms);
+  /* the normal distribution can give a negative delay: it wraps around */
+  if (delay != 0) {
+    GST_DEBUG_OBJECT (netsim, "Delaying buffer with %" GST_STIME_FORMAT,
+        GST_STIME_ARGS ((GstClockTimeDiff) delay));
   }
 
   GST_DEBUG_OBJECT (netsim, "queue_size: %d, bits_in_queue: %u, bufsize: %u",
@@ -561,11 +574,9 @@ gst_net_sim_queue_buffer (GstNetSim * netsim, GstBuffer * buf)
     net_sim_buffer_free (nsbuf);
   } else {
     GST_DEBUG_OBJECT (netsim, "queueing buf #%u", nsbuf->seqnum);
-    GST_NET_SIM_LOCK (netsim);
     g_queue_insert_sorted (netsim->bqueue, nsbuf, netsim->compare_func, NULL);
     netsim->bits_in_queue += nsbuf->size_bits;
     GST_NET_SIM_SIGNAL (netsim);
-    GST_NET_SIM_UNLOCK (netsim);
   }
 }
 
@@ -574,6 +585,8 @@ gst_net_sim_chain (GstPad * pad, GstObject * parent, GstBuffer * buf)
 {
   GstNetSim *netsim = GST_NET_SIM_CAST (parent);
   gboolean dropped = FALSE;
+
+  GST_NET_SIM_LOCK (netsim);
 
   if (netsim->max_buffer_size
       && gst_buffer_get_size (buf) > (netsim->max_buffer_size)) {
@@ -615,6 +628,8 @@ gst_net_sim_chain (GstPad * pad, GstObject * parent, GstBuffer * buf)
       gst_net_sim_queue_buffer (netsim, buf);
     }
   }
+
+  GST_NET_SIM_UNLOCK (netsim);
 
   gst_buffer_unref (buf);
 
@@ -701,6 +716,7 @@ gst_net_sim_set_property (GObject * object,
 {
   GstNetSim *netsim = GST_NET_SIM_CAST (object);
 
+  GST_NET_SIM_LOCK (netsim);
   switch (prop_id) {
     case PROP_MIN_DELAY:
       netsim->min_delay = g_value_get_int (value);
@@ -760,6 +776,7 @@ gst_net_sim_set_property (GObject * object,
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
   }
+  GST_NET_SIM_UNLOCK (netsim);
 }
 
 static void
@@ -768,6 +785,7 @@ gst_net_sim_get_property (GObject * object,
 {
   GstNetSim *netsim = GST_NET_SIM_CAST (object);
 
+  GST_NET_SIM_LOCK (netsim);
   switch (prop_id) {
     case PROP_MIN_DELAY:
       g_value_set_int (value, netsim->min_delay);
@@ -821,6 +839,7 @@ gst_net_sim_get_property (GObject * object,
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
   }
+  GST_NET_SIM_UNLOCK (netsim);
 }
 
 

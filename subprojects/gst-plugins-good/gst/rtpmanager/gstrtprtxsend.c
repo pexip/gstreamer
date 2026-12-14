@@ -610,19 +610,16 @@ gst_rtp_rtx_send_get_ssrc_data (GstRtpRtxSend * rtx, guint32 ssrc)
   return data;
 }
 
-static GstMemory *
-rewrite_header_extensions (GstRtpRtxSend * rtx, GstRTPBuffer * rtp)
+/* Writes the header extension of @rtp, including its 4 byte header, to @dest,
+ * which has room for @size bytes, with the rtp-stream-id rewritten into a
+ * repaired-stream-id. Returns the number of bytes written. */
+static gsize
+rewrite_header_extensions (GstRtpRtxSend * rtx, GstRTPBuffer * rtp,
+    guint8 * dest, gsize size)
 {
-  gsize out_size = rtp->size[1] + 32;
   guint16 bit_pattern;
   guint8 *pdata;
   guint wordlen;
-  GstMemory *mem;
-  GstMapInfo map;
-
-  mem = gst_allocator_alloc (NULL, out_size, NULL);
-
-  gst_memory_map (mem, &map, GST_MAP_READWRITE);
 
   if (gst_rtp_buffer_get_extension_data (rtp, &bit_pattern, (gpointer) & pdata,
           &wordlen)) {
@@ -645,7 +642,7 @@ rewrite_header_extensions (GstRtpRtxSend * rtx, GstRTPBuffer * rtp)
       goto copy_as_is;
     }
 
-    GST_WRITE_UINT16_BE (map.data, bit_pattern);
+    GST_WRITE_UINT16_BE (dest, bit_pattern);
 
     while (TRUE) {
       guint8 read_id, read_len;
@@ -698,7 +695,7 @@ rewrite_header_extensions (GstRtpRtxSend * rtx, GstRTPBuffer * rtp)
         }
         if (rtx->rid_repaired) {
           guint8 write_id = gst_rtp_header_extension_get_id (rtx->rid_repaired);
-          gsize written;
+          gssize written;
           char *rid;
 
           g_object_get (rtx->rid_stream, "rid", &rid, NULL);
@@ -708,20 +705,20 @@ rewrite_header_extensions (GstRtpRtxSend * rtx, GstRTPBuffer * rtp)
           written =
               gst_rtp_header_extension_write (rtx->rid_repaired, rtp->buffer,
               ext_flags, rtx->dummy_writable,
-              &map.data[write_offset + hdr_unit_bytes],
-              map.size - write_offset - hdr_unit_bytes);
-          GST_TRACE_OBJECT (rtx->rid_repaired, "wrote %" G_GSIZE_FORMAT,
+              &dest[write_offset + hdr_unit_bytes],
+              size - write_offset - hdr_unit_bytes);
+          GST_TRACE_OBJECT (rtx->rid_repaired, "wrote %" G_GSSIZE_FORMAT,
               written);
           if (written <= 0) {
             GST_WARNING_OBJECT (rtx, "Failed to rewrite RID for RTX");
             goto copy_as_is;
           } else {
             if (ext_flags & GST_RTP_HEADER_EXTENSION_ONE_BYTE) {
-              map.data[write_offset] =
+              dest[write_offset] =
                   ((write_id & 0x0F) << 4) | ((written - 1) & 0x0F);
             } else if (ext_flags & GST_RTP_HEADER_EXTENSION_TWO_BYTE) {
-              map.data[write_offset] = write_id & 0xFF;
-              map.data[write_offset + 1] = written & 0xFF;
+              dest[write_offset] = write_id & 0xFF;
+              dest[write_offset + 1] = written & 0xFF;
             } else {
               g_assert_not_reached ();
               goto copy_as_is;
@@ -735,7 +732,7 @@ rewrite_header_extensions (GstRtpRtxSend * rtx, GstRTPBuffer * rtp)
          * of the rtx ssrc from the original ssrc. This may add extra data to
          * the header extension space that needs to be accounted for.
          */
-        memcpy (&map.data[write_offset], &pdata[read_offset - hdr_unit_bytes],
+        memcpy (&dest[write_offset], &pdata[read_offset - hdr_unit_bytes],
             read_len + hdr_unit_bytes);
         write_offset += read_len + hdr_unit_bytes;
       }
@@ -747,37 +744,37 @@ rewrite_header_extensions (GstRtpRtxSend * rtx, GstRTPBuffer * rtp)
     wordlen = write_offset / 4 + ((write_offset % 4) ? 1 : 0);
 
     /* wordlen in the ext data doesn't include the 4-byte header */
-    GST_WRITE_UINT16_BE (map.data + 2, wordlen - 1);
+    GST_WRITE_UINT16_BE (dest + 2, wordlen - 1);
 
     if (wordlen * 4 > write_offset)
-      memset (&map.data[write_offset], 0, wordlen * 4 - write_offset);
+      memset (&dest[write_offset], 0, wordlen * 4 - write_offset);
 
-    GST_MEMDUMP_OBJECT (rtx, "generated ext data", map.data, wordlen * 4);
+    GST_MEMDUMP_OBJECT (rtx, "generated ext data", dest, wordlen * 4);
   } else {
   copy_as_is:
     wordlen = rtp->size[1] / 4;
-    memcpy (map.data, rtp->data[1], rtp->size[1]);
+    memcpy (dest, rtp->data[1], rtp->size[1]);
     GST_LOG_OBJECT (rtx, "copying data as-is");
   }
 
-  gst_memory_unmap (mem, &map);
-  gst_memory_resize (mem, 0, wordlen * 4);
-
-  return mem;
+  return wordlen * 4;
 }
 
-/* Copy fixed header and extension. Add OSN before to copy payload
- * Copy memory to avoid to manually copy each rtp buffer field.
- */
+/* Creates the RTX packet for @buffer without copying its payload: a new
+ * memory holds the header and extension of @buffer, rewritten for the RTX
+ * stream, and the OSN, followed by the shared payload memory of @buffer and
+ * @padlen bytes of padding. The padding of @buffer itself is not
+ * retransmitted. */
 static GstBuffer *
 gst_rtp_rtx_buffer_new (GstRtpRtxSend * rtx, GstBuffer * buffer, guint8 padlen)
 {
   GstMemory *mem = NULL;
   GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
   GstRTPBuffer new_rtp = GST_RTP_BUFFER_INIT;
-  GstBuffer *new_buffer = gst_buffer_new ();
+  GstBuffer *new_buffer;
   GstMapInfo map;
-  guint payload_len = 0;
+  gsize hdrlen, extlen, ext_room;
+  guint payload_offset, payload_len;
   SSRCRtxData *data;
   guint32 ssrc;
   guint16 seqnum;
@@ -786,7 +783,12 @@ gst_rtp_rtx_buffer_new (GstRtpRtxSend * rtx, GstBuffer * buffer, guint8 padlen)
   guint32 orig_timestamp;
   guint8 fmtp;
 
-  gst_rtp_buffer_map (buffer, GST_MAP_READ, &rtp);
+  /* maps the header, extension and padding, but not the payload */
+  if (!gst_rtp_buffer_map (buffer, GST_MAP_READ, &rtp)) {
+    GST_WARNING_OBJECT (rtx, "Could not map RTP buffer %" GST_PTR_FORMAT,
+        buffer);
+    return NULL;
+  }
 
   /* get needed data from GstRtpRtxSend */
   orig_ssrc = gst_rtp_buffer_get_ssrc (&rtp);
@@ -802,39 +804,46 @@ gst_rtp_rtx_buffer_new (GstRtpRtxSend * rtx, GstBuffer * buffer, guint8 padlen)
   GST_DEBUG_OBJECT (rtx, "creating rtx buffer, orig seqnum: %u, "
       "rtx seqnum: %u, rtx ssrc: %X", orig_seqnum, seqnum, ssrc);
 
+  new_buffer = gst_buffer_new ();
+
   /*Add repair packet meta so that TWCC will be able to to tie it 
      with a lost data packet */
   gst_rtp_repair_meta_add (new_buffer, 0, 1, orig_ssrc, &orig_seqnum,
       &orig_timestamp, 1);
 
-  /* gst_rtp_buffer_map does not map the payload so do it now */
-  gst_rtp_buffer_get_payload (&rtp);
-
-  /* copy fixed header */
-  mem = gst_memory_copy (rtp.map[0].memory, 0, rtp.size[0]);
-  gst_buffer_append_memory (new_buffer, mem);
-
-  /* copy extension if any */
-  if (rtp.size[1]) {
-    if (rtx->rid_stream) {
-      mem = rewrite_header_extensions (rtx, &rtp);
-    } else {
-      mem = gst_memory_copy (rtp.map[1].memory,
-          (guint8 *) rtp.data[1] - rtp.map[1].data, rtp.size[1]);
-    }
-    gst_buffer_append_memory (new_buffer, mem);
-  }
-
-  /* copy payload and add OSN just before */
-  payload_len = 2 + rtp.size[2];
-  mem = gst_allocator_alloc (NULL, payload_len, NULL);
+  /* copy fixed header and extension, if any, and add the OSN after them, in
+   * one memory that has room for the extension to grow when rewritten */
+  hdrlen = rtp.size[0];
+  extlen = rtp.size[1];
+  ext_room = (extlen && rtx->rid_stream) ? extlen + 32 : extlen;
+  mem = gst_allocator_alloc (NULL, hdrlen + ext_room + 2, NULL);
 
   gst_memory_map (mem, &map, GST_MAP_WRITE);
-  GST_WRITE_UINT16_BE (map.data, gst_rtp_buffer_get_seq (&rtp));
-  if (rtp.size[2])
-    memcpy (map.data + 2, rtp.data[2], rtp.size[2]);
+  memcpy (map.data, rtp.data[0], hdrlen);
+  if (extlen) {
+    if (rtx->rid_stream)
+      extlen = rewrite_header_extensions (rtx, &rtp, map.data + hdrlen,
+          ext_room);
+    else
+      memcpy (map.data + hdrlen, rtp.data[1], extlen);
+  }
+  GST_WRITE_UINT16_BE (map.data + hdrlen + extlen, orig_seqnum);
   gst_memory_unmap (mem, &map);
+  gst_memory_resize (mem, 0, hdrlen + extlen + 2);
   gst_buffer_append_memory (new_buffer, mem);
+
+  payload_offset = gst_rtp_buffer_get_header_len (&rtp);
+  payload_len = gst_rtp_buffer_get_payload_len (&rtp);
+  gst_rtp_buffer_unmap (&rtp);
+
+  /* share the payload memory, which is only copied if it can't be shared */
+  if (payload_len && !gst_buffer_copy_into (new_buffer, buffer,
+          GST_BUFFER_COPY_MEMORY, payload_offset, payload_len)) {
+    GST_WARNING_OBJECT (rtx, "Could not add the payload of packet #%u",
+        orig_seqnum);
+    gst_buffer_unref (new_buffer);
+    return NULL;
+  }
 
   if (padlen) {
     mem = gst_allocator_alloc (NULL, padlen, NULL);
@@ -845,11 +854,10 @@ gst_rtp_rtx_buffer_new (GstRtpRtxSend * rtx, GstBuffer * buffer, guint8 padlen)
     gst_buffer_append_memory (new_buffer, mem);
   }
 
-  /* everything needed is copied */
-  gst_rtp_buffer_unmap (&rtp);
-
-  /* set ssrc, seqnum and fmtp */
-  gst_rtp_buffer_map (new_buffer, GST_MAP_WRITE, &new_rtp);
+  /* set ssrc, seqnum and fmtp. Skip the padding check: the padding bit is
+   * still that of @buffer, whose padding is not retransmitted */
+  gst_rtp_buffer_map (new_buffer,
+      GST_MAP_WRITE | GST_RTP_BUFFER_MAP_FLAG_SKIP_PADDING, &new_rtp);
   gst_rtp_buffer_set_ssrc (&new_rtp, ssrc);
   gst_rtp_buffer_set_seq (&new_rtp, seqnum);
   gst_rtp_buffer_set_timestamp (&new_rtp, orig_timestamp);
@@ -1213,12 +1221,27 @@ process_buffer (GstRtpRtxSend * rtx, GstBuffer * buffer)
   return data;
 }
 
+/* Sends one buffer on its way and charges it to the stuffing budget.
+ *
+ * With @out set the buffer is appended to that list instead of being pushed,
+ * so a whole list can be assembled and handed downstream in one go. The
+ * tokens are taken either way and in the same order, which is what keeps the
+ * two paths producing the same stream. */
 static GstFlowReturn
-gst_rtp_rtx_send_push (GstRtpRtxSend * rtx, GstBuffer * buffer)
+gst_rtp_rtx_send_push (GstRtpRtxSend * rtx, GstBuffer * buffer,
+    GstBufferList * out)
 {
   GstFlowReturn ret;
   guint buffer_size = get_buffer_bytes_size (buffer);
   token_bucket_take_tokens (&rtx->stuff_tb, buffer_size * 8, TRUE);
+
+  if (out != NULL) {
+    GST_LOG_OBJECT (rtx,
+        "Adding buffer %" GST_PTR_FORMAT " with network size: %u to the list",
+        buffer, buffer_size);
+    gst_buffer_list_add (out, buffer);
+    return GST_FLOW_OK;
+  }
 
   GST_OBJECT_UNLOCK (rtx);
   GST_LOG_OBJECT (rtx,
@@ -1288,8 +1311,15 @@ gst_rtp_rtx_send_get_stuffing_buffers (GstRtpRtxSend * rtx,
   return available_stuffing_bytes * 8;
 }
 
+/* Tops the outgoing rate up to stuffing-kbps with padded copies of recent
+ * RTX buffers, spending whatever is left of the budget.
+ *
+ * @out is handed straight to gst_rtp_rtx_send_push(): when it is set the
+ * stuffing is appended to that list rather than pushed, so it ends up right
+ * behind the media buffer it was generated for. */
 static GstFlowReturn
-gst_rtp_rtx_send_push_stuffing (GstRtpRtxSend * rtx, SSRCRtxData * rtx_data)
+gst_rtp_rtx_send_push_stuffing (GstRtpRtxSend * rtx, SSRCRtxData * rtx_data,
+    GstBufferList * out)
 {
   GstFlowReturn ret = GST_FLOW_OK;
   GSequenceIter *first = NULL;
@@ -1337,11 +1367,14 @@ gst_rtp_rtx_send_push_stuffing (GstRtpRtxSend * rtx, SSRCRtxData * rtx_data)
     }
 
     rtx_buf = gst_rtp_rtx_buffer_new (rtx, item->buffer, padding);
+    if (!rtx_buf)
+      break;
+
     GST_LOG_OBJECT (rtx,
         "Pushing 1 stuffing packet with size %u - bucket_size=%d",
         (guint) get_buffer_bytes_size (rtx_buf),
         (gint) (rtx->stuff_tb.bucket_size / 8));
-    ret = gst_rtp_rtx_send_push (rtx, rtx_buf);
+    ret = gst_rtp_rtx_send_push (rtx, rtx_buf, out);
 
     current = g_sequence_iter_next (current);
 
@@ -1398,44 +1431,116 @@ gst_rtp_rtx_send_chain (GstPad * pad, GstObject * parent, GstBuffer * buffer)
   if (IS_RTX_ENABLED (rtx))
     rtx_data = gst_rtp_rtx_send_get_rtx_data (rtx, buffer);
 
-  ret = gst_rtp_rtx_send_push (rtx, buffer);
+  ret = gst_rtp_rtx_send_push (rtx, buffer, NULL);
 
   if (ret == GST_FLOW_OK && clock && rtx_data && rtx->stuffing_kbps != 0)
-    ret = gst_rtp_rtx_send_push_stuffing (rtx, rtx_data);
+    ret = gst_rtp_rtx_send_push_stuffing (rtx, rtx_data, NULL);
 
   GST_OBJECT_UNLOCK (rtx);
 
   return ret;
 }
 
-static gboolean
-process_buffer_from_list (GstBuffer ** buffer, guint idx, gpointer user_data)
-{
-  process_buffer (user_data, *buffer);
-  return TRUE;
-}
+/* Packets a list has to exceed before the pass below reaches for the heap. */
+#define RTX_LIST_STACK_PACKETS 128
 
+/* Media and the stuffing it earns leave in one push, interleaved exactly as
+ * the per-buffer path emits them.
+ *
+ * That ordering is the whole point. Per buffer, gst_rtp_rtx_send_chain()
+ * charges the packet to the budget, sends it, and then tops the budget back
+ * up with stuffing -- so the stuffing sits right behind the packet it was
+ * computed for, and the packets after it are charged against what is left.
+ *
+ * Evaluating the budget once for a whole list instead gets both halves
+ * wrong: the stuffing is computed after every packet of the list has already
+ * been charged (so there is less of it, often none), and it lands at the
+ * tail instead of in the middle. Measured on four 600-byte packets, the
+ * per-buffer path emits "m m m s s s s m" where the list emitted
+ * "m m m m s s s".
+ *
+ * Note it must not go through gst_rtp_rtx_send_push_out() either. That queue
+ * feeds gst_rtp_rtx_send_src_loop(), which handles buffers and events only
+ * and asserts on anything else, and which counts everything it pops as a
+ * retransmitted packet. */
 static GstFlowReturn
 gst_rtp_rtx_send_chain_list (GstPad * pad, GstObject * parent,
     GstBufferList * list)
 {
   GstRtpRtxSend *rtx = GST_RTP_RTX_SEND_CAST (parent);
-  GstFlowReturn ret;
+  GstBuffer *stack_bufs[RTX_LIST_STACK_PACKETS];
+  GstBuffer **heap_bufs = NULL;
+  GstBuffer **bufs = stack_bufs;
+  GstBufferList *out;
+  GstFlowReturn ret = GST_FLOW_OK;
+  GstClock *clock;
+  guint len, i;
+  (void) pad;
 
   GST_OBJECT_LOCK (rtx);
-  if (IS_RTX_ENABLED (rtx)) {
-    if (rtx->stuffing_kbps != 0)
-      GST_WARNING_OBJECT (rtx, "RTX stuffing for chain_list not implemented");
+  clock = GST_ELEMENT_CLOCK (rtx);
 
-    gst_buffer_list_foreach (list, process_buffer_from_list, rtx);
+  /* Refill the stuffing budget before the list spends it, as the per-buffer
+   * path does. The clock does not move within one list, so reading it once
+   * is the same as reading it per packet. */
+  if (clock)
+    token_bucket_add_tokens (&rtx->stuff_tb, gst_clock_get_time (clock));
+
+  len = gst_buffer_list_length (list);
+
+  if (!IS_RTX_ENABLED (rtx)) {
+    /* Still charge for what goes out. gst_rtp_rtx_send_push() debits the
+     * bucket for every buffer it forwards whether or not retransmission is
+     * on, so the per-buffer path keeps the budget at zero while RTX is
+     * disabled. Forwarding the list without charging would let the bucket
+     * fill to its ceiling -- a whole second of stuffing at stuffing-kbps --
+     * and the moment the payload type map arrives and enables RTX, all of it
+     * would go out as one burst that the per-buffer path never produces.
+     * Updating the map does not reset the bucket. */
+    for (i = 0; i < len; i++)
+      token_bucket_take_tokens (&rtx->stuff_tb,
+          get_buffer_bytes_size (gst_buffer_list_get (list, i)) * 8, TRUE);
 
     GST_OBJECT_UNLOCK (rtx);
-    gst_rtp_rtx_send_push_out (rtx, list);
+    return gst_pad_push_list (rtx->srcpad, list);
+  }
+
+  if (len == 0) {
+    GST_OBJECT_UNLOCK (rtx);
+    gst_buffer_list_unref (list);
     return GST_FLOW_OK;
   }
+
+  if (len > RTX_LIST_STACK_PACKETS)
+    bufs = heap_bufs = g_new (GstBuffer *, len);
+
+  /* Take the buffers out of the arrival list in one pass, so the walk below
+   * owns them and the list can be released before anything is pushed. */
+  for (i = 0; i < len; i++)
+    bufs[i] = gst_buffer_ref (gst_buffer_list_get (list, i));
+  gst_buffer_list_unref (list);
+
+  /* Room for the media plus the stuffing it earns. */
+  out = gst_buffer_list_new_sized (len * 2);
+
+  for (i = 0; i < len; i++) {
+    SSRCRtxData *rtx_data;
+
+    /* Not process_buffer() directly: get_rtx_data() also maintains
+     * last_stuffing_ssrc, which stuffing falls back on when a buffer carries
+     * no context of its own. */
+    rtx_data = gst_rtp_rtx_send_get_rtx_data (rtx, bufs[i]);
+
+    gst_rtp_rtx_send_push (rtx, bufs[i], out);
+
+    if (clock && rtx_data && rtx->stuffing_kbps != 0)
+      gst_rtp_rtx_send_push_stuffing (rtx, rtx_data, out);
+  }
+
+  g_free (heap_bufs);
   GST_OBJECT_UNLOCK (rtx);
 
-  ret = gst_pad_push_list (rtx->srcpad, list);
+  ret = gst_pad_push_list (rtx->srcpad, out);
 
   return ret;
 }
@@ -1452,7 +1557,7 @@ gst_rtp_rtx_send_src_loop (GstRtpRtxSend * rtx)
       GST_OBJECT_LOCK (rtx);
       /* Update statistics just before pushing. */
       rtx->num_rtx_packets++;
-      gst_rtp_rtx_send_push (rtx, GST_BUFFER (data->object));
+      gst_rtp_rtx_send_push (rtx, GST_BUFFER (data->object), NULL);
       GST_OBJECT_UNLOCK (rtx);
 
     } else if (GST_IS_EVENT (data->object)) {
