@@ -25,6 +25,7 @@
 #include <gst/video/video-prelude.h>
 
 typedef struct _GstVideoAlignment GstVideoAlignment;
+typedef struct _GstVideoRectangle GstVideoRectangle;
 
 #include <gst/video/video-format.h>
 #include <gst/video/video-color.h>
@@ -58,6 +59,22 @@ struct _GstVideoAlignment
   guint padding_left;
   guint padding_right;
   guint stride_align[GST_VIDEO_MAX_PLANES];
+};
+
+/**
+ * GstVideoRectangle:
+ * @x: X coordinate of rectangle's top-left point
+ * @y: Y coordinate of rectangle's top-left point
+ * @w: width of the rectangle
+ * @h: height of the rectangle
+ *
+ * Helper structure representing a rectangular area.
+ */
+struct _GstVideoRectangle {
+  gint x;
+  gint y;
+  gint w;
+  gint h;
 };
 
 /**
@@ -180,6 +197,7 @@ G_END_DECLS
 
 #include <gst/video/colorbalancechannel.h>
 #include <gst/video/colorbalance.h>
+#include <gst/video/gstalphadecodebin.h>
 #include <gst/video/gstvideoaffinetransformationmeta.h>
 #include <gst/video/gstvideoaggregator.h>
 #include <gst/video/gstvideocodecalphameta.h>
@@ -201,5 +219,9 @@ G_END_DECLS
 #include <gst/video/video-overlay-composition.h>
 #include <gst/video/videooverlay.h>
 #include <gst/video/video-sei.h>
+#include <gst/video/gstvideodmabufpool.h>
+#include <gst/video/gstvideodmabufsynchandler.h>
+#include <gst/video/gstvideodscmeta.h>
+#include <gst/video/video-convertscale-helper.h>
 
 #endif /* __GST_VIDEO_H__ */

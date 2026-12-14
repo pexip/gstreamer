@@ -52,6 +52,8 @@
 
 #include "vacompat.h"
 #include "gstvabaseenc.h"
+#include "gstvacaps.h"
+#include "gstvadisplay_priv.h"
 #include "gstvaencoder.h"
 #include "gstvaprofile.h"
 #include "gstvapluginutils.h"
@@ -218,7 +220,7 @@ _jpeg_init_packed_headers (GstVaJpegEnc * self)
 
   self->packed_headers = 0;
 
-  if (!gst_va_encoder_get_packed_headers (base->encoder, base->profile,
+  if (!gst_va_display_get_packed_headers (base->display, base->profile,
           GST_VA_BASE_ENC_ENTRYPOINT (base), &packed_headers))
     return FALSE;
 
@@ -304,30 +306,18 @@ gst_va_jpeg_enc_reconfig (GstVaBaseEnc * base)
   GstVaBaseEncClass *klass = GST_VA_BASE_ENC_GET_CLASS (base);
   GstVideoEncoder *venc = GST_VIDEO_ENCODER (base);
   GstVaJpegEnc *self = GST_VA_JPEG_ENC (base);
-  GstCaps *out_caps, *reconf_caps = NULL;
+  GstCaps *out_caps;
   GstVideoCodecState *output_state = NULL;
-  gboolean do_renegotiation = TRUE, do_reopen, need_negotiation;
+  gboolean do_renegotiation = TRUE;
   gint width, height;
-  GstVideoFormat format, reconf_format = GST_VIDEO_FORMAT_UNKNOWN;
-  guint rt_format = 0, codedbuf_size, latency_num,
-      max_surfaces = 0, max_cached_frames;
+  GstVideoFormat format;
+  guint rt_format = 0, latency_num, max_cached_frames;
   const char *colorspace, *sampling;
 
   width = GST_VIDEO_INFO_WIDTH (&base->in_info);
   height = GST_VIDEO_INFO_HEIGHT (&base->in_info);
   format = GST_VIDEO_INFO_FORMAT (&base->in_info);
-  codedbuf_size = base->codedbuf_size;
   latency_num = base->preferred_output_delay;
-
-  need_negotiation =
-      !gst_va_encoder_get_reconstruct_pool_config (base->encoder, &reconf_caps,
-      &max_surfaces);
-  if (!need_negotiation && reconf_caps) {
-    GstVideoInfo vi;
-    if (!gst_video_info_from_caps (&vi, reconf_caps))
-      return FALSE;
-    reconf_format = GST_VIDEO_INFO_FORMAT (&vi);
-  }
 
   rt_format = gst_va_chroma_from_video_format (format);
   if (!rt_format) {
@@ -337,15 +327,6 @@ gst_va_jpeg_enc_reconfig (GstVaBaseEnc * base)
 
   if (!_ensure_profile (self))
     return FALSE;
-
-  /* first check */
-  do_reopen = !(base->profile == VAProfileJPEGBaseline
-      && base->rt_format == rt_format
-      && format == reconf_format && width == base->width
-      && height == base->height);
-
-  if (do_reopen && gst_va_encoder_is_open (base->encoder))
-    gst_va_encoder_close (base->encoder);
 
   gst_va_base_enc_reset_state (base);
 
@@ -371,7 +352,6 @@ gst_va_jpeg_enc_reconfig (GstVaBaseEnc * base)
 
   /* Let the downstream know the new latency. */
   if (latency_num != base->preferred_output_delay) {
-    need_negotiation = TRUE;
     latency_num = base->preferred_output_delay;
   }
 
@@ -401,20 +381,13 @@ gst_va_jpeg_enc_reconfig (GstVaBaseEnc * base)
   base->min_buffers = max_cached_frames;
   max_cached_frames += 3 /* scratch frames */ ;
 
-  /* second check after calculations */
-  do_reopen |= !(max_cached_frames == max_surfaces &&
-      codedbuf_size == base->codedbuf_size);
-  if (do_reopen && gst_va_encoder_is_open (base->encoder))
-    gst_va_encoder_close (base->encoder);
-
   /* Just use driver's capability attribute, we do not change them. */
   if (!_jpeg_get_capability_attribute (self)) {
     GST_ERROR_OBJECT (self, "Failed to satisfy the jpeg capability.");
     return FALSE;
   }
 
-  if (!gst_va_encoder_is_open (base->encoder)
-      && !gst_va_encoder_open (base->encoder, base->profile, format,
+  if (!gst_va_encoder_open (base->encoder, base->profile, format,
           base->rt_format, base->width, base->height, base->codedbuf_size,
           1, VA_RC_NONE, self->packed_headers)) {
     GST_ERROR_OBJECT (self, "Failed to open the VA encoder.");
@@ -484,17 +457,15 @@ gst_va_jpeg_enc_reconfig (GstVaBaseEnc * base)
   if (sampling)
     gst_caps_set_simple (out_caps, "sampling", G_TYPE_STRING, sampling, NULL);
 
-  if (!need_negotiation) {
-    output_state = gst_video_encoder_get_output_state (venc);
-    do_renegotiation = TRUE;
-    if (output_state) {
-      do_renegotiation = !gst_caps_is_subset (output_state->caps, out_caps);
-      gst_video_codec_state_unref (output_state);
-    }
-    if (!do_renegotiation) {
-      gst_caps_unref (out_caps);
-      return TRUE;
-    }
+  output_state = gst_video_encoder_get_output_state (venc);
+  do_renegotiation = TRUE;
+  if (output_state) {
+    do_renegotiation = !gst_caps_is_subset (output_state->caps, out_caps);
+    gst_video_codec_state_unref (output_state);
+  }
+  if (!do_renegotiation) {
+    gst_caps_unref (out_caps);
+    return TRUE;
   }
 
   GST_DEBUG_OBJECT (self, "output caps is %" GST_PTR_FORMAT, out_caps);
@@ -1157,149 +1128,6 @@ _is_supported_format (GstVideoFormat gst_format)
   return FALSE;
 }
 
-static void
-_generate_supported_formats (GPtrArray * supported_formats,
-    GValue * supported_value)
-{
-  guint i;
-
-  if (supported_formats->len == 1) {
-    g_value_init (supported_value, G_TYPE_STRING);
-    g_value_set_string (supported_value,
-        g_ptr_array_index (supported_formats, 0));
-  } else {
-    GValue item = G_VALUE_INIT;
-
-    gst_value_list_init (supported_value, supported_formats->len);
-
-    for (i = 0; i < supported_formats->len; i++) {
-      g_value_init (&item, G_TYPE_STRING);
-      g_value_set_string (&item, g_ptr_array_index (supported_formats, i));
-      gst_value_list_append_value (supported_value, &item);
-      g_value_unset (&item);
-    }
-  }
-}
-
-static GstCaps *
-_filter_sink_caps (GstCaps * sinkcaps)
-{
-  GPtrArray *supported_formats;
-  const gchar *format_str;
-  GstVideoFormat gst_format;
-  const GValue *val;
-  GValue supported_value = G_VALUE_INIT;
-  GstCaps *ret;
-  guint num_structures;
-  guint i, j;
-
-  supported_formats = g_ptr_array_new ();
-  ret = gst_caps_new_empty ();
-
-  num_structures = gst_caps_get_size (sinkcaps);
-
-  for (i = 0; i < num_structures; i++) {
-    GstStructure *st;
-    GstCapsFeatures *features;
-
-    g_ptr_array_set_size (supported_formats, 0);
-
-    st = gst_caps_get_structure (sinkcaps, i);
-    st = gst_structure_copy (st);
-
-    features = gst_caps_get_features (sinkcaps, i);
-
-    if (gst_caps_features_contains (features, GST_CAPS_FEATURE_MEMORY_DMABUF)) {
-      guint32 fourcc;
-
-      val = gst_structure_get_value (st, "drm-format");
-      if (!val) {
-        gst_structure_free (st);
-        continue;
-      }
-
-      if (G_VALUE_HOLDS_STRING (val)) {
-        format_str = g_value_get_string (val);
-        fourcc = gst_video_dma_drm_fourcc_from_string (format_str, NULL);
-        gst_format = gst_va_video_format_from_drm_fourcc (fourcc);
-
-        if (_is_supported_format (gst_format))
-          g_ptr_array_add (supported_formats, (gpointer) format_str);
-      } else if (GST_VALUE_HOLDS_LIST (val)) {
-        guint num_values = gst_value_list_get_size (val);
-
-        for (j = 0; j < num_values; j++) {
-          const GValue *v = gst_value_list_get_value (val, j);
-
-          format_str = g_value_get_string (v);
-          fourcc = gst_video_dma_drm_fourcc_from_string (format_str, NULL);
-          gst_format = gst_va_video_format_from_drm_fourcc (fourcc);
-
-          if (_is_supported_format (gst_format))
-            g_ptr_array_add (supported_formats, (gpointer) format_str);
-        }
-      }
-
-      if (!supported_formats->len) {
-        gst_structure_free (st);
-        continue;
-      }
-
-      _generate_supported_formats (supported_formats, &supported_value);
-      gst_structure_take_value (st, "drm-format", &supported_value);
-
-      gst_caps_append_structure_full (ret, st,
-          gst_caps_features_copy (features));
-    } else {
-      val = gst_structure_get_value (st, "format");
-      if (!val) {
-        gst_structure_free (st);
-        continue;
-      }
-
-      if (G_VALUE_HOLDS_STRING (val)) {
-        format_str = g_value_get_string (val);
-        gst_format = gst_video_format_from_string (format_str);
-
-        if (_is_supported_format (gst_format))
-          g_ptr_array_add (supported_formats, (gpointer) format_str);
-      } else if (GST_VALUE_HOLDS_LIST (val)) {
-        guint num_values = gst_value_list_get_size (val);
-
-        for (j = 0; j < num_values; j++) {
-          const GValue *v = gst_value_list_get_value (val, j);
-
-          format_str = g_value_get_string (v);
-          gst_format = gst_video_format_from_string (format_str);
-
-          if (_is_supported_format (gst_format))
-            g_ptr_array_add (supported_formats, (gpointer) format_str);
-        }
-      }
-
-      if (!supported_formats->len) {
-        gst_structure_free (st);
-        continue;
-      }
-
-      _generate_supported_formats (supported_formats, &supported_value);
-      gst_structure_take_value (st, "format", &supported_value);
-
-      gst_caps_append_structure_full (ret, st,
-          gst_caps_features_copy (features));
-    }
-  }
-
-  g_ptr_array_unref (supported_formats);
-
-  if (gst_caps_is_empty (ret)) {
-    gst_caps_unref (ret);
-    ret = NULL;
-  }
-
-  return ret;
-}
-
 gboolean
 gst_va_jpeg_enc_register (GstPlugin * plugin, GstVaDevice * device,
     GstCaps * sink_caps, GstCaps * src_caps, guint rank,
@@ -1323,7 +1151,7 @@ gst_va_jpeg_enc_register (GstPlugin * plugin, GstVaDevice * device,
   g_return_val_if_fail (GST_IS_CAPS (src_caps), FALSE);
   g_return_val_if_fail (entrypoint == VAEntrypointEncPicture, FALSE);
 
-  sink_caps = _filter_sink_caps (sink_caps);
+  sink_caps = gst_va_caps_filter_formats (sink_caps, _is_supported_format);
 
   cdata = g_new (struct CData, 1);
   cdata->entrypoint = entrypoint;

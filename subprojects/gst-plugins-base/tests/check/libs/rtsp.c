@@ -51,6 +51,102 @@ GST_START_TEST (test_rtsp_url_basic)
 
 GST_END_TEST;
 
+GST_START_TEST (test_rtsp_url_emptyuser)
+{
+  GstRTSPUrl *url = NULL;
+  GstRTSPResult res;
+
+  res = gst_rtsp_url_parse ("rtsp://@localhost/foo/bar", &url);
+  fail_unless (res == GST_RTSP_OK);
+  fail_unless (url != NULL);
+  fail_unless (url->transports & GST_RTSP_LOWER_TRANS_TCP);
+  fail_unless (url->transports & GST_RTSP_LOWER_TRANS_UDP);
+  fail_unless (url->transports & GST_RTSP_LOWER_TRANS_UDP_MCAST);
+  fail_unless (url->family == GST_RTSP_FAM_INET);
+  fail_unless_equals_string (url->user, "");
+  fail_unless (!url->passwd);
+  fail_unless_equals_string (url->host, "localhost");
+  /* fail_unless (url->port == GST_RTSP_DEFAULT_PORT); */
+  fail_unless_equals_string (url->abspath, "/foo/bar");
+  fail_unless (!url->query);
+
+  gst_rtsp_url_free (url);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtsp_url_user)
+{
+  GstRTSPUrl *url = NULL;
+  GstRTSPResult res;
+
+  res = gst_rtsp_url_parse ("rtsp://user@localhost/foo/bar", &url);
+  fail_unless (res == GST_RTSP_OK);
+  fail_unless (url != NULL);
+  fail_unless (url->transports & GST_RTSP_LOWER_TRANS_TCP);
+  fail_unless (url->transports & GST_RTSP_LOWER_TRANS_UDP);
+  fail_unless (url->transports & GST_RTSP_LOWER_TRANS_UDP_MCAST);
+  fail_unless (url->family == GST_RTSP_FAM_INET);
+  fail_unless_equals_string (url->user, "user");
+  fail_unless (!url->passwd);
+  fail_unless_equals_string (url->host, "localhost");
+  /* fail_unless (url->port == GST_RTSP_DEFAULT_PORT); */
+  fail_unless_equals_string (url->abspath, "/foo/bar");
+  fail_unless (!url->query);
+
+  gst_rtsp_url_free (url);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtsp_url_user_emptypasswd)
+{
+  GstRTSPUrl *url = NULL;
+  GstRTSPResult res;
+
+  res = gst_rtsp_url_parse ("rtsp://user:@localhost/foo/bar", &url);
+  fail_unless (res == GST_RTSP_OK);
+  fail_unless (url != NULL);
+  fail_unless (url->transports & GST_RTSP_LOWER_TRANS_TCP);
+  fail_unless (url->transports & GST_RTSP_LOWER_TRANS_UDP);
+  fail_unless (url->transports & GST_RTSP_LOWER_TRANS_UDP_MCAST);
+  fail_unless (url->family == GST_RTSP_FAM_INET);
+  fail_unless_equals_string (url->user, "user");
+  fail_unless_equals_string (url->passwd, "");
+  fail_unless_equals_string (url->host, "localhost");
+  /* fail_unless (url->port == GST_RTSP_DEFAULT_PORT); */
+  fail_unless_equals_string (url->abspath, "/foo/bar");
+  fail_unless (!url->query);
+
+  gst_rtsp_url_free (url);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtsp_url_user_passwd)
+{
+  GstRTSPUrl *url = NULL;
+  GstRTSPResult res;
+
+  res = gst_rtsp_url_parse ("rtsp://user:passwd@localhost/foo/bar", &url);
+  fail_unless (res == GST_RTSP_OK);
+  fail_unless (url != NULL);
+  fail_unless (url->transports & GST_RTSP_LOWER_TRANS_TCP);
+  fail_unless (url->transports & GST_RTSP_LOWER_TRANS_UDP);
+  fail_unless (url->transports & GST_RTSP_LOWER_TRANS_UDP_MCAST);
+  fail_unless (url->family == GST_RTSP_FAM_INET);
+  fail_unless_equals_string (url->user, "user");
+  fail_unless_equals_string (url->passwd, "passwd");
+  fail_unless_equals_string (url->host, "localhost");
+  /* fail_unless (url->port == GST_RTSP_DEFAULT_PORT); */
+  fail_unless_equals_string (url->abspath, "/foo/bar");
+  fail_unless (!url->query);
+
+  gst_rtsp_url_free (url);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_rtsp_url_query)
 {
   GstRTSPUrl *url = NULL;
@@ -707,7 +803,8 @@ GST_START_TEST (test_rtsp_message_auth_credentials)
   credential = credentials;
   fail_unless_equals_int ((*credential)->scheme, GST_RTSP_AUTH_BASIC);
   param = (*credential)->params;
-  fail_unless (param == NULL);
+  fail_unless (param != NULL);
+  fail_unless (*param == NULL);
   credential++;
   fail_unless (*credential == NULL);
 
@@ -730,11 +827,13 @@ GST_START_TEST (test_rtsp_message_auth_credentials)
   credential = credentials;
   fail_unless_equals_int ((*credential)->scheme, GST_RTSP_AUTH_BASIC);
   param = (*credential)->params;
-  fail_unless (param == NULL);
+  fail_unless (param != NULL);
+  fail_unless (*param == NULL);
   credential++;
   fail_unless_equals_int ((*credential)->scheme, GST_RTSP_AUTH_DIGEST);
   param = (*credential)->params;
-  fail_unless (param == NULL);
+  fail_unless (param != NULL);
+  fail_unless (*param == NULL);
   credential++;
   fail_unless (*credential == NULL);
 
@@ -1000,6 +1099,31 @@ GST_START_TEST (test_rtsp_message_auth_credentials_boxed)
 
 GST_END_TEST;
 
+GST_START_TEST (test_rtsp_digest_auth_response_with_qop)
+{
+  gchar *response;
+
+  /* Example from RFC 2617, 3.5 */
+  response = gst_rtsp_generate_digest_auth_response_with_qop (NULL, "GET",
+      "testrealm@host.com", "Mufasa", "Circle Of Life", "/dir/index.html",
+      "dcd98b7102dd2f0e8b11d0f600bfb0c093", "auth", "00000001", "0a4f113b");
+  fail_unless_equals_string (response, "6629fae49393a05397450978507c4ef1");
+  g_free (response);
+
+  response = gst_rtsp_generate_digest_auth_response_with_qop (NULL, "GET",
+      "testrealm@host.com", "Mufasa", "Circle Of Life", "/dir/index.html",
+      "dcd98b7102dd2f0e8b11d0f600bfb0c093", "auth-int", "00000001", "0a4f113b");
+  fail_unless (response == NULL);
+
+  response = gst_rtsp_generate_digest_auth_response_with_qop ("SHA-256",
+      "GET", "testrealm@host.com", "Mufasa", "Circle Of Life",
+      "/dir/index.html", "dcd98b7102dd2f0e8b11d0f600bfb0c093", "auth",
+      "00000001", "0a4f113b");
+  fail_unless (response == NULL);
+}
+
+GST_END_TEST;
+
 static Suite *
 rtsp_suite (void)
 {
@@ -1008,6 +1132,10 @@ rtsp_suite (void)
 
   suite_add_tcase (s, tc_chain);
   tcase_add_test (tc_chain, test_rtsp_url_basic);
+  tcase_add_test (tc_chain, test_rtsp_url_emptyuser);
+  tcase_add_test (tc_chain, test_rtsp_url_user);
+  tcase_add_test (tc_chain, test_rtsp_url_user_emptypasswd);
+  tcase_add_test (tc_chain, test_rtsp_url_user_passwd);
   tcase_add_test (tc_chain, test_rtsp_url_query);
   tcase_add_test (tc_chain, test_rtsp_url_components_1);
   tcase_add_test (tc_chain, test_rtsp_url_components_2);
@@ -1019,6 +1147,7 @@ rtsp_suite (void)
   tcase_add_test (tc_chain, test_rtsp_message);
   tcase_add_test (tc_chain, test_rtsp_message_auth_credentials);
   tcase_add_test (tc_chain, test_rtsp_message_auth_credentials_boxed);
+  tcase_add_test (tc_chain, test_rtsp_digest_auth_response_with_qop);
 
   return s;
 }

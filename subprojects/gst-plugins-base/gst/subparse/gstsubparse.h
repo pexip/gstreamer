@@ -48,7 +48,7 @@ typedef struct {
   guint8 text_size;          /* percent value */
   gchar *vertical;        /* "", "vertical", "vertical-lr" */
   gchar *alignment;       /* "", "start", "middle", "end" */
-  gconstpointer allowed_tags; /* list of markup tags allowed in the cue text. */
+  gchar **allowed_tags; /* list of markup tags allowed in the cue text. */
   gboolean allows_tag_attributes;
 } ParserState;
 
@@ -78,7 +78,9 @@ struct _GstSubParse {
   guint32       segment_seqnum;
   GstSegment    segment;
   gboolean      need_segment;
-  
+  /* end time of the last subtitle pushed in the current segment */
+  GstClockTime  last_stop;
+
   gboolean flushing;
   gboolean valid_utf8;
   gchar   *detected_encoding;

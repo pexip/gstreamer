@@ -30,7 +30,7 @@ G_BEGIN_DECLS
 #define GST_TYPE_AJA_SRC (gst_aja_src_get_type())
 #define GST_AJA_SRC(obj) \
   (G_TYPE_CHECK_INSTANCE_CAST((obj), GST_TYPE_AJA_SRC, GstAjaSrc))
-#define GST_AJA_SRC_CAST(obj) ((GstAjaSrc *)obj)
+#define GST_AJA_SRC_CAST(obj) ((GstAjaSrc*)obj)
 #define GST_AJA_SRC_CLASS(klass) \
   (G_TYPE_CHECK_CLASS_CAST((klass), GST_TYPE_AJA_SRC, GstAjaSrcClass))
 #define GST_IS_AJA_SRC(obj) \
@@ -47,27 +47,32 @@ struct _GstAjaSrc {
   // Everything below protected by queue lock
   GMutex queue_lock;
   GCond queue_cond;
-  GstVecDeque *queue;
+  GstVecDeque* queue;
   guint queue_num_frames;
+  // QoS statistics in nanoseconds: processed is written on the streaming
+  // thread, dropped on the capture thread
+  guint64 qos_processed;
+  guint64 qos_dropped;
   gboolean playing;
   gboolean shutdown;
   gboolean flushing;
 
-  GstAjaNtv2Device *device;
+  GstAjaNtv2Device* device;
   NTV2DeviceID device_id;
-  GstAllocator *allocator;
-  GstBufferPool *buffer_pool;
-  GstBufferPool *audio_buffer_pool;
-  GstBufferPool *anc_buffer_pool;
+  GstAllocator* allocator;
+  GstBufferPool* buffer_pool;
+  GstBufferPool* audio_buffer_pool;
+  GstBufferPool* anc_buffer_pool;
 
-  GstClock *clock;
+  GstClock* clock;
 
   // Properties
-  gchar *device_identifier;
+  gchar* device_identifier;
   NTV2Channel channel;
   GstAjaAudioSystem audio_system_setting;
   GstAjaVideoFormat video_format_setting;
   GstAjaSdiMode sdi_mode;
+  GstAjaFrameBufferFormat frame_buffer_format;
   GstAjaInputSource input_source;
   GstAjaAudioSource audio_source;
   GstAjaEmbeddedAudioInput embedded_audio_input;
@@ -77,9 +82,12 @@ struct _GstAjaSrc {
   GstAjaClosedCaptionCaptureMode closed_caption_capture_mode;
   guint queue_size;
   guint start_frame, end_frame;
-  guint capture_cpu_core;
+#if !defined(__APPLE__)
+  guint capture_cpu_core;  // Unsupported only on Apple platforms
+#endif
   gboolean signal;
   gboolean attach_ancillary_meta;
+  gboolean use_audio_clock;
 
   NTV2AudioSystem audio_system;
   NTV2VideoFormat video_format;
@@ -92,7 +100,7 @@ struct _GstAjaSrc {
 
   gint configured_audio_channels;
 
-  AJAThread *capture_thread;
+  AJAThread* capture_thread;
 };
 
 struct _GstAjaSrcClass {

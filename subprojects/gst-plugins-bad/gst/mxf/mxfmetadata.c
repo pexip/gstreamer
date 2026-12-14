@@ -110,8 +110,7 @@ mxf_metadata_base_to_structure_default (MXFMetadataBase * self)
       gst_structure_id_set (s, MXF_QUARK (NAME), G_TYPE_STRING, str,
           MXF_QUARK (DATA), GST_TYPE_BUFFER, buf, NULL);
 
-      gst_value_set_structure (&v, s);
-      gst_structure_free (s);
+      gst_value_take_structure (&v, s);
       gst_buffer_unref (buf);
       gst_value_array_append_value (&va, &v);
       g_value_unset (&v);
@@ -491,7 +490,7 @@ mxf_metadata_new (guint16 type, MXFPrimerPack * primer, guint64 offset,
   GST_DEBUG ("Metadata type 0x%04x is handled by type %s", type,
       g_type_name (t));
 
-  ret = (MXFMetadata *) g_type_create_instance (t);
+  ret = (MXFMetadata *) g_object_new (t, NULL);
   if (!mxf_metadata_base_parse (MXF_METADATA_BASE (ret), primer, data, size)) {
     GST_ERROR ("Parsing metadata failed");
     g_object_unref (ret);
@@ -749,8 +748,7 @@ mxf_metadata_preface_to_structure (MXFMetadataBase * m)
 
       s = mxf_metadata_base_to_structure (MXF_METADATA_BASE
           (self->identifications[i]));
-      gst_value_set_structure (&val, s);
-      gst_structure_free (s);
+      gst_value_take_structure (&val, s);
       gst_value_array_append_value (&arr, &val);
       g_value_unset (&val);
     }
@@ -1436,8 +1434,7 @@ mxf_metadata_content_storage_to_structure (MXFMetadataBase * m)
 
       s = mxf_metadata_base_to_structure (MXF_METADATA_BASE (self->packages
               [i]));
-      gst_value_set_structure (&val, s);
-      gst_structure_free (s);
+      gst_value_take_structure (&val, s);
       gst_value_array_append_value (&arr, &val);
       g_value_unset (&val);
     }
@@ -1466,8 +1463,7 @@ mxf_metadata_content_storage_to_structure (MXFMetadataBase * m)
 
       s = mxf_metadata_base_to_structure (MXF_METADATA_BASE
           (self->essence_container_data[i]));
-      gst_value_set_structure (&val, s);
-      gst_structure_free (s);
+      gst_value_take_structure (&val, s);
       gst_value_array_append_value (&arr, &val);
       g_value_unset (&val);
     }
@@ -1929,8 +1925,7 @@ mxf_metadata_generic_package_to_structure (MXFMetadataBase * m)
       g_value_init (&val, GST_TYPE_STRUCTURE);
 
       s = mxf_metadata_base_to_structure (MXF_METADATA_BASE (self->tracks[i]));
-      gst_value_set_structure (&val, s);
-      gst_structure_free (s);
+      gst_value_take_structure (&val, s);
       gst_value_array_append_value (&arr, &val);
       g_value_unset (&val);
     }
@@ -2623,7 +2618,7 @@ mxf_metadata_timeline_track_handle_tag (MXFMetadataBase * metadata,
       if (tag_size != 8)
         goto error;
       self->origin = GST_READ_UINT64_BE (tag_data);
-      GST_DEBUG ("  origin = %" G_GINT64_FORMAT, self->origin);
+      GST_DEBUG ("  origin = %" G_GUINT64_FORMAT, self->origin);
       break;
     default:
       ret =
@@ -2729,7 +2724,7 @@ mxf_metadata_event_track_handle_tag (MXFMetadataBase * metadata,
       if (tag_size != 8)
         goto error;
       self->event_origin = GST_READ_UINT64_BE (tag_data);
-      GST_DEBUG ("  event origin = %" G_GINT64_FORMAT, self->event_origin);
+      GST_DEBUG ("  event origin = %" G_GUINT64_FORMAT, self->event_origin);
       break;
     default:
       ret =
@@ -2868,7 +2863,7 @@ mxf_metadata_sequence_handle_tag (MXFMetadataBase * metadata,
       if (tag_size != 8)
         goto error;
       self->duration = GST_READ_UINT64_BE (tag_data);
-      GST_DEBUG ("  duration = %" G_GINT64_FORMAT, self->duration);
+      GST_DEBUG ("  duration = %" G_GUINT64_FORMAT, self->duration);
       break;
     case 0x1001:
       if (!mxf_uuid_array_parse (&self->structural_components_uids,
@@ -2978,8 +2973,7 @@ mxf_metadata_sequence_to_structure (MXFMetadataBase * m)
 
       s = mxf_metadata_base_to_structure (MXF_METADATA_BASE
           (self->structural_components[i]));
-      gst_value_set_structure (&val, s);
-      gst_structure_free (s);
+      gst_value_take_structure (&val, s);
       gst_value_array_append_value (&arr, &val);
       g_value_unset (&val);
     }
@@ -3092,7 +3086,7 @@ mxf_metadata_structural_component_handle_tag (MXFMetadataBase * metadata,
       if (tag_size != 8)
         goto error;
       self->duration = GST_READ_UINT64_BE (tag_data);
-      GST_DEBUG ("  duration = %" G_GINT64_FORMAT, self->duration);
+      GST_DEBUG ("  duration = %" G_GUINT64_FORMAT, self->duration);
       break;
     default:
       ret =
@@ -3200,7 +3194,7 @@ mxf_metadata_timecode_component_handle_tag (MXFMetadataBase * metadata,
       if (tag_size != 8)
         goto error;
       self->start_timecode = GST_READ_UINT64_BE (tag_data);
-      GST_DEBUG ("  start timecode = %" G_GINT64_FORMAT, self->start_timecode);
+      GST_DEBUG ("  start timecode = %" G_GUINT64_FORMAT, self->start_timecode);
       break;
     case 0x1503:
       if (tag_size != 1)
@@ -3320,7 +3314,7 @@ mxf_metadata_source_clip_handle_tag (MXFMetadataBase * metadata,
         goto error;
 
       self->start_position = GST_READ_UINT64_BE (tag_data);
-      GST_DEBUG ("  start position = %" G_GINT64_FORMAT, self->start_position);
+      GST_DEBUG ("  start position = %" G_GUINT64_FORMAT, self->start_position);
       break;
     case 0x1101:
       if (tag_size != 32)
@@ -3682,7 +3676,7 @@ mxf_metadata_dm_segment_handle_tag (MXFMetadataBase * metadata,
       if (tag_size != 8)
         goto error;
       self->event_start_position = GST_READ_UINT64_BE (tag_data);
-      GST_DEBUG ("  event start position = %" G_GINT64_FORMAT,
+      GST_DEBUG ("  event start position = %" G_GUINT64_FORMAT,
           self->event_start_position);
       break;
     case 0x0602:
@@ -3707,14 +3701,11 @@ mxf_metadata_dm_segment_handle_tag (MXFMetadataBase * metadata,
       tag_data += 8;
       tag_size -= 8;
 
-      if (len < tag_size / 4)
+      if (tag_size / 4 < len)
         goto error;
 
       self->n_track_ids = len;
       self->track_ids = g_new0 (guint32, len);
-
-      tag_data += 8;
-      tag_size -= 8;
 
       for (i = 0; i < len; i++) {
         self->track_ids[i] = GST_READ_UINT32_BE (tag_data);
@@ -4090,8 +4081,7 @@ mxf_metadata_generic_descriptor_to_structure (MXFMetadataBase * m)
 
       s = mxf_metadata_base_to_structure (MXF_METADATA_BASE (self->locators
               [i]));
-      gst_value_set_structure (&val, s);
-      gst_structure_free (s);
+      gst_value_take_structure (&val, s);
       gst_value_array_append_value (&arr, &val);
       g_value_unset (&val);
     }
@@ -4189,7 +4179,7 @@ mxf_metadata_file_descriptor_handle_tag (MXFMetadataBase * metadata,
       if (tag_size != 8)
         goto error;
       self->container_duration = GST_READ_UINT64_BE (tag_data);
-      GST_DEBUG ("  container duration = %" G_GINT64_FORMAT,
+      GST_DEBUG ("  container duration = %" G_GUINT64_FORMAT,
           self->container_duration);
       break;
     case 0x3004:
@@ -5730,7 +5720,7 @@ mxf_metadata_rgba_picture_essence_descriptor_handle_tag (MXFMetadataBase *
         goto error;
 
       i = 0;
-      while (tag_data[i] != 0 && tag_data[i + 1] != 0 && i + 2 <= tag_size)
+      while (i + 2 <= tag_size && tag_data[i] != 0 && tag_data[i + 1] != 0)
         i += 2;
       len = i / 2;
 
@@ -6163,8 +6153,7 @@ mxf_metadata_multiple_descriptor_to_structure (MXFMetadataBase * m)
 
       s = mxf_metadata_base_to_structure (MXF_METADATA_BASE
           (self->sub_descriptors[i]));
-      gst_value_set_structure (&val, s);
-      gst_structure_free (s);
+      gst_value_take_structure (&val, s);
       gst_value_array_append_value (&arr, &val);
       g_value_unset (&val);
     }
@@ -6527,7 +6516,7 @@ mxf_descriptive_metadata_new (guint8 scheme, guint32 type,
   GST_DEBUG ("DM scheme 0x%02x type 0x%06x is handled by type %s", scheme, type,
       g_type_name (t));
 
-  ret = (MXFDescriptiveMetadata *) g_type_create_instance (t);
+  ret = (MXFDescriptiveMetadata *) g_object_new (t, NULL);
   if (!mxf_metadata_base_parse (MXF_METADATA_BASE (ret), primer, data, size)) {
     GST_ERROR ("Parsing metadata failed");
     g_object_unref (ret);

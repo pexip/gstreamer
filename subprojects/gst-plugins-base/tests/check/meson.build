@@ -8,6 +8,7 @@ base_tests = [
   [ 'libs/audiodecoder.c' ],
   [ 'libs/audioencoder.c' ],
   [ 'libs/audiosink.c' ],
+  [ 'libs/alphadecodebin.c' ],
   [ 'libs/baseaudiovisualizer.c' ],
   [ 'libs/discoverer.c' ],
   [ 'libs/dsd.c' ],
@@ -30,6 +31,7 @@ base_tests = [
   [ 'libs/videoencoder.c' ],
   [ 'libs/videodecoder.c' ],
   [ 'libs/videotimecode.c' ],
+  [ 'libs/video-convertscale-helper.c' ],
   [ 'libs/xmpwriter.c' ],
   [ 'elements/adder.c', get_option('adder').disabled()],
   [ 'elements/appsink.c', get_option('app').disabled()],
@@ -42,6 +44,7 @@ base_tests = [
   [ 'elements/audioresample.c', get_option('audioresample').disabled()],
   [ 'elements/compositor.c', get_option('compositor').disabled()],
   [ 'elements/decodebin.c', get_option('playback').disabled()],
+  [ 'elements/decodebin3.c', get_option('playback').disabled()],
   [ 'elements/opus.c', not opus_dep.found() ],
   [ 'elements/overlaycomposition.c', get_option('overlaycomposition').disabled()],
   [ 'elements/playbin.c', get_option('playback').disabled()],
@@ -61,6 +64,7 @@ base_tests = [
   [ 'pipelines/capsfilter-renegotiation.c' ],
   [ 'pipelines/gio.c' ],
   [ 'pipelines/streamsynchronizer.c' ],
+  [ 'elements/inputselector.c' ],
 ]
 
 # FIXME: unistd dependency, unstable or not tested yet on windows
@@ -73,6 +77,7 @@ if host_machine.system() != 'windows'
     [ 'elements/multifdsink.c', not core_conf.has('HAVE_SYS_SOCKET_H') or not core_conf.has('HAVE_UNISTD_H') ],
     # FIXME: multisocketsink test on windows/msvc
     [ 'elements/multisocketsink.c', not core_conf.has('HAVE_SYS_SOCKET_H') or not core_conf.has('HAVE_UNISTD_H') ],
+    [ 'elements/oggdemux.c', not ogg_dep.found() ],
     [ 'elements/playbin-complex.c', not ogg_dep.found() ],
     [ 'elements/textoverlay.c', not pango_dep.found() ],
     [ 'elements/theoradec.c', not ogg_dep.found() or not theoradec_dep.found() ],
@@ -153,17 +158,22 @@ foreach t : base_tests
 
   if not skip_test
     exe = executable(test_name, fname,
-      include_directories : [configinc],
+      include_directories : [configinc, drm_fourcc_inc],
       c_args : ['-DHAVE_CONFIG_H=1' ] + test_defines,
       cpp_args : gst_plugins_base_args,
       dependencies : [libm] + test_deps + extra_deps,
     )
 
     env = environment()
+    if test_name in ['elements_glimagesink', 'elements_glfilter',
+                    'elements_glstereo', 'elements_glmixer']
+      env.set('GST_GL_XINITTHREADS', '1')
+      env.set('GST_XINITTHREADS', '1')
+    endif
     env.set('GST_PLUGIN_PATH_1_0', meson.global_build_root(), pluginsdirs)
     env.set('GST_PLUGIN_SYSTEM_PATH_1_0', '')
-    env.set('GST_STATE_IGNORE_ELEMENTS', 'cdio cdparanoiasrc libvisual_ alsasrc alsasink')
-    env.set('CK_DEFAULT_TIMEOUT', '20')
+    env.set('GST_STATE_IGNORE_ELEMENTS', 'cdio cdparanoiasrc libvisual_ alsasrc alsasink adder')
+    env.set('CK_DEFAULT_TIMEOUT', '30')
     env.set('GST_TAG_LICENSE_TRANSLATIONS_DICT', join_paths(gst_tag_dir, 'license-translations.dict'))
     env.set('GST_PLUGIN_LOADING_WHITELIST', 'gstreamer',
         'gst-plugins-base@' + meson.project_build_root())
@@ -185,7 +195,7 @@ foreach group : [1, 2, 3, 4, 5, 6]
   env = environment()
   env.set('GST_PLUGIN_PATH_1_0', meson.global_build_root(), pluginsdirs)
   env.set('GST_PLUGIN_SYSTEM_PATH_1_0', '')
-  env.set('GST_STATE_IGNORE_ELEMENTS', 'cdio cdparanoiasrc libvisual_ alsasrc alsasink')
+  env.set('GST_STATE_IGNORE_ELEMENTS', 'cdio cdparanoiasrc libvisual_ alsasrc alsasink adder')
   env.set('CK_DEFAULT_TIMEOUT', '20')
   env.set('GST_TAG_LICENSE_TRANSLATIONS_DICT', join_paths(gst_tag_dir, 'license-translations.dict'))
   env.set('GST_PLUGIN_LOADING_WHITELIST', 'gstreamer',

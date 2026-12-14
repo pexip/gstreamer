@@ -20,6 +20,16 @@
 GST_DEBUG_CATEGORY_EXTERN (rfbdecoder_debug);
 #define GST_CAT_DEFAULT rfbdecoder_debug
 
+/* Upper bounds for server declared string lengths, so that a malicious
+ * server cannot make us allocate huge buffers */
+
+/* Upper bound for the framebuffer dimensions, so that a malicious server
+ * cannot make us allocate huge buffers */
+#define RFB_MAX_FRAMEBUFFER_DIMENSION 8192
+#define RFB_MAX_NAME_LENGTH         (4 * 1024)
+#define RFB_MAX_REASON_LENGTH       (1024 * 1024)
+#define RFB_MAX_CUT_TEXT_LENGTH     (1024 * 1024)
+
 
 static gboolean rfb_decoder_state_wait_for_protocol_version (RfbDecoder *
     decoder);
@@ -45,6 +55,10 @@ static gboolean rfb_decoder_corre_encoding (RfbDecoder * decoder, gint start_x,
     gint start_y, gint rect_w, gint rect_h);
 static gboolean rfb_decoder_hextile_encoding (RfbDecoder * decoder,
     gint start_x, gint start_y, gint rect_w, gint rect_h);
+static gboolean rfb_decoder_clip_rectangle (RfbDecoder * decoder, gint * x,
+    gint * y, gint * w, gint * h, gint * skip_x, gint * skip_y);
+static gboolean rfb_decoder_clip_copyrect (RfbDecoder * decoder, gint * dst_x,
+    gint * dst_y, gint * src_x, gint * src_y, gint * w, gint * h);
 
 RfbDecoder *
 rfb_decoder_new (void)
@@ -146,6 +160,11 @@ rfb_decoder_disconnect (RfbDecoder * decoder)
   g_clear_object (&decoder->connection);
   g_clear_error (&decoder->error);
   g_clear_pointer (&decoder->data, g_free);
+  g_clear_pointer (&decoder->name, g_free);
+  decoder->data_len = 0;
+
+  /* Start over from the protocol handshake on the next connection */
+  decoder->state = NULL;
 
   g_mutex_unlock (&decoder->write_lock);
 }
@@ -293,10 +312,11 @@ rfb_decoder_send_update_request (RfbDecoder * decoder,
 
   rfb_decoder_send (decoder, data, 10);
 
-  /* create a backup of the prev frame for copyrect encoding */
-  if (decoder->use_copyrect) {
+  /* create a backup of the prev frame for copyrect encoding, but the buffer
+   * is only allocated if copyrect was enabled before negotiation */
+  if (decoder->use_copyrect && decoder->prev_frame) {
     memcpy (decoder->prev_frame, decoder->frame,
-        decoder->rect_width * decoder->rect_height * decoder->bpp / 8);
+        decoder->rect_height * decoder->line_size);
   }
 
   decoder->state = rfb_decoder_state_normal;
@@ -393,22 +413,32 @@ rfb_decoder_state_wait_for_protocol_version (RfbDecoder * decoder)
 static gboolean
 rfb_decoder_state_reason (RfbDecoder * decoder)
 {
-  gint reason_length;
+  guint32 reason_length;
+  gchar *reason;
 
   if (!rfb_decoder_read (decoder, 4))
     return FALSE;
 
   reason_length = RFB_GET_UINT32 (decoder->data);
+  if (reason_length > RFB_MAX_REASON_LENGTH) {
+    GST_WARNING ("Invalid reason length %u", reason_length);
+    return FALSE;
+  }
 
-  if (!rfb_decoder_read (decoder, reason_length))
+  if (reason_length > 0 && !rfb_decoder_read (decoder, reason_length))
     return FALSE;
 
-  GST_WARNING ("Reason by server: %s", decoder->data);
+  /* The reason string is not NUL-terminated on the wire */
+  reason = reason_length > 0 ? g_strndup ((const gchar *) decoder->data,
+      reason_length) : g_strdup ("");
+
+  GST_WARNING ("Reason by server: %s", reason);
 
   if (decoder->error == NULL) {
     decoder->error = g_error_new (GST_RESOURCE_ERROR, GST_RESOURCE_ERROR_READ,
-        "VNC server error: %s", decoder->data);
+        "VNC server error: %s", reason);
   }
+  g_free (reason);
 
   return FALSE;
 }
@@ -676,6 +706,59 @@ rfb_decoder_state_wait_for_server_initialisation (RfbDecoder * decoder)
   decoder->green_shift = RFB_GET_UINT8 (decoder->data + 15);
   decoder->blue_shift = RFB_GET_UINT8 (decoder->data + 16);
 
+  if (decoder->width == 0 || decoder->height == 0 ||
+      decoder->width > RFB_MAX_FRAMEBUFFER_DIMENSION ||
+      decoder->height > RFB_MAX_FRAMEBUFFER_DIMENSION) {
+    GST_WARNING ("Invalid framebuffer dimensions %ux%u", decoder->width,
+        decoder->height);
+    if (decoder->error == NULL) {
+      decoder->error = g_error_new (GST_RESOURCE_ERROR,
+          GST_RESOURCE_ERROR_READ,
+          "VNC server error: invalid framebuffer dimensions");
+    }
+    return FALSE;
+  }
+
+  if (decoder->bpp != 8 && decoder->bpp != 16 && decoder->bpp != 24 &&
+      decoder->bpp != 32) {
+    GST_WARNING ("Invalid bits per pixel %u from server", decoder->bpp);
+    if (decoder->error == NULL) {
+      decoder->error = g_error_new (GST_RESOURCE_ERROR,
+          GST_RESOURCE_ERROR_READ, "VNC server error: invalid bits per pixel");
+    }
+    return FALSE;
+  }
+
+  if (decoder->depth == 0 || decoder->depth > decoder->bpp) {
+    GST_WARNING ("Invalid colour depth %u for %u bits per pixel",
+        decoder->depth, decoder->bpp);
+    if (decoder->error == NULL) {
+      decoder->error = g_error_new (GST_RESOURCE_ERROR,
+          GST_RESOURCE_ERROR_READ, "VNC server error: invalid colour depth");
+    }
+    return FALSE;
+  }
+
+  if (!decoder->true_colour) {
+    GST_WARNING ("Pseudo-colour (colour map) framebuffers are not supported");
+    if (decoder->error == NULL) {
+      decoder->error = g_error_new (GST_RESOURCE_ERROR,
+          GST_RESOURCE_ERROR_READ,
+          "VNC server error: colour map not supported");
+    }
+    return FALSE;
+  }
+
+  if (decoder->red_shift >= 32 || decoder->green_shift >= 32 ||
+      decoder->blue_shift >= 32) {
+    GST_WARNING ("Invalid colour shifts from server");
+    if (decoder->error == NULL) {
+      decoder->error = g_error_new (GST_RESOURCE_ERROR,
+          GST_RESOURCE_ERROR_READ, "VNC server error: invalid colour shifts");
+    }
+    return FALSE;
+  }
+
   GST_DEBUG ("Server Initialization");
   GST_DEBUG ("width      = %d", decoder->width);
   GST_DEBUG ("height     = %d", decoder->height);
@@ -692,10 +775,18 @@ rfb_decoder_state_wait_for_server_initialisation (RfbDecoder * decoder)
 
   name_length = RFB_GET_UINT32 (decoder->data + 20);
 
-  if (!rfb_decoder_read (decoder, name_length))
+  if (name_length > RFB_MAX_NAME_LENGTH) {
+    GST_WARNING ("Invalid name length %u", name_length);
     return FALSE;
+  }
 
-  decoder->name = g_strndup ((gchar *) (decoder->data), name_length);
+  if (name_length > 0) {
+    if (!rfb_decoder_read (decoder, name_length))
+      return FALSE;
+    decoder->name = g_strndup ((gchar *) (decoder->data), name_length);
+  } else {
+    decoder->name = g_strdup ("");
+  }
   GST_DEBUG ("name       = %s", decoder->name);
 
   /* check if we need cropping */
@@ -771,7 +862,12 @@ rfb_decoder_state_normal (RfbDecoder * decoder)
       decoder->state = rfb_decoder_state_server_cut_text;
       break;
     default:
-      g_critical ("unknown message type %d", message_type);
+      GST_WARNING ("Unknown message type %d from server", message_type);
+      if (decoder->error == NULL) {
+        decoder->error = g_error_new (GST_RESOURCE_ERROR,
+            GST_RESOURCE_ERROR_READ, "VNC server error: unknown message type");
+      }
+      return FALSE;
   }
 
   return TRUE;
@@ -786,6 +882,12 @@ rfb_decoder_state_framebuffer_update (RfbDecoder * decoder)
 
   decoder->n_rects = RFB_GET_UINT16 (decoder->data + 1);
   GST_DEBUG ("Number of rectangles : %d", decoder->n_rects);
+
+  if (G_UNLIKELY (decoder->n_rects == 0)) {
+    /* The frame is already complete */
+    decoder->state = NULL;
+    return TRUE;
+  }
 
   decoder->state = rfb_decoder_state_framebuffer_update_rectangle;
 
@@ -802,21 +904,24 @@ rfb_decoder_state_framebuffer_update_rectangle (RfbDecoder * decoder)
   if (!rfb_decoder_read (decoder, 12))
     return FALSE;
 
-  x = RFB_GET_UINT16 (decoder->data + 0) - decoder->offset_x;
-  y = RFB_GET_UINT16 (decoder->data + 2) - decoder->offset_y;
+  x = RFB_GET_UINT16 (decoder->data + 0);
+  y = RFB_GET_UINT16 (decoder->data + 2);
   w = RFB_GET_UINT16 (decoder->data + 4);
   h = RFB_GET_UINT16 (decoder->data + 6);
   encoding = RFB_GET_UINT32 (decoder->data + 8);
+
+  x -= (gint) decoder->offset_x;
+  y -= (gint) decoder->offset_y;
 
   GST_DEBUG ("update received");
   GST_DEBUG ("x:%d y:%d", x, y);
   GST_DEBUG ("w:%d h:%d", w, h);
   GST_DEBUG ("encoding: %d", encoding);
 
-  if (((w * h) + (x * y)) > (decoder->width * decoder->height)) {
-    GST_ERROR ("Desktop resize is unsupported.");
-    decoder->state = NULL;
-    return TRUE;
+  if (G_UNLIKELY (w > (gint) decoder->width || h > (gint) decoder->height)) {
+    GST_WARNING ("Rectangle %dx%d bigger than the framebuffer %dx%d",
+        w, h, decoder->width, decoder->height);
+    return FALSE;
   }
 
   switch (encoding) {
@@ -824,6 +929,10 @@ rfb_decoder_state_framebuffer_update_rectangle (RfbDecoder * decoder)
       ret = rfb_decoder_raw_encoding (decoder, x, y, w, h);
       break;
     case ENCODING_TYPE_COPYRECT:
+      if (G_UNLIKELY (!decoder->use_copyrect || decoder->prev_frame == NULL)) {
+        GST_WARNING ("Server sent CopyRect although it was not negotiated");
+        break;
+      }
       ret = rfb_decoder_copyrect_encoding (decoder, x, y, w, h);
       break;
     case ENCODING_TYPE_RRE:
@@ -857,11 +966,20 @@ static gboolean
 rfb_decoder_raw_encoding (RfbDecoder * decoder, gint start_x, gint start_y,
     gint rect_w, gint rect_h)
 {
-  gint size;
+  gint copy_x, copy_y, copy_w, copy_h;
+  gint skip_x = 0, skip_y = 0;
+  guint32 size;
   guint8 *frame, *p;
   guint32 raw_line_size;
+  guint32 copy_line_size;
+
+  if (rect_w <= 0 || rect_h <= 0)
+    return TRUE;
 
   raw_line_size = rect_w * decoder->bytespp;
+  if (rect_h > 0 && raw_line_size > G_MAXUINT32 / rect_h)
+    return FALSE;
+
   size = rect_h * raw_line_size;
 
   GST_DEBUG ("Reading %d bytes (%dx%d)", size, rect_w, rect_h);
@@ -869,13 +987,22 @@ rfb_decoder_raw_encoding (RfbDecoder * decoder, gint start_x, gint start_y,
   if (!rfb_decoder_read (decoder, size))
     return FALSE;
 
-  frame =
-      decoder->frame + (((start_y * decoder->rect_width) +
-          start_x) * decoder->bytespp);
-  p = decoder->data;
+  copy_x = start_x;
+  copy_y = start_y;
+  copy_w = rect_w;
+  copy_h = rect_h;
 
-  while (rect_h--) {
-    memcpy (frame, p, raw_line_size);
+  if (!rfb_decoder_clip_rectangle (decoder, &copy_x, &copy_y, &copy_w, &copy_h,
+          &skip_x, &skip_y))
+    return TRUE;
+
+  frame = decoder->frame + (copy_y * decoder->line_size) +
+      (copy_x * decoder->bytespp);
+  p = decoder->data + (skip_y * raw_line_size) + (skip_x * decoder->bytespp);
+  copy_line_size = copy_w * decoder->bytespp;
+
+  while (copy_h--) {
+    memcpy (frame, p, copy_line_size);
     p += raw_line_size;
     frame += decoder->line_size;
   }
@@ -887,7 +1014,8 @@ static gboolean
 rfb_decoder_copyrect_encoding (RfbDecoder * decoder, gint start_x, gint start_y,
     gint rect_w, gint rect_h)
 {
-  guint16 src_x, src_y;
+  gint src_x, src_y;
+  gint copy_x, copy_y, copy_w, copy_h;
   gint line_width, copyrect_width;
   guint8 *src, *dst;
 
@@ -895,20 +1023,26 @@ rfb_decoder_copyrect_encoding (RfbDecoder * decoder, gint start_x, gint start_y,
     return FALSE;
 
   /* don't forget the offset */
-  src_x = RFB_GET_UINT16 (decoder->data) - decoder->offset_x;
-  src_y = RFB_GET_UINT16 (decoder->data + 2) - decoder->offset_y;
+  src_x = RFB_GET_UINT16 (decoder->data) - (gint) decoder->offset_x;
+  src_y = RFB_GET_UINT16 (decoder->data + 2) - (gint) decoder->offset_y;
   GST_DEBUG ("Copyrect from %d %d", src_x, src_y);
 
-  copyrect_width = rect_w * decoder->bytespp;
-  line_width = decoder->line_size;
-  src =
-      decoder->prev_frame + ((src_y * decoder->rect_width) +
-      src_x) * decoder->bytespp;
-  dst =
-      decoder->frame + ((start_y * decoder->rect_width) +
-      start_x) * decoder->bytespp;
+  copy_x = start_x;
+  copy_y = start_y;
+  copy_w = rect_w;
+  copy_h = rect_h;
+  if (!rfb_decoder_clip_copyrect (decoder, &copy_x, &copy_y, &src_x, &src_y,
+          &copy_w, &copy_h))
+    return TRUE;
 
-  while (rect_h--) {
+  copyrect_width = copy_w * decoder->bytespp;
+  line_width = decoder->line_size;
+  src = decoder->prev_frame + (src_y * decoder->line_size) +
+      (src_x * decoder->bytespp);
+  dst = decoder->frame + (copy_y * decoder->line_size) +
+      (copy_x * decoder->bytespp);
+
+  while (copy_h--) {
     memcpy (dst, src, copyrect_width);
     src += line_width;
     dst += line_width;
@@ -923,16 +1057,54 @@ rfb_decoder_fill_rectangle (RfbDecoder * decoder, gint x, gint y, gint w,
 {
   /* fill the whole region with the same color */
 
-  guint32 *offset;
   gint i, j;
 
+  if (!rfb_decoder_clip_rectangle (decoder, &x, &y, &w, &h, NULL, NULL))
+    return;
+
   for (i = 0; i < h; i++) {
-    offset =
-        (guint32 *) (decoder->frame + ((x + (y +
-                    i) * decoder->rect_width)) * decoder->bytespp);
+    guint8 *offset = decoder->frame + ((y + i) * decoder->line_size) +
+        (x * decoder->bytespp);
+
     for (j = 0; j < w; j++) {
-      *(offset++) = color;
+      switch (decoder->bytespp) {
+        case 1:
+          *(guint8 *) offset = (guint8) color;
+          break;
+        case 2:
+          GST_WRITE_UINT16_LE (offset, (guint16) color);
+          break;
+        case 3:
+          offset[0] = (guint8) (color >> 16);
+          offset[1] = (guint8) (color >> 8);
+          offset[2] = (guint8) color;
+          break;
+        case 4:
+          GST_WRITE_UINT32_LE (offset, color);
+          break;
+        default:
+          /* reject unsupported format */
+          return;
+      }
+      offset += decoder->bytespp;
     }
+  }
+}
+
+static inline guint32
+rfb_decoder_get_pixel (RfbDecoder * decoder, const guint8 * data)
+{
+  switch (decoder->bytespp) {
+    case 1:
+      return RFB_GET_UINT8 (data);
+    case 2:
+      return GUINT16_SWAP_LE_BE (RFB_GET_UINT16 (data));
+    case 3:
+      return ((guint32) data[0] << 16) | ((guint32) data[1] << 8) | data[2];
+    case 4:
+      return GUINT32_SWAP_LE_BE (RFB_GET_UINT32 (data));
+    default:
+      return 0;
   }
 }
 
@@ -947,7 +1119,7 @@ rfb_decoder_rre_encoding (RfbDecoder * decoder, gint start_x, gint start_y,
     return FALSE;
 
   number_of_rectangles = RFB_GET_UINT32 (decoder->data);
-  color = GUINT32_SWAP_LE_BE ((RFB_GET_UINT32 (decoder->data + 4)));
+  color = rfb_decoder_get_pixel (decoder, decoder->data + 4);
 
   GST_DEBUG ("number of rectangles :%d", number_of_rectangles);
 
@@ -959,7 +1131,7 @@ rfb_decoder_rre_encoding (RfbDecoder * decoder, gint start_x, gint start_y,
     if (!rfb_decoder_read (decoder, decoder->bytespp + 8))
       return FALSE;
 
-    color = GUINT32_SWAP_LE_BE ((RFB_GET_UINT32 (decoder->data)));
+    color = rfb_decoder_get_pixel (decoder, decoder->data);
     x = RFB_GET_UINT16 (decoder->data + decoder->bytespp);
     y = RFB_GET_UINT16 (decoder->data + decoder->bytespp + 2);
     w = RFB_GET_UINT16 (decoder->data + decoder->bytespp + 4);
@@ -983,7 +1155,7 @@ rfb_decoder_corre_encoding (RfbDecoder * decoder, gint start_x, gint start_y,
     return FALSE;
 
   number_of_rectangles = RFB_GET_UINT32 (decoder->data);
-  color = GUINT32_SWAP_LE_BE ((RFB_GET_UINT32 (decoder->data + 4)));
+  color = rfb_decoder_get_pixel (decoder, decoder->data + 4);
 
   GST_DEBUG ("number of rectangles :%d", number_of_rectangles);
 
@@ -995,7 +1167,7 @@ rfb_decoder_corre_encoding (RfbDecoder * decoder, gint start_x, gint start_y,
     if (!rfb_decoder_read (decoder, decoder->bytespp + 4))
       return FALSE;
 
-    color = GUINT32_SWAP_LE_BE ((RFB_GET_UINT32 (decoder->data)));
+    color = rfb_decoder_get_pixel (decoder, decoder->data);
     x = RFB_GET_UINT8 (decoder->data + decoder->bytespp);
     y = RFB_GET_UINT8 (decoder->data + decoder->bytespp + 1);
     w = RFB_GET_UINT8 (decoder->data + decoder->bytespp + 2);
@@ -1045,7 +1217,7 @@ rfb_decoder_hextile_encoding (RfbDecoder * decoder, gint start_x, gint start_y,
         if (!rfb_decoder_read (decoder, decoder->bytespp))
           return FALSE;
 
-        background = GUINT32_SWAP_LE_BE ((RFB_GET_UINT32 (decoder->data)));
+        background = rfb_decoder_get_pixel (decoder, decoder->data);
       }
       rfb_decoder_fill_rectangle (decoder, x, y,
           (x <= x_max_16 ? 16 : x_end), (y <= y_max_16 ? 16 : y_end),
@@ -1055,7 +1227,7 @@ rfb_decoder_hextile_encoding (RfbDecoder * decoder, gint start_x, gint start_y,
         if (!rfb_decoder_read (decoder, decoder->bytespp))
           return FALSE;
 
-        foreground = GUINT32_SWAP_LE_BE ((RFB_GET_UINT32 (decoder->data)));
+        foreground = rfb_decoder_get_pixel (decoder, decoder->data);
       }
 
       if (subencoding & SUBENCODING_ANYSUBRECTS) {
@@ -1067,6 +1239,9 @@ rfb_decoder_hextile_encoding (RfbDecoder * decoder, gint start_x, gint start_y,
         continue;
       }
 
+      if (nr_subrect == 0)
+        continue;
+
       if (subencoding & SUBENCODING_SUBRECTSCOLORED) {
         guint offset = 0;
 
@@ -1074,8 +1249,7 @@ rfb_decoder_hextile_encoding (RfbDecoder * decoder, gint start_x, gint start_y,
           return FALSE;
 
         while (nr_subrect--) {
-          foreground =
-              GUINT32_SWAP_LE_BE ((RFB_GET_UINT32 (decoder->data + offset)));
+          foreground = rfb_decoder_get_pixel (decoder, decoder->data + offset);
           offset += decoder->bytespp;
           xy = RFB_GET_UINT8 (decoder->data + offset++);
           wh = RFB_GET_UINT8 (decoder->data + offset++);
@@ -1102,6 +1276,68 @@ rfb_decoder_hextile_encoding (RfbDecoder * decoder, gint start_x, gint start_y,
 }
 
 static gboolean
+rfb_decoder_clip_rectangle (RfbDecoder * decoder, gint * x, gint * y, gint * w,
+    gint * h, gint * skip_x, gint * skip_y)
+{
+  gint x1, y1, x2, y2;
+  gint orig_x, orig_y;
+
+  if (*w <= 0 || *h <= 0)
+    return FALSE;
+
+  orig_x = *x;
+  orig_y = *y;
+  x1 = MAX (orig_x, 0);
+  y1 = MAX (orig_y, 0);
+  x2 = MIN (orig_x + *w, (gint) decoder->rect_width);
+  y2 = MIN (orig_y + *h, (gint) decoder->rect_height);
+
+  if (x2 <= x1 || y2 <= y1)
+    return FALSE;
+
+  *x = x1;
+  *y = y1;
+  *w = x2 - x1;
+  *h = y2 - y1;
+
+  if (skip_x)
+    *skip_x = x1 - orig_x;
+  if (skip_y)
+    *skip_y = y1 - orig_y;
+
+  return TRUE;
+}
+
+static gboolean
+rfb_decoder_clip_copyrect (RfbDecoder * decoder, gint * dst_x, gint * dst_y,
+    gint * src_x, gint * src_y, gint * w, gint * h)
+{
+  gint left, top, right, bottom;
+
+  if (*w <= 0 || *h <= 0)
+    return FALSE;
+
+  left = MAX (0, MAX (-*dst_x, -*src_x));
+  top = MAX (0, MAX (-*dst_y, -*src_y));
+  right = MIN (*w, MIN ((gint) decoder->rect_width - *dst_x,
+          (gint) decoder->rect_width - *src_x));
+  bottom = MIN (*h, MIN ((gint) decoder->rect_height - *dst_y,
+          (gint) decoder->rect_height - *src_y));
+
+  if (right <= left || bottom <= top)
+    return FALSE;
+
+  *dst_x += left;
+  *dst_y += top;
+  *src_x += left;
+  *src_y += top;
+  *w = right - left;
+  *h = bottom - top;
+
+  return TRUE;
+}
+
+static gboolean
 rfb_decoder_state_set_colour_map_entries (RfbDecoder * decoder)
 {
   g_critical ("not implemented");
@@ -1112,19 +1348,29 @@ rfb_decoder_state_set_colour_map_entries (RfbDecoder * decoder)
 static gboolean
 rfb_decoder_state_server_cut_text (RfbDecoder * decoder)
 {
-  gint cut_text_length;
+  guint32 cut_text_length;
 
   /* 3 bytes padding, 4 bytes cut_text_length */
   if (!rfb_decoder_read (decoder, 7))
     return FALSE;
 
   cut_text_length = RFB_GET_UINT32 (decoder->data + 3);
-
-  if (!rfb_decoder_read (decoder, cut_text_length))
+  if (cut_text_length > RFB_MAX_CUT_TEXT_LENGTH) {
+    GST_WARNING ("Invalid cut text length %u", cut_text_length);
     return FALSE;
+  }
 
-  GST_DEBUG ("rfb_decoder_state_server_cut_text: throw away '%s'",
-      decoder->data);
+  if (cut_text_length > 0) {
+    gchar *text;
+
+    if (!rfb_decoder_read (decoder, cut_text_length))
+      return FALSE;
+
+    /* The text is not NUL-terminated on the wire */
+    text = g_strndup ((const gchar *) decoder->data, cut_text_length);
+    GST_DEBUG ("rfb_decoder_state_server_cut_text: throw away '%s'", text);
+    g_free (text);
+  }
 
   decoder->state = rfb_decoder_state_normal;
 

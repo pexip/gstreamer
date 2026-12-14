@@ -23,6 +23,7 @@
 
 #include "gsthip-config.h"
 #include "gsthip.h"
+#include "gsthip-private.h"
 #include <mutex>
 
 #ifndef GST_DISABLE_GST_DEBUG
@@ -144,7 +145,7 @@ gst_hip_stream_get_device_id (GstHipStream * stream)
 {
   g_return_val_if_fail (stream, G_MAXUINT);
 
-  return stream->vendor;
+  return stream->device_id;
 }
 
 /**
@@ -153,7 +154,7 @@ gst_hip_stream_get_device_id (GstHipStream * stream)
  *
  * Gets hipStream_t handle owned by @stream
  *
- * Returns: hipStream_t handle
+ * Returns: (type gpointer) (transfer none): hipStream_t handle
  *
  * Since: 1.28
  */
@@ -169,7 +170,7 @@ gst_hip_stream_get_handle (GstHipStream * stream)
 /**
  * gst_hip_stream_record_event:
  * @stream: a #GstHipStream
- * @event: (out) (transfer full) (nullable): a location to store #GstHipEvent
+ * @event: (out) (transfer full): a location to store #GstHipEvent
  *
  * Records currently scheduled operations in @stream to #GstHipEvent
  *
@@ -205,6 +206,78 @@ gst_hip_stream_record_event (GstHipStream * stream, GstHipEvent ** event)
   *event = new_event;
 
   return TRUE;
+}
+
+/**
+ * gst_hip_stream_wait_event:
+ * @stream: a #GstHipStream
+ * @event: a #GstHipEvent
+ *
+ * Makes @stream wait for @event to complete. If @event was recorded on
+ * @stream, no wait is scheduled.
+ *
+ * Returns: %TRUE if successful
+ *
+ * Since: 1.30
+ */
+gboolean
+gst_hip_stream_wait_event (GstHipStream * stream, GstHipEvent * event)
+{
+  g_return_val_if_fail (stream, FALSE);
+  g_return_val_if_fail (event, FALSE);
+
+  if (stream->vendor != gst_hip_event_get_vendor (event)) {
+    GST_ERROR ("Stream and event belong to different vendors");
+    return FALSE;
+  }
+
+  if (stream->device_id != gst_hip_event_get_device_id (event)) {
+    GST_ERROR ("Stream and event belong to different devices");
+    return FALSE;
+  }
+
+  if (stream->handle == gst_hip_event_get_recorded_stream (event)) {
+    GST_LOG_OBJECT (stream,
+        "Stream is already the recorded stream for the event");
+    return TRUE;
+  }
+
+  auto hip_ret = HipSetDevice (stream->vendor, stream->device_id);
+  if (!gst_hip_result (hip_ret, stream->vendor)) {
+    GST_ERROR ("Couldn't set device");
+    return FALSE;
+  }
+
+  hip_ret = HipStreamWaitEvent (stream->vendor, stream->handle,
+      gst_hip_event_get_handle (event), 0);
+
+  return gst_hip_result (hip_ret, stream->vendor);
+}
+
+/**
+ * gst_hip_stream_synchronize:
+ * @stream: a #GstHipStream
+ *
+ * Synchronizes @stream.
+ *
+ * Returns: %TRUE if successful
+ *
+ * Since: 1.30
+ */
+gboolean
+gst_hip_stream_synchronize (GstHipStream * stream)
+{
+  g_return_val_if_fail (stream, FALSE);
+
+  auto hip_ret = HipSetDevice (stream->vendor, stream->device_id);
+  if (!gst_hip_result (hip_ret, stream->vendor)) {
+    GST_ERROR ("Couldn't set device");
+    return FALSE;
+  }
+
+  hip_ret = HipStreamSynchronize (stream->vendor, stream->handle);
+
+  return gst_hip_result (hip_ret, stream->vendor);
 }
 
 /**

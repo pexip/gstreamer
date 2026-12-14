@@ -1447,6 +1447,13 @@ G_STMT_START {                                  \
   g_byte_array_set_size (arr, offset + n);      \
   data = arr->data + offset;                    \
 } G_STMT_END
+
+/* Passing NULL to memcpy() is undefined behavior, even with a length of 0. */
+#define COPY_DATA(dst, src, len)                \
+G_STMT_START {                                  \
+  if (len)                                      \
+    memcpy ((dst), (src), (len));               \
+} G_STMT_END
 static guint
 payloads_to_bytes (GArray * payloads, GByteArray * arr, guint8 ** ptr,
     guint offset, GstMIKEYEncryptInfo * info, GError ** error)
@@ -1538,7 +1545,7 @@ payloads_to_bytes (GArray * payloads, GByteArray * arr, guint8 ** ptr,
         data[0] = next_payload ? next_payload->type : GST_MIKEY_PT_LAST;
         clen = (p->C << 14) || (p->data_len & 0x3fff);
         GST_WRITE_UINT16_BE (&data[1], clen);
-        memcpy (&data[3], p->data, p->data_len);
+        COPY_DATA (&data[3], p->data, p->data_len);
         data += 3 + p->data_len;
         break;
       }
@@ -1586,7 +1593,7 @@ payloads_to_bytes (GArray * payloads, GByteArray * arr, guint8 ** ptr,
            */
           data[0] = param->type;
           data[1] = param->len;
-          memcpy (&data[2], param->val, param->len);
+          COPY_DATA (&data[2], param->val, param->len);
           data += 2 + param->len;
         }
         break;
@@ -1603,7 +1610,7 @@ payloads_to_bytes (GArray * payloads, GByteArray * arr, guint8 ** ptr,
         ENSURE_SIZE (2 + p->len);
         data[0] = next_payload ? next_payload->type : GST_MIKEY_PT_LAST;
         data[1] = p->len;
-        memcpy (&data[2], p->rand, p->len);
+        COPY_DATA (&data[2], p->rand, p->len);
         data += 2 + p->len;
         break;
       }
@@ -1629,7 +1636,7 @@ payloads_to_bytes (GArray * payloads, GByteArray * arr, guint8 ** ptr,
         data[1] =
             ((p->key_type | (p->salt_len ? 1 : 0)) << 4) | (p->kv_type & 0xf);
         GST_WRITE_UINT16_BE (&data[2], p->key_len);
-        memcpy (&data[4], p->key_data, p->key_len);
+        COPY_DATA (&data[4], p->key_data, p->key_len);
         data += 4 + p->key_len;
 
         if (p->salt_len > 0) {
@@ -1648,7 +1655,7 @@ payloads_to_bytes (GArray * payloads, GByteArray * arr, guint8 ** ptr,
            */
           ENSURE_SIZE (1 + p->kv_len[0]);
           data[0] = p->kv_len[0];
-          memcpy (&data[1], p->kv_data[0], p->kv_len[0]);
+          COPY_DATA (&data[1], p->kv_data[0], p->kv_len[0]);
           data += 1 + p->kv_len[0];
         } else if (p->kv_type == GST_MIKEY_KV_INTERVAL) {
           /*
@@ -1662,11 +1669,11 @@ payloads_to_bytes (GArray * payloads, GByteArray * arr, guint8 ** ptr,
            */
           ENSURE_SIZE (1 + p->kv_len[0]);
           data[0] = p->kv_len[0];
-          memcpy (&data[1], p->kv_data[0], p->kv_len[0]);
+          COPY_DATA (&data[1], p->kv_data[0], p->kv_len[0]);
           data += 1 + p->kv_len[0];
           ENSURE_SIZE (1 + p->kv_len[1]);
           data[0] = p->kv_len[1];
-          memcpy (&data[1], p->kv_data[1], p->kv_len[1]);
+          COPY_DATA (&data[1], p->kv_data[1], p->kv_len[1]);
           data += 1 + p->kv_len[1];
         }
         break;
@@ -2124,6 +2131,8 @@ payloads_from_bytes (ParseState state, GArray * payloads, const guint8 * d,
            */
           type = d[0];
           len = d[1];
+          if (G_UNLIKELY (plen < 2 || len + 2 > plen))
+            goto invalid_data;
           CHECK_SIZE (2 + len);
           gst_mikey_payload_sp_add_param (p, type, len, &d[2]);
           ADVANCE (2 + len);
@@ -2480,6 +2489,8 @@ auth_key_length_from_auth_cipher_name (const gchar * auth, const gchar * cipher,
   if (g_strcmp0 (cipher, "aes-128-gcm") == 0
       || g_strcmp0 (cipher, "aes-256-gcm") == 0) {
     *length = 0;
+  } else if (g_strcmp0 (auth, "null") == 0) {
+    *length = 0;
   } else {
     if (g_strcmp0 (auth, "hmac-sha1-32") == 0) {
       *length = HMAC_32_KEY_LEN;
@@ -2515,8 +2526,10 @@ gst_mikey_message_new_from_caps (GstCaps * caps)
   guint8 byte;
   guint8 enc_alg;
   guint8 auth_alg;
-  guint8 enc_key_length;
-  guint8 auth_key_length;
+  guint8 enc_key_length = 0;
+  guint8 auth_key_length = 0;
+  guint8 salt_key_length = 0;
+  gsize key_length = 0;
   GstStructure *s;
   GstMapInfo info;
   GstBuffer *srtpkey;
@@ -2565,6 +2578,15 @@ gst_mikey_message_new_from_caps (GstCaps * caps)
     return NULL;
   }
 
+  /* By default the whole srtp-key buffer is used as the master key. When a
+   * cipher is present and the buffer is larger than the encryption key, the
+   * trailing bytes are the session salt. */
+  key_length = gst_buffer_get_size (srtpkey);
+  if (enc_key_length > 0 && key_length > enc_key_length) {
+    salt_key_length = key_length - enc_key_length;
+    key_length = enc_key_length;
+  }
+
   msg = gst_mikey_message_new ();
   /* unencrypted MIKEY message, we send this over TLS so this is allowed */
   gst_mikey_message_set_info (msg, GST_MIKEY_VERSION, GST_MIKEY_TYPE_PSK_INIT,
@@ -2587,6 +2609,11 @@ gst_mikey_message_new_from_caps (GstCaps * caps)
       /* encryption key length */
       gst_mikey_payload_sp_add_param (payload, GST_MIKEY_SP_SRTP_ENC_KEY_LEN, 1,
           &enc_key_length);
+      if (salt_key_length) {
+        /* session salt key length */
+        gst_mikey_payload_sp_add_param (payload, GST_MIKEY_SP_SRTP_SALT_KEY_LEN,
+            1, &salt_key_length);
+      }
     }
     if (auth) {
       /* HMAC-SHA1 or NULL in case of GCM */
@@ -2615,11 +2642,15 @@ gst_mikey_message_new_from_caps (GstCaps * caps)
   /* make unencrypted KEMAC */
   payload = gst_mikey_payload_new (GST_MIKEY_PT_KEMAC);
   gst_mikey_payload_kemac_set (payload, GST_MIKEY_ENC_NULL, GST_MIKEY_MAC_NULL);
-  /* add the key in KEMAC */
+  /* add the key||salt in KEMAC */
   pkd = gst_mikey_payload_new (GST_MIKEY_PT_KEY_DATA);
   gst_buffer_map (srtpkey, &info, GST_MAP_READ);
-  gst_mikey_payload_key_data_set_key (pkd, GST_MIKEY_KD_TEK, info.size,
+  gst_mikey_payload_key_data_set_key (pkd, GST_MIKEY_KD_TEK, key_length,
       info.data);
+  if (salt_key_length) {
+    gst_mikey_payload_key_data_set_salt (pkd, salt_key_length,
+        info.data + key_length);
+  }
   gst_buffer_unmap (srtpkey, &info);
   /* add optional SPI/MKI
    * See: https://www.rfc-editor.org/rfc/rfc3830.html#section-6.14
@@ -2669,9 +2700,13 @@ gst_mikey_message_to_caps (const GstMIKEYMessage * msg, GstCaps * caps)
   const GstMIKEYPayload *payload;
   const gchar *srtp_cipher;
   const gchar *srtp_auth;
+  const gchar *srtcp_cipher;
+  const gchar *srtcp_auth;
 
   srtp_cipher = "aes-128-icm";
   srtp_auth = "hmac-sha1-80";
+  srtcp_cipher = "aes-128-icm";
+  srtcp_auth = "hmac-sha1-80";
 
   /* Look for first crypto session */
   if (!(srtp = gst_mikey_message_get_cs_srtp (msg, 0))) {
@@ -2686,6 +2721,9 @@ gst_mikey_message_to_caps (const GstMIKEYMessage * msg, GstCaps * caps)
     GstMIKEYPayloadSP *p = (GstMIKEYPayloadSP *) payload;
     guint len, i;
     guint enc_alg = GST_MIKEY_ENC_NULL;
+    gint srtp_auth_on = -1;
+    gint srtp_enc_on = -1;
+    gint srtcp_enc_on = -1;
 
     if (p->proto != GST_MIKEY_SEC_PROTO_SRTP)
       goto done;
@@ -2694,6 +2732,12 @@ gst_mikey_message_to_caps (const GstMIKEYMessage * msg, GstCaps * caps)
     for (i = 0; i < len; i++) {
       const GstMIKEYPayloadSPParam *param =
           gst_mikey_payload_sp_get_param (payload, i);
+
+      if (G_UNLIKELY (param->len < 1)) {
+        GST_WARNING ("Invalid zero-length SP parameter of type %u, skipping",
+            param->type);
+        continue;
+      }
 
       switch (param->type) {
         case GST_MIKEY_SP_SRTP_ENC_ALG:
@@ -2760,13 +2804,27 @@ gst_mikey_message_to_caps (const GstMIKEYMessage * msg, GstCaps * caps)
           }
           break;
         case GST_MIKEY_SP_SRTP_SRTP_ENC:
+          srtp_enc_on = param->val[0];
           break;
         case GST_MIKEY_SP_SRTP_SRTCP_ENC:
+          srtcp_enc_on = param->val[0];
+          break;
+        case GST_MIKEY_SP_SRTP_SRTP_AUTH:
+          srtp_auth_on = param->val[0];
           break;
         default:
           break;
       }
     }
+
+    srtcp_cipher = srtp_cipher;
+    srtcp_auth = srtp_auth;
+    if (srtp_enc_on == 0)
+      srtp_cipher = "null";
+    if (srtcp_enc_on == 0)
+      srtcp_cipher = "null";
+    if (srtp_auth_on == 0)
+      srtp_auth = "null";
   }
 
   if (!(payload = gst_mikey_message_find_payload (msg, GST_MIKEY_PT_KEMAC, 0)))
@@ -2811,8 +2869,8 @@ gst_mikey_message_to_caps (const GstMIKEYMessage * msg, GstCaps * caps)
   gst_caps_set_simple (caps,
       "srtp-cipher", G_TYPE_STRING, srtp_cipher,
       "srtp-auth", G_TYPE_STRING, srtp_auth,
-      "srtcp-cipher", G_TYPE_STRING, srtp_cipher,
-      "srtcp-auth", G_TYPE_STRING, srtp_auth, NULL);
+      "srtcp-cipher", G_TYPE_STRING, srtcp_cipher,
+      "srtcp-auth", G_TYPE_STRING, srtcp_auth, NULL);
 
   res = TRUE;
 

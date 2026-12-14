@@ -285,6 +285,16 @@ typedef enum {
  */
 #define GST_VIDEO_CONVERTER_OPT_ASYNC_TASKS   "GstVideoConverter.async-tasks"
 
+/**
+ * GST_VIDEO_CONVERTER_OPT_USE_FASTPATHS:
+ *
+ * #G_TYPE_BOOLEAN, whether to use fast paths. Fast paths can lead to slightly
+ * less accurate conversions. Default %TRUE
+ *
+ * Since: 1.30
+ */
+#define GST_VIDEO_CONVERTER_OPT_USE_FASTPATHS   "GstVideoConverter.use-fastpaths"
+
 typedef struct _GstVideoConverter GstVideoConverter;
 
 GST_VIDEO_API
@@ -318,6 +328,11 @@ const GstVideoInfo * gst_video_converter_get_in_info    (GstVideoConverter * con
 
 GST_VIDEO_API
 const GstVideoInfo * gst_video_converter_get_out_info   (GstVideoConverter * convert);
+
+GST_VIDEO_API
+gboolean gst_video_converter_transform_metas (GstVideoConverter * convert,
+    GstBuffer * src, GstBuffer * dest);
+
 
 G_END_DECLS
 

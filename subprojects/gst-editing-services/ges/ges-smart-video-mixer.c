@@ -143,7 +143,7 @@ static GstStaticPadTemplate sink_template = GST_STATIC_PAD_TEMPLATE ("sink_%u",
 
 typedef struct _PadInfos
 {
-  gint refcount;
+  gatomicrefcount refcount;
 
   GESSmartMixer *self;
   GstPad *mixer_pad;
@@ -154,7 +154,7 @@ typedef struct _PadInfos
 static void
 pad_infos_unref (PadInfos * infos)
 {
-  if (g_atomic_int_dec_and_test (&infos->refcount)) {
+  if (g_atomic_ref_count_dec (&infos->refcount)) {
     GST_DEBUG_OBJECT (infos->mixer_pad, "Releasing pad");
     if (infos->mixer_pad) {
       gst_element_release_request_pad (infos->self->mixer, infos->mixer_pad);
@@ -170,7 +170,7 @@ static PadInfos *
 pad_infos_new (void)
 {
   PadInfos *info = g_new0 (PadInfos, 1);
-  g_atomic_int_set (&info->refcount, 1);
+  g_atomic_ref_count_init (&info->refcount);
 
   return info;
 }
@@ -178,7 +178,7 @@ pad_infos_new (void)
 static PadInfos *
 pad_infos_ref (PadInfos * info)
 {
-  g_atomic_int_inc (&info->refcount);
+  g_atomic_ref_count_inc (&info->refcount);
   return info;
 }
 
@@ -235,7 +235,9 @@ set_pad_properties_from_composition_meta (GstPad * mixer_pad,
       GES_TYPE_META_FRAME_COMPOSITION);
 
   if (!meta) {
-    GST_WARNING ("The current source should use a framecomposition");
+    GST_WARNING_OBJECT (mixer_pad,
+        "Buffer has no GESFrameCompositionMeta, its source is missing a "
+        "framepositioner");
     return;
   }
 
@@ -290,6 +292,9 @@ set_pad_properties_from_composition_meta (GstPad * mixer_pad,
 
   if (self->ABI.abi.has_operator)
     g_object_set (mixer_pad, "operator", meta->operator, NULL);
+
+  gst_structure_foreach_id_str (meta->extra_properties,
+      (GstStructureForeachIdStrFunc) set_property_foreach, mixer_pad);
 }
 
 /****************************************************
@@ -478,8 +483,8 @@ ges_smart_mixer_constructed (GObject * obj)
 
   G_OBJECT_CLASS (ges_smart_mixer_parent_class)->constructed (obj);
 
-  self->mixer =
-      gst_element_factory_create (ges_get_compositor_factory (), cname);
+  self->mixer = ges_video_element_selector_make_compositor
+      (ges_video_element_selector (), cname);
   self->ABI.abi.has_operator =
       gst_compositor_operator_get_type_and_default_value (NULL) != G_TYPE_NONE;
   g_free (cname);
@@ -501,13 +506,26 @@ ges_smart_mixer_constructed (GObject * obj)
   g_object_set (identity, "drop-allocation", TRUE, NULL);
   g_assert (identity);
 
-  videoconvert = gst_element_factory_make ("videoconvert", NULL);
-  g_assert (videoconvert);
+  {
+    const GESVideoElementSelector *sel = ges_video_element_selector ();
 
-  gst_bin_add_many (GST_BIN (self), self->mixer, identity, videoconvert, NULL);
-  gst_element_link_many (self->mixer, identity, videoconvert, NULL);
-
-  pad = gst_element_get_static_pad (videoconvert, "src");
+    /* In strict mode the compositor's output is already native memory,
+     * so use the bare colorconvert (no uploader/downloader wrapper).
+     * In non-strict mode wrap it so downstream sysmem consumers get
+     * the right memory back. */
+    if (ges_video_element_selector_is_strict (sel))
+      videoconvert = ges_video_element_selector_make_colorconvert_bare
+          (sel, "smart-mixer-out-convert");
+    else
+      videoconvert =
+          ges_video_element_selector_make_colorconvert (sel,
+          "smart-mixer-out-convert", NULL);
+    g_assert (videoconvert);
+    gst_bin_add_many (GST_BIN (self), self->mixer, identity, videoconvert,
+        NULL);
+    gst_element_link_many (self->mixer, identity, videoconvert, NULL);
+    pad = gst_element_get_static_pad (videoconvert, "src");
+  }
   self->srcpad = gst_ghost_pad_new ("src", pad);
   gst_pad_set_active (self->srcpad, TRUE);
   gst_object_unref (pad);

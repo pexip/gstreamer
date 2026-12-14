@@ -211,7 +211,7 @@ struct _GstAdaptiveDemuxPrivate
 
 typedef struct _GstAdaptiveDemuxTimer
 {
-  gint ref_count;
+  gatomicrefcount ref_count;
   GCond *cond;
   GMutex *mutex;
   GstClockID clock_id;
@@ -675,8 +675,19 @@ gst_adaptive_demux_sink_event (GstPad * pad, GstObject * parent,
 
         GST_DEBUG_OBJECT (demux, "Fetched manifest at URI: %s (base: %s)",
             demux->manifest_uri, GST_STR_NULL (demux->manifest_base_uri));
+
+        /* Only a local manifest may reference local files. URIs taken from
+         * the manifest (segments, keys, sub-manifests, xlink:href) must not
+         * be able to make us read arbitrary files when the manifest itself
+         * was obtained from the network. */
+        gst_uri_downloader_set_allow_file_uris (demux->downloader,
+            demux->manifest_uri != NULL
+            && gst_uri_has_protocol (demux->manifest_uri, "file"));
       } else {
         GST_WARNING_OBJECT (demux, "Upstream URI query failed.");
+        /* Without the manifest URI there is no way to tell whether local
+         * references are legitimate, so fail closed. */
+        gst_uri_downloader_set_allow_file_uris (demux->downloader, FALSE);
       }
       gst_query_unref (query);
 
@@ -832,6 +843,7 @@ gst_adaptive_demux_reset (GstAdaptiveDemux * demux)
   g_free (demux->manifest_base_uri);
   demux->manifest_uri = NULL;
   demux->manifest_base_uri = NULL;
+  gst_uri_downloader_set_allow_file_uris (demux->downloader, FALSE);
 
   gst_adapter_clear (demux->priv->input_adapter);
   g_atomic_int_set (&demux->priv->have_manifest, FALSE);
@@ -2041,6 +2053,11 @@ gst_adaptive_demux_src_query (GstPad * pad, GstObject * parent,
 
       GST_MANIFEST_UNLOCK (demux);
       break;
+
+    case GST_QUERY_CAPS:
+      ret = gst_pad_query_default (pad, parent, query);
+      break;
+
     default:
       /* Don't forward queries upstream because of the special nature of this
        *  "demuxer", which relies on the upstream element only to be fed
@@ -2967,8 +2984,10 @@ gst_adaptive_demux_stream_update_source (GstAdaptiveDemuxStream * stream,
 {
   GstAdaptiveDemux *demux = stream->demux;
 
-  if (!gst_uri_is_valid (uri)) {
-    GST_WARNING_OBJECT (stream->pad, "Invalid URI: %s", uri);
+  if (!gst_uri_downloader_uri_is_allowed (demux->downloader, uri)) {
+    GST_ELEMENT_ERROR (demux, STREAM, DEMUX,
+        (_("URI not allowed in manifest")),
+        ("URI scheme not allowed: %s", GST_STR_NULL (uri)));
     return FALSE;
   }
 
@@ -4413,6 +4432,9 @@ gst_adaptive_demux_update_manifest_default (GstAdaptiveDemux * demux)
       demux->manifest_uri = g_strdup (download->uri);
       demux->manifest_base_uri = g_strdup (download->redirect_uri);
     }
+    gst_uri_downloader_set_allow_file_uris (demux->downloader,
+        demux->manifest_uri != NULL
+        && gst_uri_has_protocol (demux->manifest_uri, "file"));
 
     buffer = gst_fragment_get_buffer (download);
     g_object_unref (download);
@@ -4577,7 +4599,7 @@ gst_adaptive_demux_timer_new (GCond * cond, GMutex * mutex)
   timer->fired = FALSE;
   timer->cond = cond;
   timer->mutex = mutex;
-  g_atomic_int_set (&timer->ref_count, 1);
+  g_atomic_ref_count_init (&timer->ref_count);
   return timer;
 }
 
@@ -4585,7 +4607,7 @@ static GstAdaptiveDemuxTimer *
 gst_adaptive_demux_timer_ref (GstAdaptiveDemuxTimer * timer)
 {
   g_return_val_if_fail (timer != NULL, NULL);
-  g_atomic_int_inc (&timer->ref_count);
+  g_atomic_ref_count_inc (&timer->ref_count);
   return timer;
 }
 
@@ -4593,7 +4615,7 @@ static void
 gst_adaptive_demux_timer_unref (GstAdaptiveDemuxTimer * timer)
 {
   g_return_if_fail (timer != NULL);
-  if (g_atomic_int_dec_and_test (&timer->ref_count)) {
+  if (g_atomic_ref_count_dec (&timer->ref_count)) {
     g_slice_free (GstAdaptiveDemuxTimer, timer);
   }
 }

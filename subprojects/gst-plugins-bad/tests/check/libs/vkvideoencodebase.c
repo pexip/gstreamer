@@ -207,6 +207,44 @@ out:
   return buffer;
 }
 
+static void
+assert_no_video_access (GstBuffer * buffer)
+{
+  const VkAccessFlags2 video_access =
+#if defined(VK_KHR_video_decode_queue)
+      VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR |
+      VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR |
+#endif
+#if defined(VK_KHR_video_encode_queue)
+      VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR |
+      VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR |
+#endif
+      0;
+  guint i, n_mems = gst_buffer_n_memory (buffer);
+
+  for (i = 0; i < n_mems; i++) {
+    GstMemory *mem = gst_buffer_peek_memory (buffer, i);
+    GstVulkanBarrierImageInfo info = { 0, };
+    GstVulkanImageMemory *img_mem;
+    VkAccessFlags2 access;
+
+    if (!gst_is_vulkan_image_memory (mem))
+      continue;
+
+    img_mem = (GstVulkanImageMemory *) mem;
+    gst_vulkan_image_memory_lock (img_mem);
+    gst_vulkan_image_memory_peek_barrier_unlocked (img_mem, &info);
+    gst_vulkan_image_memory_unlock (img_mem);
+
+    access = info.parent.access_flags & video_access;
+    fail_unless (access == 0,
+        "image memory %p retains video access flags 0x%" G_GINT64_MODIFIER "x",
+        img_mem, access);
+
+    gst_vulkan_barrier_image_info_clear (&info);
+  }
+}
+
 /* upload the raw input buffer pool into a vulkan image buffer */
 static GstFlowReturn
 upload_buffer_to_image (GstBufferPool * pool, GstBuffer * inbuf,
@@ -216,9 +254,8 @@ upload_buffer_to_image (GstBufferPool * pool, GstBuffer * inbuf,
   GError *error = NULL;
   GstVulkanCommandBuffer *cmd_buf;
   guint i, n_mems, n_planes;
-  GArray *barriers = NULL;
+  GstVulkanBarrierState *barriers = NULL;
   VkImageLayout dst_layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-  VkDependencyInfoKHR dependency_info;
 
   if ((ret = gst_buffer_pool_acquire_buffer (pool, outbuf, NULL))
       != GST_FLOW_OK)
@@ -250,21 +287,9 @@ upload_buffer_to_image (GstBufferPool * pool, GstBuffer * inbuf,
           NULL))
     goto unlock_error;
 
-  barriers = gst_vulkan_operation_retrieve_image_barriers (exec);
-  if (barriers->len == 0) {
-    ret = GST_FLOW_ERROR;
-    goto unlock_error;
-  }
-
-  dependency_info = (VkDependencyInfoKHR) {
-  .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR,.imageMemoryBarrierCount =
-        barriers->len,.pImageMemoryBarriers =
-        (VkImageMemoryBarrier2 *) barriers->data,};
-
-  gst_vulkan_operation_pipeline_barrier2 (exec, &dependency_info);
-  dst_layout = g_array_index (barriers, VkImageMemoryBarrier2KHR, 0).newLayout;
-
-  g_clear_pointer (&barriers, g_array_unref);
+  barriers = gst_vulkan_operation_get_barriers (exec);
+  gst_vulkan_barrier_state_pipeline_barrier (barriers, cmd_buf,
+      VK_DEPENDENCY_BY_REGION_BIT);
 
   n_mems = gst_buffer_n_memory (*outbuf);
   n_planes = GST_VIDEO_INFO_N_PLANES (&out_info);

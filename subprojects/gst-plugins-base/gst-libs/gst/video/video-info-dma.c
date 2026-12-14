@@ -141,7 +141,7 @@ gst_video_is_dma_drm_caps (const GstCaps * caps)
 {
   GstStructure *structure;
 
-  g_return_val_if_fail (caps != NULL, FALSE);
+  g_return_val_if_fail (GST_IS_CAPS (caps), FALSE);
 
   if (!gst_caps_is_fixed (caps))
     return FALSE;
@@ -205,6 +205,29 @@ gst_video_info_dma_drm_to_caps (const GstVideoInfoDmaDrm * drm_info)
   return caps;
 }
 
+/* Change the format of @info, the memory layout is reset and all other fields
+ * are kept */
+static gboolean
+video_info_change_format (GstVideoInfo * info, GstVideoFormat format)
+{
+  GstVideoInfo tmp_info;
+  guint i;
+
+  if (!gst_video_info_set_interlaced_format (&tmp_info,
+          format, GST_VIDEO_INFO_INTERLACE_MODE (info),
+          GST_VIDEO_INFO_WIDTH (info), GST_VIDEO_INFO_HEIGHT (info)))
+    return FALSE;
+
+  info->finfo = tmp_info.finfo;
+  for (i = 0; i < GST_VIDEO_MAX_PLANES; i++)
+    info->stride[i] = tmp_info.stride[i];
+  for (i = 0; i < GST_VIDEO_MAX_PLANES; i++)
+    info->offset[i] = tmp_info.offset[i];
+  info->size = tmp_info.size;
+
+  return TRUE;
+}
+
 /**
  * gst_video_info_dma_drm_from_caps:
  * @drm_info: (out caller-allocates): #GstVideoInfoDmaDrm
@@ -231,7 +254,7 @@ gst_video_info_dma_drm_from_caps (GstVideoInfoDmaDrm * drm_info,
   gboolean ret;
 
   g_return_val_if_fail (drm_info != NULL, FALSE);
-  g_return_val_if_fail (caps != NULL, FALSE);
+  g_return_val_if_fail (GST_IS_CAPS (caps), FALSE);
 
   if (!gst_video_is_dma_drm_caps (caps))
     return FALSE;
@@ -260,8 +283,8 @@ gst_video_info_dma_drm_from_caps (GstVideoInfoDmaDrm * drm_info,
     goto out;
   }
 
-  /* If the modifier is linear, set the according format in video info,
-   * otherwise, just let the format to be GST_VIDEO_FORMAT_DMA_DRM. */
+  /* Set native gst format if one exists, otherwise, just let the format to be
+   * GST_VIDEO_FORMAT_DMA_DRM. */
   format = gst_video_dma_drm_format_to_gst_format (fourcc, modifier);
   if (format != GST_VIDEO_FORMAT_UNKNOWN) {
     gst_structure_set (structure, "format", G_TYPE_STRING,
@@ -303,7 +326,7 @@ gst_video_info_dma_drm_new_from_caps (const GstCaps * caps)
 {
   GstVideoInfoDmaDrm *ret;
 
-  g_return_val_if_fail (caps != NULL, NULL);
+  g_return_val_if_fail (GST_IS_CAPS (caps), NULL);
 
   if (!gst_video_is_dma_drm_caps (caps))
     return NULL;
@@ -327,6 +350,16 @@ gst_video_info_dma_drm_new_from_caps (const GstCaps * caps)
  * Fills @drm_info if @info's format has a valid drm format and @modifier is also
  * valid
  *
+ * Since 1.30 non-linear @info formats are allowed, they will be converted to
+ * the corresponding format with the same fourcc and @modifier. If @modifier is
+ * DRM_FORMAT_MOD_INVALID, the modifier from @info is preserved. If non-linear
+ * #GstVideoFormat exists for the given fourcc and modifier
+ * (e.g. GST_VIDEO_FORMAT_NV12_4L4), it will be used instead of
+ * #GST_VIDEO_FORMAT_DMA_DRM.
+ *
+ * The @modifier parameter is considered deprecated, and should always be set to
+ * DRM_FORMAT_MOD_INVALID.
+ *
  * Returns: %TRUE if @drm_info is filled correctly.
  *
  * Since: 1.24
@@ -336,30 +369,33 @@ gst_video_info_dma_drm_from_video_info (GstVideoInfoDmaDrm * drm_info,
     const GstVideoInfo * info, guint64 modifier)
 {
   GstVideoFormat format;
+  GstVideoFormat new_format;
+  guint64 format_modifier;
   guint32 fourcc;
 
   g_return_val_if_fail (drm_info != NULL, FALSE);
   g_return_val_if_fail (info != NULL, FALSE);
 
-  if (modifier == DRM_FORMAT_MOD_INVALID)
-    return FALSE;
   format = GST_VIDEO_INFO_FORMAT (info);
-  fourcc = gst_video_dma_drm_fourcc_from_format (format);
+  fourcc = gst_video_dma_drm_format_from_gst_format (format, &format_modifier);
   if (fourcc == DRM_FORMAT_INVALID)
     return FALSE;
 
   drm_info->vinfo = *info;
   drm_info->drm_fourcc = fourcc;
-  drm_info->drm_modifier = modifier;
+  drm_info->drm_modifier = format_modifier;
 
-  /* no need to change format to GST_VIDEO_INFO_DMA_DRM since its modifier is
-   * linear */
-  if (modifier == DRM_FORMAT_MOD_LINEAR)
+  if (modifier == DRM_FORMAT_MOD_INVALID || modifier == format_modifier)
     return TRUE;
 
-  return gst_video_info_set_interlaced_format (&drm_info->vinfo,
-      GST_VIDEO_FORMAT_DMA_DRM, GST_VIDEO_INFO_INTERLACE_MODE (info),
-      GST_VIDEO_INFO_WIDTH (info), GST_VIDEO_INFO_HEIGHT (info));
+  /* We are entering deprecated territory, convert to a different modifier.
+   * Use a new native gst format if available, otherwise GST_VIDEO_FORMAT_DMA_DRM. */
+  drm_info->drm_modifier = modifier;
+  new_format = gst_video_dma_drm_format_to_gst_format (fourcc, modifier);
+  if (new_format == GST_VIDEO_FORMAT_UNKNOWN)
+    new_format = GST_VIDEO_FORMAT_DMA_DRM;
+
+  return video_info_change_format (&drm_info->vinfo, new_format);
 }
 
 /**
@@ -368,8 +404,10 @@ gst_video_info_dma_drm_from_video_info (GstVideoInfoDmaDrm * drm_info,
  * @info: (out caller-allocates): #GstVideoInfo
  *
  * Convert the #GstVideoInfoDmaDrm into a traditional #GstVideoInfo with
- * recognized video format. For DMA kind memory, the non linear DMA format
- * should be recognized as #GST_VIDEO_FORMAT_DMA_DRM. This helper function
+ * recognized video format. For DMA kind memory, if no native GStreamer format
+ * corresponds to the same fourcc and modifier, it fallbacks to a format with
+ * the same fourcc ignoring the modifier. If no native GStreamer format
+ * corresponds to this fourcc, %FALSE is returned. This helper function
  * sets @info's video format into the default value according to @drm_info's
  * drm_fourcc field.
  *
@@ -382,35 +420,26 @@ gst_video_info_dma_drm_to_video_info (const GstVideoInfoDmaDrm * drm_info,
     GstVideoInfo * info)
 {
   GstVideoFormat video_format;
-  GstVideoInfo tmp_info;
-  guint i;
 
   g_return_val_if_fail (drm_info, FALSE);
   g_return_val_if_fail (info, FALSE);
 
-  if (GST_VIDEO_INFO_FORMAT (&drm_info->vinfo) != GST_VIDEO_FORMAT_DMA_DRM) {
-    *info = drm_info->vinfo;
-    return TRUE;
-  }
+  *info = drm_info->vinfo;
 
-  video_format = gst_video_dma_drm_fourcc_to_format (drm_info->drm_fourcc);
+  if (GST_VIDEO_INFO_FORMAT (&drm_info->vinfo) != GST_VIDEO_FORMAT_DMA_DRM)
+    return TRUE;
+
+  /* Check if we have a native GStreamer format for this modifier, fallback to
+   * linear format. */
+  video_format =
+      gst_video_dma_drm_format_to_gst_format (drm_info->drm_fourcc,
+      drm_info->drm_modifier);
+  if (video_format == GST_VIDEO_FORMAT_UNKNOWN)
+    video_format = gst_video_dma_drm_fourcc_to_format (drm_info->drm_fourcc);
   if (video_format == GST_VIDEO_FORMAT_UNKNOWN)
     return FALSE;
 
-  if (!gst_video_info_set_format (&tmp_info, video_format,
-          GST_VIDEO_INFO_WIDTH (&drm_info->vinfo),
-          GST_VIDEO_INFO_HEIGHT (&drm_info->vinfo)))
-    return FALSE;
-
-  *info = drm_info->vinfo;
-  info->finfo = tmp_info.finfo;
-  for (i = 0; i < GST_VIDEO_MAX_PLANES; i++)
-    info->stride[i] = tmp_info.stride[i];
-  for (i = 0; i < GST_VIDEO_MAX_PLANES; i++)
-    info->offset[i] = tmp_info.offset[i];
-  info->size = tmp_info.size;
-
-  return TRUE;
+  return video_info_change_format (info, video_format);
 }
 
 /**
@@ -646,6 +675,8 @@ gst_video_dma_drm_format_from_gst_format (GstVideoFormat format,
 {
   guint i;
 
+  g_return_val_if_fail (format != GST_VIDEO_FORMAT_UNKNOWN, DRM_FORMAT_INVALID);
+
   for (i = 0; i < G_N_ELEMENTS (format_map); i++) {
     if (format_map[i].format == format) {
       if (modifier)
@@ -677,6 +708,8 @@ gst_video_dma_drm_fourcc_to_format (guint32 fourcc)
 {
   guint i;
 
+  g_return_val_if_fail (fourcc != DRM_FORMAT_INVALID, GST_VIDEO_FORMAT_UNKNOWN);
+
   for (i = 0; i < G_N_ELEMENTS (format_map); i++) {
     if (format_map[i].fourcc == fourcc)
       return format_map[i].format;
@@ -704,6 +737,10 @@ GstVideoFormat
 gst_video_dma_drm_format_to_gst_format (guint32 fourcc, guint64 modifier)
 {
   guint i;
+
+  g_return_val_if_fail (fourcc != DRM_FORMAT_INVALID, GST_VIDEO_FORMAT_UNKNOWN);
+  g_return_val_if_fail (modifier != DRM_FORMAT_MOD_INVALID,
+      GST_VIDEO_FORMAT_UNKNOWN);
 
   for (i = 0; i < G_N_ELEMENTS (format_map); i++) {
     if (format_map[i].fourcc == fourcc && format_map[i].modifier == modifier)

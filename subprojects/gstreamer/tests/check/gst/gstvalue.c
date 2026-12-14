@@ -239,11 +239,12 @@ GST_START_TEST (test_deserialize_gstfraction)
     fail_unless (gst_value_deserialize (&value, strings[i]),
         "could not deserialize %s (%d)", strings[i], i);
     fail_unless (gst_value_get_fraction_numerator (&value) == result_numers[i],
-        "resulting numerator value is %d, not %d"
+        "resulting numerator value is %d, not %" G_GINT64_FORMAT
         ", for string %s (%d)", gst_value_get_fraction_numerator (&value),
         result_numers[i], strings[i], i);
     fail_unless (gst_value_get_fraction_denominator (&value) ==
-        result_denoms[i], "resulting denominator value is %d, not %d"
+        result_denoms[i],
+        "resulting denominator value is %d, not %" G_GINT64_FORMAT
         ", for string %s (%d)", gst_value_get_fraction_denominator (&value),
         result_denoms[i], strings[i], i);
   }
@@ -326,6 +327,55 @@ GST_START_TEST (test_deserialize_gint_failures)
   for (i = 0; i < G_N_ELEMENTS (strings); ++i) {
     fail_if (gst_value_deserialize (&value, strings[i]),
         "deserialized %s (%d), while it should have failed", strings[i], i);
+  }
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_deserialize_unterminated_string_failures)
+{
+  GValue value = G_VALUE_INIT;
+  const char *strings[] = {
+    "\"unterminated",           /* quoted string without closing quote */
+    "\"unterminated\\",         /* trailing escape eats the terminator */
+    "{ \"unterminated }",       /* unterminated string as a list element */
+  };
+  int i;
+
+  /* On failure the destination keeps the type it was initialized to and
+   * holds no value, so a storage-allocating type must have released what
+   * its init allocated. */
+  g_value_init (&value, GST_TYPE_LIST);
+
+  for (i = 0; i < G_N_ELEMENTS (strings); ++i) {
+    fail_if (gst_value_deserialize (&value, strings[i]),
+        "deserialized %s (%d), while it should have failed", strings[i], i);
+    fail_unless_equals_int (G_VALUE_TYPE (&value), GST_TYPE_LIST);
+    fail_unless (G_VALUE_HOLDS (&value, GST_TYPE_LIST));
+    fail_unless_equals_int (gst_value_list_get_size (&value), 0);
+  }
+
+  g_value_unset (&value);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_deserialize_list_element_failures)
+{
+  const char *strings[] = {
+    "f/x,f={(list)",            /* element cast to a list at end of input */
+    "f/x,f={ (string) \"unterminated }",        /* unterminated string element */
+    "f/x,f={ (int) 1, \"unterminated }",        /* bad element after a good one */
+  };
+  int i;
+
+  /* Structure fields are parsed into a not-yet-initialized GValue: on
+   * failure it must be left unset again, with no element storage leaked
+   * by the failed element parse. */
+  for (i = 0; i < G_N_ELEMENTS (strings); ++i) {
+    GstStructure *s = gst_structure_from_string (strings[i], NULL);
+    fail_if (s != NULL, "parsed %s (%d), while it should have failed",
+        strings[i], i);
   }
 }
 
@@ -471,6 +521,34 @@ GST_START_TEST (test_serialize_flags_invalid)
       "resulting value is %s, not 0, for invalid flags", string);
   g_free (string);
 #endif
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_serialize_deserialize_set)
+{
+  GValue set = { 0 };
+  GValue val = { 0 };
+  gchar *str;
+
+  GValue res = { 0 };
+
+  g_value_init (&set, GST_TYPE_UNIQUE_LIST);
+  g_value_init (&val, G_TYPE_INT);
+  g_value_set_int (&val, 1);
+  gst_value_unique_list_append_value (&set, &val);
+
+  str = gst_value_serialize (&set);
+
+  fail_unless (g_strcmp0 (str, "(/uniquelist){ (int)1 }") == 0);
+  g_value_init (&res, GST_TYPE_UNIQUE_LIST);
+  fail_unless (gst_value_deserialize (&res, str));
+  fail_unless (gst_value_compare (&res, &set) == GST_VALUE_EQUAL);
+
+  g_value_unset (&set);
+  g_value_unset (&val);
+  g_value_unset (&res);
+  g_free (str);
 }
 
 GST_END_TEST;
@@ -1107,8 +1185,16 @@ GST_START_TEST (test_value_compare)
 
     gst_value_set_structure (&value1, s);
     fail_unless (gst_value_compare (&value1, &value2) == GST_VALUE_UNORDERED);
+
     gst_value_set_structure (&value2, s);
     fail_unless (gst_value_compare (&value1, &value2) == GST_VALUE_EQUAL);
+    g_value_unset (&value2);
+
+    GstStructure *s2 = gst_structure_copy (s);
+    g_value_init (&value2, GST_TYPE_STRUCTURE);
+    gst_value_take_structure (&value2, s2);
+    fail_unless (gst_value_compare (&value1, &value2) == GST_VALUE_EQUAL);
+
     g_value_unset (&value1);
     g_value_unset (&value2);
     gst_structure_free (s);
@@ -2271,6 +2357,127 @@ GST_START_TEST (test_value_subtract_fraction_list)
 
 GST_END_TEST;
 
+/* Test set subtraction operations on sets */
+GST_START_TEST (test_value_subtract_sets)
+{
+  GValue set1 = { 0 };
+  GValue set2 = { 0 };
+
+  GValue val1 = { 0 };
+  GValue val2 = { 0 };
+  GValue val3 = { 0 };
+  GValue val4 = { 0 };
+
+  GValue res = { 0 };
+
+  GValue expect_result = { 0 };
+
+
+  /* Check (/uniquelist){1} - (/uniquelist){1} => (/uniquelist){} */
+  g_value_init (&set1, GST_TYPE_UNIQUE_LIST);
+  g_value_init (&val1, G_TYPE_INT);
+  g_value_set_int (&val1, 2);
+  gst_value_unique_list_append_value (&set1, &val1);
+
+  g_value_init (&set2, GST_TYPE_UNIQUE_LIST);
+  g_value_init (&val2, G_TYPE_INT);
+  g_value_set_int (&val2, 2);
+  gst_value_unique_list_append_value (&set2, &val2);
+
+  fail_if (gst_value_subtract (&res, &set1, &set2));
+
+  g_value_unset (&set1);
+  g_value_unset (&set2);
+  g_value_unset (&val1);
+  g_value_unset (&val2);
+  g_value_unset (&res);
+
+  /* Check (/uniquelist){2} - (/uniquelist){1} => (/uniquelist){2} */
+  g_value_init (&set1, GST_TYPE_UNIQUE_LIST);
+  g_value_init (&val1, G_TYPE_INT);
+  g_value_set_int (&val1, 2);
+  gst_value_unique_list_append_value (&set1, &val1);
+
+  g_value_init (&set2, GST_TYPE_UNIQUE_LIST);
+  g_value_init (&val2, G_TYPE_INT);
+  g_value_set_int (&val2, 1);
+  gst_value_unique_list_append_value (&set2, &val2);
+
+  fail_unless (gst_value_subtract (&res, &set1, &set2));
+
+  g_value_init (&expect_result, GST_TYPE_UNIQUE_LIST);
+  gst_value_unique_list_append_value (&expect_result, &val1);
+
+  fail_unless (gst_value_compare (&res, &expect_result) == GST_VALUE_EQUAL);
+
+  g_value_unset (&set1);
+  g_value_unset (&set2);
+  g_value_unset (&val1);
+  g_value_unset (&val2);
+  g_value_unset (&res);
+  g_value_unset (&expect_result);
+
+
+  /* Check (/uniquelist){1, 2} - (/uniquelist){2, 1} => (/uniquelist){} */
+  g_value_init (&set1, GST_TYPE_UNIQUE_LIST);
+  g_value_init (&val1, G_TYPE_INT);
+  g_value_set_int (&val1, 1);
+  gst_value_unique_list_append_value (&set1, &val1);
+  g_value_init (&val2, G_TYPE_INT);
+  g_value_set_int (&val2, 2);
+  gst_value_unique_list_append_value (&set1, &val2);
+
+  g_value_init (&set2, GST_TYPE_UNIQUE_LIST);
+  g_value_init (&val3, G_TYPE_INT);
+  g_value_set_int (&val3, 2);
+  gst_value_unique_list_append_value (&set2, &val3);
+  g_value_init (&val4, G_TYPE_INT);
+  g_value_set_int (&val4, 1);
+  gst_value_unique_list_append_value (&set2, &val4);
+
+  fail_if (gst_value_subtract (&res, &set1, &set2));
+
+  g_value_unset (&set1);
+  g_value_unset (&set2);
+  g_value_unset (&val1);
+  g_value_unset (&val2);
+  g_value_unset (&val3);
+  g_value_unset (&val4);
+  g_value_unset (&res);
+
+  /* Check (/uniquelist){1, 2} - (/uniquelist){1} => (/uniquelist){2} */
+  g_value_init (&set1, GST_TYPE_UNIQUE_LIST);
+  g_value_init (&val1, G_TYPE_INT);
+  g_value_set_int (&val1, 1);
+  gst_value_unique_list_append_value (&set1, &val1);
+  g_value_init (&val2, G_TYPE_INT);
+  g_value_set_int (&val2, 2);
+  gst_value_unique_list_append_value (&set1, &val2);
+
+  g_value_init (&set2, GST_TYPE_UNIQUE_LIST);
+  g_value_init (&val4, G_TYPE_INT);
+  g_value_set_int (&val4, 1);
+  gst_value_unique_list_append_value (&set2, &val4);
+
+  fail_unless (gst_value_subtract (&res, &set1, &set2));
+
+  g_value_init (&expect_result, GST_TYPE_UNIQUE_LIST);
+  gst_value_unique_list_append_value (&expect_result, &val2);
+
+  fail_unless (gst_value_compare (&res, &expect_result) == GST_VALUE_EQUAL);
+
+  g_value_unset (&set1);
+  g_value_unset (&set2);
+  g_value_unset (&val1);
+  g_value_unset (&val2);
+  g_value_unset (&val4);
+  g_value_unset (&res);
+  g_value_unset (&expect_result);
+
+}
+
+GST_END_TEST;
+
 /* Test gst_value_is_subset(set, superset) for general case.
  *
  * Special cases:
@@ -2285,6 +2492,7 @@ GST_END_TEST;
  * | GST_TYPE_LIST            | GST_TYPE_LIST         |
  * | ANY                      | GST_TYPE_CAPS         |
  * | GST_TYPE_ARRAY           | GST_TYPE_ARRAY        |
+ * | GST_TYPE_UNIQUE_LIST             | GST_TYPE_UNIQUE_LIST          |
  *
  * Other cases are the general case and require a 'set' not to be equal to
  * a the superset to be considered a subset. (use strict subset definition)
@@ -2662,6 +2870,181 @@ GST_START_TEST (test_value_is_subset_fixed_array)
 }
 
 GST_END_TEST;
+
+/* Test gst_value_is_subset on fixed arrays. */
+GST_START_TEST (test_value_set_concat)
+{
+  {
+    /* Check that concatenating a set and a value already contained in the set
+     * has no effect */
+
+    GValue set1 = { 0 };
+    GValue val = { 0 };
+    GValue res = { 0 };
+    gchar str[] = "(int/uniquelist){1, 2, 3}";
+
+    g_value_init (&set1, GST_TYPE_UNIQUE_LIST);
+    g_value_init (&val, G_TYPE_INT);
+    g_value_set_int (&val, 1);
+    gst_value_deserialize (&set1, str);
+    gst_value_unique_list_concat (&res, &set1, &val);
+    fail_unless (gst_value_compare (&res, &set1) == GST_VALUE_EQUAL);
+    g_value_unset (&set1);
+    g_value_unset (&val);
+    g_value_unset (&res);
+  }
+
+  {
+    /* Check that concatenating a value and a set that already contain in the set
+     * has no effect. */
+
+    GValue set1 = { 0 };
+    GValue val = { 0 };
+    GValue res = { 0 };
+    gchar str[] = "(int/uniquelist){1, 2, 3}";
+
+    g_value_init (&set1, GST_TYPE_UNIQUE_LIST);
+    g_value_init (&val, G_TYPE_INT);
+    g_value_set_int (&val, 1);
+    gst_value_deserialize (&set1, str);
+    gst_value_unique_list_concat (&res, &val, &set1);
+    fail_unless (gst_value_compare (&res, &set1) == GST_VALUE_EQUAL);
+    g_value_unset (&set1);
+    g_value_unset (&val);
+    g_value_unset (&res);
+  }
+
+  {
+    /* Check that concatenating a set  and a value not contained in the set has
+     * result in a set that has all values */
+
+    GValue val1 = { 0 };
+    GValue val2 = { 0 };
+    GValue res = { 0 };
+    GValue valexp = { 0 };
+    gchar val1_str[] = "(int/uniquelist){1, 2, 3}";
+    gchar valexp_str[] = "(int/uniquelist){1, 2, 3, 4}";
+
+    g_value_init (&val1, GST_TYPE_UNIQUE_LIST);
+    g_value_init (&val2, G_TYPE_INT);
+    g_value_set_int (&val2, 4);
+    gst_value_deserialize (&val1, val1_str);
+    gst_value_unique_list_concat (&res, &val1, &val2);
+    fail_unless (gst_value_unique_list_get_size (&res) == 4);
+
+    g_value_init (&valexp, GST_TYPE_UNIQUE_LIST);
+    gst_value_deserialize (&valexp, valexp_str);
+    fail_unless (gst_value_compare (&res, &valexp) == GST_VALUE_EQUAL);
+
+    g_value_unset (&val1);
+    g_value_unset (&val2);
+    g_value_unset (&res);
+    g_value_unset (&valexp);
+  }
+
+  {
+    /* Check that concatenating a set  and a value not contained in the set has
+     * result in a set that has all values */
+
+    GValue res = { 0 };
+
+    GValue val1 = { 0 };
+    gchar val1_str[] = "(int/uniquelist){1, 2, 3}";
+
+    GValue val2 = { 0 };
+    gchar val2_str[] = "(int/uniquelist){2, 3, 4}";
+
+    GValue valexp = { 0 };
+    gchar valexp_str[] = "(int/uniquelist){1, 2, 3, 4}";
+
+    g_value_init (&val1, GST_TYPE_UNIQUE_LIST);
+    g_value_init (&val2, GST_TYPE_UNIQUE_LIST);
+    gst_value_deserialize (&val1, val1_str);
+    gst_value_deserialize (&val2, val2_str);
+
+    gst_value_unique_list_concat (&res, &val1, &val2);
+
+    g_value_init (&valexp, GST_TYPE_UNIQUE_LIST);
+    gst_value_deserialize (&valexp, valexp_str);
+    fail_unless (gst_value_compare (&res, &valexp) == GST_VALUE_EQUAL);
+
+    g_value_unset (&val1);
+    g_value_unset (&val2);
+    g_value_unset (&res);
+    g_value_unset (&valexp);
+  }
+
+  {
+    /* Check that concatenating a set  and a value not contained in the set has
+     * result in a set that has all values */
+
+    GValue res = { 0 };
+
+    GValue val1 = { 0 };
+    gchar val1_str[] = "(int/uniquelist){1, 2, 3}";
+
+    GValue val2 = { 0 };
+    gchar val2_str[] = "(int/uniquelist){2, 4, 1}";
+
+    GValue valexp = { 0 };
+    gchar valexp_str[] = "(int/uniquelist){1, 2, 3, 4}";
+
+    g_value_init (&val1, GST_TYPE_UNIQUE_LIST);
+    g_value_init (&val2, GST_TYPE_UNIQUE_LIST);
+    gst_value_deserialize (&val1, val1_str);
+    gst_value_deserialize (&val2, val2_str);
+
+    gst_value_unique_list_concat (&res, &val1, &val2);
+
+    g_value_init (&valexp, GST_TYPE_UNIQUE_LIST);
+    gst_value_deserialize (&valexp, valexp_str);
+    fail_unless (gst_value_compare (&res, &valexp) == GST_VALUE_EQUAL);
+
+    g_value_unset (&val1);
+    g_value_unset (&val2);
+    g_value_unset (&res);
+    g_value_unset (&valexp);
+  }
+
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_value_union_on_set)
+{
+  /* Check union of two set */
+
+  GValue res = { 0 };
+
+  GValue val1 = { 0 };
+  gchar val1_str[] = "(int/uniquelist){1, 2, 3}";
+
+  GValue val2 = { 0 };
+  gchar val2_str[] = "(int/uniquelist){2, 4, 1}";
+
+  GValue valexp = { 0 };
+  gchar valexp_str[] = "(int/uniquelist){1, 2, 3, 4}";
+
+  g_value_init (&val1, GST_TYPE_UNIQUE_LIST);
+  g_value_init (&val2, GST_TYPE_UNIQUE_LIST);
+  gst_value_deserialize (&val1, val1_str);
+  gst_value_deserialize (&val2, val2_str);
+
+  gst_value_union (&res, &val1, &val2);
+
+  g_value_init (&valexp, GST_TYPE_UNIQUE_LIST);
+  gst_value_deserialize (&valexp, valexp_str);
+  fail_unless (gst_value_compare (&res, &valexp) == GST_VALUE_EQUAL);
+
+  g_value_unset (&val1);
+  g_value_unset (&val2);
+  g_value_unset (&res);
+  g_value_unset (&valexp);
+
+}
+
+GST_END_TEST;
+
 
 GST_START_TEST (test_date)
 {
@@ -3533,19 +3916,16 @@ GST_START_TEST (test_deserialize_int_range)
   str =
       g_strdup_printf ("foo/bar, range=[ 1, %" G_GINT64_FORMAT " ];",
       (gint64) G_MAXINT + 1);
-  s = NULL;
-  ASSERT_CRITICAL (s = gst_structure_from_string (str, &end));
+  s = gst_structure_from_string (str, &end);
+  fail_unless (s == NULL);
   g_free (str);
-  if (s)
-    gst_structure_free (s);
   str =
       g_strdup_printf ("foo/bar, range=[ %" G_GINT64_FORMAT ", %"
       G_GINT64_FORMAT " ];", (gint64) G_MAXINT, (gint64) G_MAXINT + 1);
-  ASSERT_CRITICAL (s = gst_structure_from_string (str, NULL));
+  s = gst_structure_from_string (str, NULL);
+  fail_unless (s == NULL);
   end = NULL;
   g_free (str);
-  if (s)
-    gst_structure_free (s);
 
   /* check a valid int64_range deserialization. Those ranges need to
    * be explicit about their storage type. */
@@ -3567,23 +3947,18 @@ GST_START_TEST (test_deserialize_int_range)
   str =
       g_strdup_printf ("foo/bar, range=(gint64)[ 1, %" G_GUINT64_FORMAT " ];",
       (guint64) G_MAXINT64 + 1);
-  s = NULL;
-  ASSERT_CRITICAL (s = gst_structure_from_string (str, &end));
-  if (s) {
-    fail_unless (*end == '\0');
-    gst_structure_free (s);
-    end = NULL;
-  }
+  s = gst_structure_from_string (str, &end);
+  fail_unless (s == NULL);
+  end = NULL;
   g_free (str);
 
   /* check invalid int64_range deserialization into a int64_range */
   str =
       g_strdup_printf ("foo/bar, range=(gint64)[ %" G_GINT64_FORMAT ", %"
       G_GUINT64_FORMAT " ];", (gint64) G_MAXINT, (guint64) G_MAXINT64 + 1);
-  ASSERT_CRITICAL (s = gst_structure_from_string (str, NULL));
+  s = gst_structure_from_string (str, NULL);
+  fail_unless (s == NULL);
   g_free (str);
-  if (s)
-    gst_structure_free (s);
 
   /* check invalid int64_range deserialization into a int_range */
   str =
@@ -3661,9 +4036,8 @@ GST_START_TEST (test_stepped_int_range_parsing)
   /* check we cannot parse bad ranges */
   for (n = 0; n < G_N_ELEMENTS (bad_ranges); ++n) {
     str = g_strdup_printf ("foo/bar, range=%s", bad_ranges[n]);
-    ASSERT_CRITICAL (s = gst_structure_from_string (str, &end));
-    if (s)
-      gst_structure_free (s);
+    s = gst_structure_from_string (str, &end);
+    fail_unless (s == NULL);
     g_free (str);
   }
 }
@@ -4056,7 +4430,7 @@ GST_START_TEST (test_transform_list)
 
 GST_END_TEST;
 
-GST_START_TEST (test_serialize_null_aray)
+GST_START_TEST (test_serialize_null_array)
 {
   gchar *serialized;
   GValue v = G_VALUE_INIT;
@@ -4068,6 +4442,74 @@ GST_START_TEST (test_serialize_null_aray)
   fail_unless_equals_string (serialized, "<  >");
   g_value_unset (&v);
   g_free (serialized);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_transform_array_to_string)
+{
+  GValue v = G_VALUE_INIT, s = G_VALUE_INIT;
+  GValue iv = G_VALUE_INIT;
+
+  g_value_init (&v, GST_TYPE_ARRAY);
+  g_value_init (&iv, G_TYPE_INT);
+  g_value_set_int (&iv, 1);
+  gst_value_array_append_value (&v, &iv);
+  g_value_set_int (&iv, 2);
+  gst_value_array_append_value (&v, &iv);
+  g_value_set_int (&iv, 3);
+  gst_value_array_append_value (&v, &iv);
+  g_value_unset (&iv);
+
+  g_value_init (&s, G_TYPE_STRING);
+  fail_unless (g_value_transform (&v, &s));
+  fail_unless_equals_string (g_value_get_string (&s), "< 1, 2, 3 >");
+
+  g_value_unset (&v);
+  g_value_unset (&s);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_transform_null_array_to_string)
+{
+  GValue v = G_VALUE_INIT, s = G_VALUE_INIT;
+
+  g_value_init (&v, G_TYPE_VALUE_ARRAY);
+  g_value_set_boxed (&v, NULL);
+
+  g_value_init (&s, G_TYPE_STRING);
+
+  fail_unless (g_value_transform (&v, &s));
+  fail_unless_equals_string (g_value_get_string (&s), "<  >");
+
+  g_value_unset (&v);
+  g_value_unset (&s);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_transform_list_to_string)
+{
+  GValue v = G_VALUE_INIT, s = G_VALUE_INIT;
+  GValue iv = G_VALUE_INIT;
+
+  g_value_init (&v, GST_TYPE_LIST);
+  g_value_init (&iv, G_TYPE_INT);
+  g_value_set_int (&iv, 1);
+  gst_value_list_append_value (&v, &iv);
+  g_value_set_int (&iv, 2);
+  gst_value_list_append_value (&v, &iv);
+  g_value_set_int (&iv, 3);
+  gst_value_list_append_value (&v, &iv);
+  g_value_unset (&iv);
+
+  g_value_init (&s, G_TYPE_STRING);
+  fail_unless (g_value_transform (&v, &s));
+  fail_unless_equals_string (g_value_get_string (&s), "{ 1, 2, 3 }");
+
+  g_value_unset (&v);
+  g_value_unset (&s);
 }
 
 GST_END_TEST;
@@ -4104,6 +4546,277 @@ GST_START_TEST (test_deserialize_array)
     g_value_unset (&value);
     g_free (str);
   }
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_deserialize_set)
+{
+  GValue value = { 0 };
+  gchar *str;
+
+  str = g_strdup ("{ test }");
+  g_value_init (&value, GST_TYPE_UNIQUE_LIST);
+  fail_unless (gst_value_deserialize (&value, str));
+  g_value_unset (&value);
+  g_free (str);
+
+  str = g_strdup ("(/uniquelist){ test }");
+  g_value_init (&value, GST_TYPE_UNIQUE_LIST);
+  fail_unless (gst_value_deserialize (&value, str));
+  g_value_unset (&value);
+  g_free (str);
+
+  str = g_strdup ("(/uniquelist){ test }");
+  g_value_init (&value, GST_TYPE_UNIQUE_LIST);
+  fail_unless (gst_value_deserialize (&value, str));
+  g_value_unset (&value);
+  g_free (str);
+
+  str = g_strdup ("(string/uniquelist){ test }");
+  g_value_init (&value, GST_TYPE_UNIQUE_LIST);
+  fail_unless (gst_value_deserialize (&value, str));
+  g_value_unset (&value);
+  g_free (str);
+
+  str = g_strdup ("(caps/uniquelist){ [s-name, sf-1=1] }");
+  g_value_init (&value, GST_TYPE_UNIQUE_LIST);
+  fail_unless (gst_value_deserialize (&value, str));
+  g_value_unset (&value);
+  g_free (str);
+
+  str = g_strdup ("(caps/uniquelist){ [s-name, sf-1=1;s-name, sf-1=2] }");
+  g_value_init (&value, GST_TYPE_UNIQUE_LIST);
+  fail_unless (gst_value_deserialize (&value, str));
+  g_value_unset (&value);
+  g_free (str);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_deserialize_mixed_type_list_failures)
+{
+  GValue value = { 0 };
+  const gchar *lists[] = {
+    "{ I420, 1 }",              /* string then int */
+    "{ 1, I420 }",              /* int then string */
+    "{ 1, 2, foo }",            /* ints then string */
+    "{ true, 1 }",              /* boolean then int */
+    "{ 1, 1.5 }",               /* int then double */
+  };
+  const gchar *arrays[] = {
+    "< I420, 1 >",
+    "< 1, I420 >",
+  };
+  gint i;
+
+  for (i = 0; i < G_N_ELEMENTS (lists); ++i) {
+    gchar *str = g_strdup (lists[i]);
+    g_value_init (&value, GST_TYPE_LIST);
+    fail_if (gst_value_deserialize (&value, str),
+        "deserialized mixed-type list %s (%d), while it should have failed",
+        str, i);
+    g_value_unset (&value);
+    g_free (str);
+  }
+
+  for (i = 0; i < G_N_ELEMENTS (arrays); ++i) {
+    gchar *str = g_strdup (arrays[i]);
+    g_value_init (&value, GST_TYPE_ARRAY);
+    fail_if (gst_value_deserialize (&value, str),
+        "deserialized mixed-type array %s (%d), while it should have failed",
+        str, i);
+    g_value_unset (&value);
+    g_free (str);
+  }
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_deserialize_caps_mixed_type_list)
+{
+  GstCaps *caps;
+
+  caps = gst_caps_from_string ("video/x-raw, format = { I420, 1 }");
+  fail_unless (caps == NULL, "mixed-type list field must not parse");
+
+  caps = gst_caps_from_string ("video/x-raw, format = < I420, 1 >");
+  fail_unless (caps == NULL, "mixed-type array field must not parse");
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_deserialize_homogeneous_list_ok)
+{
+  GValue value = { 0 };
+  const gchar *strings[] = {
+    "{ I420, NV12, YV12 }",     /* strings */
+    "{ 1, 2, 3 }",              /* ints */
+    "{ 30/1, 60/1 }",           /* fractions */
+    "{ 1.0, 2.5 }",             /* doubles */
+    "{ I420 }",                 /* single element */
+    "(string){ I420, 1 }",      /* cast pins the type, "1" becomes a string */
+  };
+  gint expected[] = { 3, 3, 2, 2, 1, 2 };
+  const gchar *arrays[] = {
+    "< 0, [ 5, 10 ] >",         /* int scalar next to an int range */
+    "< [ 5, 10 ], 0 >",         /* order swapped */
+  };
+  gint i;
+
+  for (i = 0; i < G_N_ELEMENTS (strings); ++i) {
+    gchar *str = g_strdup (strings[i]);
+    g_value_init (&value, GST_TYPE_LIST);
+    fail_unless (gst_value_deserialize (&value, str),
+        "could not deserialize homogeneous list %s (%d)", str, i);
+    fail_unless (gst_value_list_get_size (&value) == expected[i],
+        "wrong list size for %s: %d, expected %d", str,
+        gst_value_list_get_size (&value), expected[i]);
+    g_value_unset (&value);
+    g_free (str);
+  }
+
+  /* A scalar and a range of the same base type are compatible. */
+  for (i = 0; i < G_N_ELEMENTS (arrays); ++i) {
+    gchar *str = g_strdup (arrays[i]);
+    g_value_init (&value, GST_TYPE_ARRAY);
+    fail_unless (gst_value_deserialize (&value, str),
+        "could not deserialize scalar+range array %s (%d)", str, i);
+    fail_unless (gst_value_array_get_size (&value) == 2,
+        "wrong array size for %s", str);
+    g_value_unset (&value);
+    g_free (str);
+  }
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_compare_list_with_fraction_range)
+{
+  GValue a = { 0 };
+  GValue b = { 0 };
+  gchar *sa = g_strdup ("(fraction){ [30/1, 60/1], 30/1 }");
+  gchar *sb = g_strdup ("(fraction){ [30/1, 60/1], 45/1 }");
+
+  g_value_init (&a, GST_TYPE_LIST);
+  g_value_init (&b, GST_TYPE_LIST);
+  fail_unless (gst_value_deserialize (&a, sa));
+  fail_unless (gst_value_deserialize (&b, sb));
+
+  /* A list may mix a fraction range with a scalar, so the compare must
+   * type-check each pair. Otherwise the range's compare function would
+   * dereference the scalar's numerator as a pointer. */
+  fail_unless (gst_value_compare (&a, &b) == GST_VALUE_UNORDERED);
+  fail_unless (gst_value_compare (&a, &a) == GST_VALUE_EQUAL);
+
+  g_value_unset (&a);
+  g_value_unset (&b);
+  g_free (sa);
+  g_free (sb);
+
+  /* Same list built through the API, i.e. reachable without any parsing. */
+  {
+    GValue c = { 0 };
+    GValue d = { 0 };
+    GValue range = { 0 };
+    GValue scalar = { 0 };
+
+    g_value_init (&range, GST_TYPE_FRACTION_RANGE);
+    gst_value_set_fraction_range_full (&range, 30, 1, 60, 1);
+    g_value_init (&scalar, GST_TYPE_FRACTION);
+
+    g_value_init (&c, GST_TYPE_LIST);
+    gst_value_set_fraction (&scalar, 30, 1);
+    gst_value_list_append_value (&c, &range);
+    gst_value_list_append_value (&c, &scalar);
+
+    g_value_init (&d, GST_TYPE_LIST);
+    gst_value_set_fraction (&scalar, 45, 1);
+    gst_value_list_append_value (&d, &range);
+    gst_value_list_append_value (&d, &scalar);
+
+    fail_unless (gst_value_compare (&c, &d) == GST_VALUE_UNORDERED);
+    fail_unless (gst_value_compare (&c, &c) == GST_VALUE_EQUAL);
+
+    g_value_unset (&range);
+    g_value_unset (&scalar);
+    g_value_unset (&c);
+    g_value_unset (&d);
+  }
+}
+
+GST_END_TEST;
+
+/* A (caps) or (structure) cast inside a list hands the rest of the element to
+ * the caps/structure parser, which must reject an invalid structure name as a
+ * deserialize error instead of tripping a precondition. */
+GST_START_TEST (test_deserialize_invalid_structure_name)
+{
+  static const gchar *const invalid[] = {
+    "{(caps)/*e}",              /* oss-fuzz 4579240960655360 */
+    "{(structure) 62++LT2++LT&\x9a" "E}",       /* oss-fuzz 5250994917933056 */
+    "{(caps)0/T}",              /* name starts with a digit */
+    "{(structure)\"\"}",        /* quoted empty name */
+  };
+  gint i;
+
+  for (i = 0; i < G_N_ELEMENTS (invalid); i++) {
+    GValue value = G_VALUE_INIT;
+    gchar *str = g_strdup (invalid[i]);
+
+    g_value_init (&value, GST_TYPE_LIST);
+    fail_if (gst_value_deserialize (&value, str),
+        "deserialized %s, while it should have failed", invalid[i]);
+    g_value_unset (&value);
+    g_free (str);
+  }
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_deserialize_caps_in_set_in_caps)
+{
+  GstCaps *caps = gst_caps_from_string ("video/x-raw,"
+      " width = (int)10,"
+      " tensors = (caps/uniquelist) {"
+      "   ["
+      "     tensor/strided,"
+      "       tensor-id=tensor-a,"
+      "       dims=<3>"
+      "   ], ["
+      "     tensor/strided,"
+      "       tensor-id=tensor-b," "       dims=<3,5>" "   ]" "}");
+
+  fail_unless (caps != NULL);
+  gst_caps_unref (caps);
+
+  caps = gst_caps_from_string ("video/x-raw,"
+      " width = (int)10,"
+      " tensors = (caps/uniquelist) {"
+      "   ["
+      "     tensor/strided,"
+      "       tensor-id=tensor-a,"
+      "       dims=<[3, 5]>"
+      "   ], ["
+      "     tensor/strided,"
+      "       tensor-id=tensor-b," "       dims=<3, 5>" "   ]" "}");
+
+  fail_unless (caps != NULL);
+  gst_caps_unref (caps);
+
+  caps = gst_caps_from_string ("video/x-raw,"
+      " width = (int)10,"
+      " tensors = (caps/uniquelist) {"
+      "   ["
+      "     tensor/strided,"
+      "       tensor-id=tensor-a,"
+      "       dims=<3>;"
+      "     tensor/strided,"
+      "       tensor-id=tensor-a," "       dims=<3, 5>" "   ]" "}");
+
+  fail_unless (caps != NULL);
+  gst_caps_unref (caps);
+
 }
 
 GST_END_TEST;
@@ -4345,6 +5058,31 @@ GST_START_TEST (test_deserialize_serialize_nested_structures)
 
 GST_END_TEST;
 
+GST_START_TEST (test_deserialize_deeply_nested_brackets)
+{
+  /* Trying both a structure and a caps parse for every nested untyped
+   * bracketed value made parsing of a failing value exponential in the
+   * nesting depth: with 28 nested brackets this takes several minutes
+   * without the skip in _priv_gst_value_parse_range_struct_caps (). */
+  GValue value = G_VALUE_INIT;
+  GString *str = g_string_new ("{");
+  guint i;
+
+  for (i = 0; i < 28; i++)
+    g_string_append (str, "[s, f=");
+  g_string_append (str, "$");
+  for (i = 0; i < 28; i++)
+    g_string_append (str, "]");
+  g_string_append (str, "}");
+
+  g_value_init (&value, GST_TYPE_LIST);
+  fail_if (gst_value_deserialize (&value, str->str));
+  g_value_unset (&value);
+  g_string_free (str, TRUE);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_serialize_deserialize_sample)
 {
   GstSample *samp, *samp2;
@@ -4522,6 +5260,55 @@ test_hash_value_equal (GValue * a, GValue * b, gboolean compare)
   g_value_unset (a);
   g_value_unset (b);
 }
+
+GST_START_TEST (test_deserialize_bogus_container_cast)
+{
+  struct
+  {
+    const gchar *str;
+    GType type;
+  } tests[] = {
+    /* A container type annotation naming a non-list type used to make the
+     * list parser dereference unrelated GValue data. Such annotations must
+     * be rejected */
+    {"{(/str){a}}", GST_TYPE_LIST},
+    {"{(/str){a}}", GST_TYPE_UNIQUE_LIST},
+    {"<(/str){a}>", GST_TYPE_ARRAY},
+    {"{(/int){1}}", GST_TYPE_LIST},
+    {"{(/structure){a}}", GST_TYPE_LIST},
+    /* g_type_from_name () fallback: a GValueArray is not layout-compatible
+     * with GstValueList, its container annotation must be rejected */
+    {"{(/GValueArray){1}}", GST_TYPE_LIST},
+  };
+  const GValue *nested;
+  GValue value = { 0 };
+  gchar *str;
+  int i;
+
+  for (i = 0; i < G_N_ELEMENTS (tests); i++) {
+    /* The parser writes into the input string, static strings are not safe */
+    str = g_strdup (tests[i].str);
+
+    g_value_init (&value, tests[i].type);
+    fail_if (gst_value_deserialize (&value, str),
+        "deserializing '%s' should fail on the bogus container annotation",
+        tests[i].str);
+    g_value_unset (&value);
+    g_free (str);
+  }
+
+  /* A container annotation naming a list type must still be honoured */
+  str = g_strdup ("{(/uniquelist){a}}");
+  g_value_init (&value, GST_TYPE_LIST);
+  fail_unless (gst_value_deserialize (&value, str));
+  fail_unless_equals_int (gst_value_list_get_size (&value), 1);
+  nested = gst_value_list_get_value (&value, 0);
+  fail_unless (GST_VALUE_HOLDS_UNIQUE_LIST (nested));
+  g_value_unset (&value);
+  g_free (str);
+}
+
+GST_END_TEST;
 
 GST_START_TEST (test_hash)
 {
@@ -4899,6 +5686,8 @@ gst_value_suite (void)
   tcase_add_test (tc_chain, test_serialize_buffer);
   tcase_add_test (tc_chain, test_deserialize_gint);
   tcase_add_test (tc_chain, test_deserialize_gint_failures);
+  tcase_add_test (tc_chain, test_deserialize_unterminated_string_failures);
+  tcase_add_test (tc_chain, test_deserialize_list_element_failures);
   tcase_add_test (tc_chain, test_deserialize_guint);
   tcase_add_test (tc_chain, test_deserialize_guint_failures);
   tcase_add_test (tc_chain, test_deserialize_gint64);
@@ -4909,11 +5698,19 @@ gst_value_suite (void)
   tcase_add_test (tc_chain, test_deserialize_gtype_failures);
   tcase_add_test (tc_chain, test_deserialize_bitmask);
   tcase_add_test (tc_chain, test_deserialize_array);
+  tcase_add_test (tc_chain, test_deserialize_set);
+  tcase_add_test (tc_chain, test_deserialize_mixed_type_list_failures);
+  tcase_add_test (tc_chain, test_deserialize_caps_mixed_type_list);
+  tcase_add_test (tc_chain, test_deserialize_invalid_structure_name);
+  tcase_add_test (tc_chain, test_deserialize_homogeneous_list_ok);
+  tcase_add_test (tc_chain, test_compare_list_with_fraction_range);
+  tcase_add_test (tc_chain, test_deserialize_caps_in_set_in_caps);
   tcase_add_test (tc_chain, test_serialize_flags);
   tcase_add_test (tc_chain, test_serialize_flags_invalid);
   tcase_add_test (tc_chain, test_deserialize_flags);
   tcase_add_test (tc_chain, test_serialize_deserialize_format_enum);
   tcase_add_test (tc_chain, test_serialize_deserialize_value_array);
+  tcase_add_test (tc_chain, test_serialize_deserialize_set);
   tcase_add_test (tc_chain, test_string);
   tcase_add_test (tc_chain, test_deserialize_string);
   tcase_add_test (tc_chain, test_value_compare);
@@ -4924,9 +5721,12 @@ gst_value_suite (void)
   tcase_add_test (tc_chain, test_value_subtract_fraction);
   tcase_add_test (tc_chain, test_value_subtract_fraction_range);
   tcase_add_test (tc_chain, test_value_subtract_fraction_list);
+  tcase_add_test (tc_chain, test_value_subtract_sets);
   tcase_add_test (tc_chain, test_value_is_subset_general_cases);
   tcase_add_test (tc_chain, test_value_is_subset_not_fixed);
   tcase_add_test (tc_chain, test_value_is_subset_fixed_array);
+  tcase_add_test (tc_chain, test_value_set_concat);
+  tcase_add_test (tc_chain, test_value_union_on_set);
   tcase_add_test (tc_chain, test_date);
   tcase_add_test (tc_chain, test_date_time);
   tcase_add_test (tc_chain, test_fraction_range);
@@ -4946,14 +5746,19 @@ gst_value_suite (void)
   tcase_add_test (tc_chain, test_serialize_deserialize_structure);
   tcase_add_test (tc_chain, test_transform_array);
   tcase_add_test (tc_chain, test_transform_list);
-  tcase_add_test (tc_chain, test_serialize_null_aray);
+  tcase_add_test (tc_chain, test_transform_array_to_string);
+  tcase_add_test (tc_chain, test_serialize_null_array);
+  tcase_add_test (tc_chain, test_transform_null_array_to_string);
+  tcase_add_test (tc_chain, test_transform_list_to_string);
   tcase_add_test (tc_chain, test_deserialize_with_pspec);
   tcase_add_test (tc_chain, test_deserialize_serialize_nested_structures);
+  tcase_add_test (tc_chain, test_deserialize_deeply_nested_brackets);
   tcase_add_test (tc_chain, test_serialize_deserialize_segment);
   tcase_add_test (tc_chain, test_serialize_deserialize_caps_features);
   tcase_add_test (tc_chain, test_serialize_deserialize_tag_list);
   tcase_add_test (tc_chain, test_serialize_deserialize_sample);
   tcase_add_test (tc_chain, test_serialize_deserialize_strv);
+  tcase_add_test (tc_chain, test_deserialize_bogus_container_cast);
   tcase_add_test (tc_chain, test_hash);
 
   return s;

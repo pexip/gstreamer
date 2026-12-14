@@ -3,7 +3,21 @@ if get_option('oss_fuzz').disabled()
 endif
 
 fuzz_targets = [
+  ['gst-audio.c', false, ['gstreamer-audio-1.0']],
+  ['gst-audio-converter.c', false, ['gstreamer-audio-1.0']],
+  ['gst-audioparsers.c', false, []],
+  ['gst-codec-utils.c', false, ['gstreamer-pbutils-1.0']],
   ['gst-discoverer.c', false, ['gstreamer-pbutils-1.0']],
+  ['gst-encoding-profile.c', false, ['gstreamer-pbutils-1.0']],
+  ['gst-parse.c', false, []],
+  ['gst-subparse.c', false, []],
+  ['gst-tag.c', false, ['gstreamer-tag-1.0']],
+  ['gst-uri.c', false, []],
+  ['gst-value.c', false, []],
+  ['gst-video.c', false, ['gstreamer-video-1.0']],
+  ['gst-video-converter.c', false, ['gstreamer-video-1.0']],
+  ['gst-video-vanc.c', false, ['gstreamer-video-1.0']],
+  ['gst-videoparsers.c', false, []],
   ['typefind.c'],
 ]
 
@@ -25,7 +39,9 @@ foreach target : fuzz_targets
 
   extra_deps = []
   if target.length() >= 3
-    extra_deps = dependency(target.get(2))
+    foreach d : target.get(2)
+      extra_deps += dependency(d)
+    endforeach
   endif
 
   skip_test = false

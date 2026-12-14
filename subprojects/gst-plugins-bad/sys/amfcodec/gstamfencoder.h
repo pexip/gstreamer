@@ -86,6 +86,7 @@ struct _GstAmfEncoderClass
 {
   GstVideoEncoderClass parent_class;
   GstAmfEncoderPASupportedOptions pa_supported;
+  gint64 input_queue_size;
   gboolean    (*set_format)           (GstAmfEncoder * encoder,
                                        GstVideoCodecState * state,
                                        gpointer component,
@@ -112,6 +113,12 @@ void  gst_amf_encoder_set_subclass_data (GstAmfEncoder * encoder,
                                          gint64 adapter_luid,
                                          const wchar_t * codec_id);
 
+#ifdef G_OS_WIN32
+GstAmfApi gst_amf_encoder_get_api (GstAmfEncoder * encoder);
+
+GstAmfApi gst_amf_encoder_get_configured_api (GstAmfEncoder * encoder);
+#endif
+
 AMF_RESULT gst_amf_encoder_set_pre_analysis_options (GstAmfEncoder * self,
                                                      amf::AMFComponent * comp,
                                                      const GstAmfEncoderPreAnalysis * pa,
@@ -119,6 +126,23 @@ AMF_RESULT gst_amf_encoder_set_pre_analysis_options (GstAmfEncoder * self,
 
 void gst_amf_encoder_check_pa_supported_options (GstAmfEncoderPASupportedOptions * pa_supported,
                                                  amf::AMFComponent * comp);
+typedef struct
+{
+  const wchar_t * output_color_profile;
+  const wchar_t * output_transfer_characteristic;
+  const wchar_t * output_color_primaries;
+  const wchar_t * input_hdr_metadata;
+  const wchar_t * output_matrix_coeff;
+} GstAmfColorInfoPropertyNames;
+
+/* avoid_bt601_color_profile: some AMF encoders (e.g. AV1) report an
+ * identity matrix instead of BT601 due to a driver bug, so pass TRUE to
+ * leave the color profile unset for BT601 input on those encoders */
+gboolean
+gst_amf_encoder_set_color_info (GstAmfEncoder * encoder, amf::AMFComponent * comp,
+                                GstVideoCodecState * state,
+                                const GstAmfColorInfoPropertyNames *names,
+                                gboolean avoid_bt601_color_profile);
 
 // Pre-analysis settings
 #define DEFAULT_PRE_ANALYSIS FALSE

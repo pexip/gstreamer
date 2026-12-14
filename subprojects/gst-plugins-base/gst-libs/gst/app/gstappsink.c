@@ -58,6 +58,11 @@
  * is stopped or in the EOS state. You can check for the EOS state with the
  * "eos" property or with the gst_app_sink_is_eos() method.
  *
+ * Serialized events can be pulled along with the samples with
+ * gst_app_sink_pull_object(). Upstream doesn't send sticky events again after
+ * a flush, so the ones that were queued but not pulled yet are kept, as long
+ * as the pad still has them.
+ *
  * The eos signal can also be used to be informed when the EOS state is reached
  * to avoid polling.
  */
@@ -87,13 +92,13 @@ typedef struct
   GstAppSinkCallbacks callbacks;
   gpointer user_data;
   GDestroyNotify destroy_notify;
-  gint ref_count;
+  gatomicrefcount ref_count;
 } Callbacks;
 
 static Callbacks *
 callbacks_ref (Callbacks * callbacks)
 {
-  g_atomic_int_inc (&callbacks->ref_count);
+  g_atomic_ref_count_inc (&callbacks->ref_count);
 
   return callbacks;
 }
@@ -101,7 +106,7 @@ callbacks_ref (Callbacks * callbacks)
 static void
 callbacks_unref (Callbacks * callbacks)
 {
-  if (!g_atomic_int_dec_and_test (&callbacks->ref_count))
+  if (!g_atomic_ref_count_dec (&callbacks->ref_count))
     return;
 
   if (callbacks->destroy_notify)
@@ -109,6 +114,35 @@ callbacks_unref (Callbacks * callbacks)
 
   g_free (callbacks);
 }
+
+G_DEFINE_BOXED_TYPE (GstAppSinkSimpleCallbacks, gst_app_sink_simple_callbacks,
+    gst_app_sink_simple_callbacks_ref, gst_app_sink_simple_callbacks_unref);
+
+struct _GstAppSinkSimpleCallbacks
+{
+  gatomicrefcount ref_count;
+  gboolean attached;
+
+  GstAppSinkEosCallback eos_cb;
+  gpointer eos_user_data;
+  GDestroyNotify eos_destroy_notify;
+
+  GstAppSinkNewPrerollCallback new_preroll_cb;
+  gpointer new_preroll_user_data;
+  GDestroyNotify new_preroll_destroy_notify;
+
+  GstAppSinkNewSampleCallback new_sample_cb;
+  gpointer new_sample_user_data;
+  GDestroyNotify new_sample_destroy_notify;
+
+  GstAppSinkNewEventCallback new_event_cb;
+  gpointer new_event_user_data;
+  GDestroyNotify new_event_destroy_notify;
+
+  GstAppSinkProposeAllocationCallback propose_allocation_cb;
+  gpointer propose_allocation_user_data;
+  GDestroyNotify propose_allocation_destroy_notify;
+};
 
 struct _GstAppSinkPrivate
 {
@@ -139,6 +173,7 @@ struct _GstAppSinkPrivate
   gboolean buffer_lists_supported;
 
   Callbacks *callbacks;
+  GstAppSinkSimpleCallbacks *simple_callbacks;
 
   GstSample *sample;
 };
@@ -237,6 +272,8 @@ static gboolean gst_app_sink_setcaps (GstBaseSink * sink, GstCaps * caps);
 static GstCaps *gst_app_sink_getcaps (GstBaseSink * psink, GstCaps * filter);
 static gboolean gst_app_sink_propose_allocation (GstBaseSink * bsink,
     GstQuery * query);
+static GstStateChangeReturn gst_app_sink_change_state (GstElement * element,
+    GstStateChange transition);
 
 static guint gst_app_sink_signals[LAST_SIGNAL] = { 0 };
 
@@ -712,6 +749,8 @@ gst_app_sink_class_init (GstAppSinkClass * klass)
   gst_element_class_add_static_pad_template (element_class,
       &gst_app_sink_template);
 
+  element_class->change_state = gst_app_sink_change_state;
+
   basesink_class->unlock = gst_app_sink_unlock_start;
   basesink_class->unlock_stop = gst_app_sink_unlock_stop;
   basesink_class->start = gst_app_sink_start;
@@ -762,6 +801,7 @@ gst_app_sink_dispose (GObject * obj)
   GstAppSinkPrivate *priv = appsink->priv;
   GstMiniObject *queue_obj;
   Callbacks *callbacks = NULL;
+  GstAppSinkSimpleCallbacks *simple_callbacks = NULL;
 
   GST_OBJECT_LOCK (appsink);
   if (priv->caps) {
@@ -773,6 +813,8 @@ gst_app_sink_dispose (GObject * obj)
   g_mutex_lock (&priv->mutex);
   if (priv->callbacks)
     callbacks = g_steal_pointer (&priv->callbacks);
+  if (priv->simple_callbacks)
+    simple_callbacks = g_steal_pointer (&priv->simple_callbacks);
   while ((queue_obj = gst_vec_deque_pop_head (priv->queue)))
     gst_mini_object_unref (queue_obj);
   gst_buffer_replace (&priv->preroll_buffer, NULL);
@@ -785,6 +827,7 @@ gst_app_sink_dispose (GObject * obj)
   g_mutex_unlock (&priv->mutex);
 
   g_clear_pointer (&callbacks, callbacks_unref);
+  g_clear_pointer (&simple_callbacks, gst_app_sink_simple_callbacks_unref);
 
   G_OBJECT_CLASS (parent_class)->dispose (obj);
 }
@@ -957,7 +1000,42 @@ gst_app_sink_unlock_stop (GstBaseSink * bsink)
 }
 
 static void
-gst_app_sink_flush_unlocked (GstAppSink * appsink)
+gst_app_sink_clear_sample_contents (GstAppSink * appsink)
+{
+  GstAppSinkPrivate *priv = appsink->priv;
+
+  priv->sample = gst_sample_make_writable (priv->sample);
+  gst_sample_set_buffer (priv->sample, NULL);
+  gst_sample_set_buffer_list (priv->sample, NULL);
+  gst_sample_set_caps (priv->sample, NULL);
+  gst_sample_set_segment (priv->sample, NULL);
+}
+
+typedef struct
+{
+  GQueue *sticky_events;
+  GQueue *requeue;
+} KeepStickyData;
+
+static gboolean
+gst_app_sink_keep_sticky_event (GstPad * pad, GstEvent ** event,
+    gpointer user_data)
+{
+  KeepStickyData *data = user_data;
+  GList *l = g_queue_find (data->sticky_events, *event);
+
+  if (l) {
+    g_queue_unlink (data->sticky_events, l);
+    g_queue_push_tail_link (data->requeue, l);
+  }
+
+  return TRUE;
+}
+
+/* With @sticky_events, the queued sticky events are moved there instead of
+ * being dropped, for the caller to keep the ones the pad still has. */
+static void
+gst_app_sink_flush_unlocked (GstAppSink * appsink, GQueue * sticky_events)
 {
   GstMiniObject *obj;
   GstAppSinkPrivate *priv = appsink->priv;
@@ -965,11 +1043,19 @@ gst_app_sink_flush_unlocked (GstAppSink * appsink)
   GST_DEBUG_OBJECT (appsink, "flush stop appsink");
   priv->is_eos = FALSE;
   gst_buffer_replace (&priv->preroll_buffer, NULL);
-  while ((obj = gst_vec_deque_pop_head (priv->queue)))
+  while ((obj = gst_vec_deque_pop_head (priv->queue))) {
+    if (sticky_events && GST_IS_EVENT (obj) && GST_EVENT_IS_STICKY (obj)
+        && !GST_EVENT_IS_STICKY_FLUSHED (obj)) {
+      g_queue_push_tail (sticky_events, obj);
+      continue;
+    }
+
     gst_mini_object_unref (obj);
+  }
 
   gst_queue_status_info_reset (&priv->queue_status_info);
 
+  gst_app_sink_clear_sample_contents (appsink);
   gst_caps_replace (&priv->last_caps, NULL);
   g_cond_signal (&priv->cond);
   priv->in = priv->out = priv->dropped = 0;
@@ -988,11 +1074,7 @@ gst_app_sink_start (GstBaseSink * psink)
   priv->started = TRUE;
   gst_segment_init (&priv->preroll_segment, GST_FORMAT_TIME);
   gst_segment_init (&priv->last_segment, GST_FORMAT_TIME);
-  priv->sample = gst_sample_make_writable (priv->sample);
-  gst_sample_set_buffer (priv->sample, NULL);
-  gst_sample_set_buffer_list (priv->sample, NULL);
-  gst_sample_set_caps (priv->sample, NULL);
-  gst_sample_set_segment (priv->sample, NULL);
+  gst_app_sink_clear_sample_contents (appsink);
   priv->in = priv->out = priv->dropped = 0;
   g_mutex_unlock (&priv->mutex);
 
@@ -1010,17 +1092,13 @@ gst_app_sink_stop (GstBaseSink * psink)
   priv->flushing = TRUE;
   priv->started = FALSE;
   priv->wait_status = NOONE_WAITING;
-  gst_app_sink_flush_unlocked (appsink);
+  gst_app_sink_flush_unlocked (appsink, NULL);
   gst_buffer_replace (&priv->preroll_buffer, NULL);
   gst_caps_replace (&priv->preroll_caps, NULL);
   gst_caps_replace (&priv->last_caps, NULL);
   gst_segment_init (&priv->preroll_segment, GST_FORMAT_UNDEFINED);
   gst_segment_init (&priv->last_segment, GST_FORMAT_UNDEFINED);
-  priv->sample = gst_sample_make_writable (priv->sample);
-  gst_sample_set_buffer (priv->sample, NULL);
-  gst_sample_set_buffer_list (priv->sample, NULL);
-  gst_sample_set_caps (priv->sample, NULL);
-  gst_sample_set_segment (priv->sample, NULL);
+  gst_app_sink_clear_sample_contents (appsink);
   priv->in = priv->out = priv->dropped = 0;
   g_mutex_unlock (&priv->mutex);
 
@@ -1052,6 +1130,9 @@ gst_app_sink_event (GstBaseSink * sink, GstEvent * event)
 {
   GstAppSink *appsink = GST_APP_SINK_CAST (sink);
   GstAppSinkPrivate *priv = appsink->priv;
+  GQueue sticky_events = G_QUEUE_INIT;
+  GQueue requeue = G_QUEUE_INIT;
+  KeepStickyData keep = { &sticky_events, &requeue };
 
   GST_DEBUG_OBJECT (appsink, "%" GST_PTR_FORMAT, event);
 
@@ -1066,6 +1147,7 @@ gst_app_sink_event (GstBaseSink * sink, GstEvent * event)
     case GST_EVENT_EOS:{
       gboolean emit = TRUE;
       Callbacks *callbacks = NULL;
+      GstAppSinkSimpleCallbacks *simple_callbacks = NULL;
 
       g_mutex_lock (&priv->mutex);
       GST_DEBUG_OBJECT (appsink, "receiving EOS");
@@ -1102,18 +1184,27 @@ gst_app_sink_event (GstBaseSink * sink, GstEvent * event)
       if (priv->flushing)
         emit = FALSE;
 
-      if (emit && priv->callbacks)
-        callbacks = callbacks_ref (priv->callbacks);
+      if (emit) {
+        if (priv->callbacks)
+          callbacks = callbacks_ref (priv->callbacks);
+        else if (priv->simple_callbacks)
+          simple_callbacks =
+              gst_app_sink_simple_callbacks_ref (priv->simple_callbacks);
+      }
       g_mutex_unlock (&priv->mutex);
 
       if (emit) {
         /* emit EOS now */
         if (callbacks && callbacks->callbacks.eos)
           callbacks->callbacks.eos (appsink, callbacks->user_data);
+        else if (simple_callbacks && simple_callbacks->eos_cb)
+          simple_callbacks->eos_cb (appsink, simple_callbacks->eos_user_data);
         else
           g_signal_emit (appsink, gst_app_sink_signals[SIGNAL_EOS], 0);
 
         g_clear_pointer (&callbacks, callbacks_unref);
+        g_clear_pointer (&simple_callbacks,
+            gst_app_sink_simple_callbacks_unref);
       }
 
       break;
@@ -1126,8 +1217,16 @@ gst_app_sink_event (GstBaseSink * sink, GstEvent * event)
     case GST_EVENT_FLUSH_STOP:
       g_mutex_lock (&priv->mutex);
       GST_DEBUG_OBJECT (appsink, "received FLUSH_STOP");
-      gst_app_sink_flush_unlocked (appsink);
+      gst_app_sink_flush_unlocked (appsink, &sticky_events);
       g_mutex_unlock (&priv->mutex);
+
+      /* Upstream won't send the queued sticky events again. Keep the ones
+       * the pad still has, in its order: it already dropped the replaced
+       * ones and the ones the flush invalidates. */
+      gst_pad_sticky_events_foreach (GST_BASE_SINK_PAD (sink),
+          gst_app_sink_keep_sticky_event, &keep);
+      g_queue_clear_full (&sticky_events,
+          (GDestroyNotify) gst_mini_object_unref);
 
       if (!priv->silent) {
         g_object_notify (G_OBJECT (appsink), "dropped");
@@ -1141,6 +1240,8 @@ gst_app_sink_event (GstBaseSink * sink, GstEvent * event)
       && GST_EVENT_IS_SERIALIZED (event)) {
     gboolean emit;
     Callbacks *callbacks = NULL;
+    GstAppSinkSimpleCallbacks *simple_callbacks = NULL;
+    GstMiniObject *obj;
     gboolean ret;
 
     g_mutex_lock (&priv->mutex);
@@ -1148,9 +1249,19 @@ gst_app_sink_event (GstBaseSink * sink, GstEvent * event)
     emit = priv->emit_signals;
     if (priv->callbacks)
       callbacks = callbacks_ref (priv->callbacks);
+    else if (priv->simple_callbacks)
+      simple_callbacks =
+          gst_app_sink_simple_callbacks_ref (priv->simple_callbacks);
 
     gst_vec_deque_push_tail (priv->queue, gst_event_ref (event));
     gst_queue_status_info_push_event (&priv->queue_status_info);
+
+    /* Sticky events kept by a FLUSH_STOP go right after it */
+    while ((obj = g_queue_pop_head (&requeue))) {
+      GST_DEBUG_OBJECT (appsink, "keeping %" GST_PTR_FORMAT, obj);
+      gst_vec_deque_push_tail (priv->queue, obj);
+      gst_queue_status_info_push_event (&priv->queue_status_info);
+    }
 
     if ((priv->wait_status & APP_WAITING))
       g_cond_signal (&priv->cond);
@@ -1159,6 +1270,10 @@ gst_app_sink_event (GstBaseSink * sink, GstEvent * event)
 
     if (callbacks && callbacks->callbacks.new_event) {
       ret = callbacks->callbacks.new_event (appsink, callbacks->user_data);
+    } else if (simple_callbacks && simple_callbacks->new_event_cb) {
+      ret =
+          simple_callbacks->new_event_cb (appsink,
+          simple_callbacks->new_event_user_data);
     } else {
       ret = FALSE;
       if (emit)
@@ -1166,6 +1281,7 @@ gst_app_sink_event (GstBaseSink * sink, GstEvent * event)
             gst_app_sink_signals[SIGNAL_NEW_SERIALIZED_EVENT], 0, &ret);
     }
     g_clear_pointer (&callbacks, callbacks_unref);
+    g_clear_pointer (&simple_callbacks, gst_app_sink_simple_callbacks_unref);
 
     if (ret) {
       gst_event_unref (event);
@@ -1184,6 +1300,7 @@ gst_app_sink_preroll (GstBaseSink * psink, GstBuffer * buffer)
   GstAppSinkPrivate *priv = appsink->priv;
   gboolean emit;
   Callbacks *callbacks = NULL;
+  GstAppSinkSimpleCallbacks *simple_callbacks = NULL;
 
   g_mutex_lock (&priv->mutex);
   if (priv->flushing)
@@ -1198,10 +1315,17 @@ gst_app_sink_preroll (GstBaseSink * psink, GstBuffer * buffer)
   emit = priv->emit_signals;
   if (priv->callbacks)
     callbacks = callbacks_ref (priv->callbacks);
+  else if (priv->simple_callbacks)
+    simple_callbacks =
+        gst_app_sink_simple_callbacks_ref (priv->simple_callbacks);
   g_mutex_unlock (&priv->mutex);
 
   if (callbacks && callbacks->callbacks.new_preroll) {
     res = callbacks->callbacks.new_preroll (appsink, callbacks->user_data);
+  } else if (simple_callbacks && simple_callbacks->new_preroll_cb) {
+    res =
+        simple_callbacks->new_preroll_cb (appsink,
+        simple_callbacks->new_preroll_user_data);
   } else {
     res = GST_FLOW_OK;
     if (emit)
@@ -1210,6 +1334,7 @@ gst_app_sink_preroll (GstBaseSink * psink, GstBuffer * buffer)
   }
 
   g_clear_pointer (&callbacks, callbacks_unref);
+  g_clear_pointer (&simple_callbacks, gst_app_sink_simple_callbacks_unref);
 
   return res;
 
@@ -1292,6 +1417,7 @@ gst_app_sink_render_common (GstBaseSink * psink, GstMiniObject * data,
   GstAppSinkPrivate *priv = appsink->priv;
   gboolean emit;
   Callbacks *callbacks = NULL;
+  GstAppSinkSimpleCallbacks *simple_callbacks = NULL;
 
 restart:
   g_mutex_lock (&priv->mutex);
@@ -1380,16 +1506,24 @@ restart:
   emit = priv->emit_signals;
   if (priv->callbacks)
     callbacks = callbacks_ref (priv->callbacks);
+  else if (priv->simple_callbacks)
+    simple_callbacks =
+        gst_app_sink_simple_callbacks_ref (priv->simple_callbacks);
   g_mutex_unlock (&priv->mutex);
 
   if (callbacks && callbacks->callbacks.new_sample) {
     ret = callbacks->callbacks.new_sample (appsink, callbacks->user_data);
+  } else if (simple_callbacks && simple_callbacks->new_sample_cb) {
+    ret =
+        simple_callbacks->new_sample_cb (appsink,
+        simple_callbacks->new_sample_user_data);
   } else {
     ret = GST_FLOW_OK;
     if (emit)
       g_signal_emit (appsink, gst_app_sink_signals[SIGNAL_NEW_SAMPLE], 0, &ret);
   }
   g_clear_pointer (&callbacks, callbacks_unref);
+  g_clear_pointer (&simple_callbacks, gst_app_sink_simple_callbacks_unref);
 
   return ret;
 
@@ -2490,7 +2624,7 @@ not_started:
 /**
  * gst_app_sink_set_callbacks: (skip)
  * @appsink: a #GstAppSink
- * @callbacks: the callbacks
+ * @callbacks: (nullable): the callbacks
  * @user_data: a user_data argument for the callbacks
  * @notify: a destroy notify function
  *
@@ -2503,16 +2637,22 @@ not_started:
  *
  * Before 1.16.3 it was not possible to change the callbacks in a thread-safe
  * way.
+ *
+ * Since 1.28.3 it is allowed to set the @callbacks to %NULL to unset them.
+ *
+ * Note that gst_app_sink_set_callbacks() and
+ * gst_app_sink_set_simple_callbacks() are mutually exclusive and setting one
+ * will unset the other.
  */
 void
 gst_app_sink_set_callbacks (GstAppSink * appsink,
     GstAppSinkCallbacks * callbacks, gpointer user_data, GDestroyNotify notify)
 {
   Callbacks *old_callbacks, *new_callbacks = NULL;
+  GstAppSinkSimpleCallbacks *simple_callbacks = NULL;
   GstAppSinkPrivate *priv;
 
   g_return_if_fail (GST_IS_APP_SINK (appsink));
-  g_return_if_fail (callbacks != NULL);
 
   priv = appsink->priv;
 
@@ -2521,15 +2661,17 @@ gst_app_sink_set_callbacks (GstAppSink * appsink,
     new_callbacks->callbacks = *callbacks;
     new_callbacks->user_data = user_data;
     new_callbacks->destroy_notify = notify;
-    new_callbacks->ref_count = 1;
+    g_atomic_ref_count_init (&new_callbacks->ref_count);
   }
 
   g_mutex_lock (&priv->mutex);
   old_callbacks = g_steal_pointer (&priv->callbacks);
+  simple_callbacks = g_steal_pointer (&priv->simple_callbacks);
   priv->callbacks = g_steal_pointer (&new_callbacks);
   g_mutex_unlock (&priv->mutex);
 
   g_clear_pointer (&old_callbacks, callbacks_unref);
+  g_clear_pointer (&simple_callbacks, gst_app_sink_simple_callbacks_unref);
 }
 
 /*** GSTURIHANDLER INTERFACE *************************************************/
@@ -2581,24 +2723,326 @@ gst_app_sink_propose_allocation (GstBaseSink * bsink, GstQuery * query)
   GstAppSink *appsink = GST_APP_SINK_CAST (bsink);
   GstAppSinkPrivate *priv = appsink->priv;
   Callbacks *callbacks = NULL;
+  GstAppSinkSimpleCallbacks *simple_callbacks = NULL;
   gboolean emit;
 
   g_mutex_lock (&priv->mutex);
   emit = priv->emit_signals;
   if (priv->callbacks)
     callbacks = callbacks_ref (priv->callbacks);
+  else if (priv->simple_callbacks)
+    simple_callbacks =
+        gst_app_sink_simple_callbacks_ref (priv->simple_callbacks);
   g_mutex_unlock (&priv->mutex);
 
   if (callbacks && callbacks->callbacks.propose_allocation) {
     ret =
         callbacks->callbacks.propose_allocation (appsink, query,
         callbacks->user_data);
+  } else if (simple_callbacks && simple_callbacks->propose_allocation_cb) {
+    ret =
+        simple_callbacks->propose_allocation_cb (appsink, query,
+        simple_callbacks->propose_allocation_user_data);
   } else if (emit) {
     g_signal_emit (appsink, gst_app_sink_signals[SIGNAL_PROPOSE_ALLOCATION], 0,
         query, &ret);
   }
 
   g_clear_pointer (&callbacks, callbacks_unref);
+  g_clear_pointer (&simple_callbacks, gst_app_sink_simple_callbacks_unref);
 
   return ret;
+}
+
+static GstStateChangeReturn
+gst_app_sink_change_state (GstElement * element, GstStateChange transition)
+{
+  GstAppSink *appsink = GST_APP_SINK_CAST (element);
+  GstAppSinkPrivate *priv = appsink->priv;
+
+  GstStateChangeReturn ret;
+
+  ret = GST_ELEMENT_CLASS (parent_class)->change_state (element, transition);
+  if (ret == GST_STATE_CHANGE_FAILURE) {
+    return ret;
+  }
+
+  switch (transition) {
+    case GST_STATE_CHANGE_PAUSED_TO_READY:
+      g_mutex_lock (&priv->mutex);
+      priv->is_eos = FALSE;
+      g_mutex_unlock (&priv->mutex);
+      break;
+    default:
+      break;
+  }
+
+  return ret;
+}
+
+/**
+ * gst_app_sink_set_simple_callbacks:
+ * @appsink: a #GstAppSink
+ * @cb: (transfer full) (nullable): the callbacks
+ *
+ * Set callbacks which will be executed for each new preroll, new sample and eos.
+ * This is an alternative to using the signals, it has lower overhead and is thus
+ * less expensive, but also less flexible.
+ *
+ * If callbacks are installed, no signals will be emitted for performance
+ * reasons.
+ *
+ * Once @cb is set on an #GstAppSink it is not possible anymore to change any of
+ * the callbacks inside it.
+ *
+ * Note that gst_app_sink_set_callbacks() and
+ * gst_app_sink_set_simple_callbacks() are mutually exclusive and setting one
+ * will unset the other.
+ *
+ * Since: 1.28
+ */
+void
+gst_app_sink_set_simple_callbacks (GstAppSink * appsink,
+    GstAppSinkSimpleCallbacks * cb)
+{
+  Callbacks *callbacks = NULL;
+  GstAppSinkSimpleCallbacks *old_callbacks = NULL;
+  GstAppSinkPrivate *priv;
+
+  g_return_if_fail (GST_IS_APP_SINK (appsink));
+
+  if (cb)
+    g_atomic_int_set (&cb->attached, TRUE);
+
+  priv = appsink->priv;
+
+  g_mutex_lock (&priv->mutex);
+  old_callbacks = g_steal_pointer (&priv->simple_callbacks);
+  callbacks = g_steal_pointer (&priv->callbacks);
+  priv->simple_callbacks = g_steal_pointer (&cb);
+  g_mutex_unlock (&priv->mutex);
+
+  g_clear_pointer (&callbacks, callbacks_unref);
+  g_clear_pointer (&old_callbacks, gst_app_sink_simple_callbacks_unref);
+}
+
+/**
+ * gst_app_sink_simple_callbacks_new:
+ *
+ * Creates a new instance of callbacks.
+ *
+ * Returns: (transfer full): New empty GstAppSinkSimpleCallbacks
+ *
+ * Since: 1.28
+ */
+GstAppSinkSimpleCallbacks *
+gst_app_sink_simple_callbacks_new (void)
+{
+  GstAppSinkSimpleCallbacks *cb = g_new0 (GstAppSinkSimpleCallbacks, 1);
+
+  g_atomic_ref_count_init (&cb->ref_count);
+  cb->attached = FALSE;
+
+  return cb;
+}
+
+/**
+ * gst_app_sink_simple_callbacks_ref:
+ * @cb: the callbacks
+ *
+ * Increases the reference count of @cb.
+ *
+ * Returns: (transfer full): the callbacks
+ *
+ * Since: 1.28
+ */
+GstAppSinkSimpleCallbacks *
+gst_app_sink_simple_callbacks_ref (GstAppSinkSimpleCallbacks * cb)
+{
+  g_return_val_if_fail (cb != NULL, NULL);
+
+  g_atomic_ref_count_inc (&cb->ref_count);
+
+  return cb;
+}
+
+/**
+ * gst_app_sink_simple_callbacks_unref:
+ * @cb: the callbacks
+ *
+ * Decreases the reference count of @cb and frees it after the
+ * last reference is dropped.
+ *
+ * Since: 1.28
+ */
+void
+gst_app_sink_simple_callbacks_unref (GstAppSinkSimpleCallbacks * cb)
+{
+  g_return_if_fail (cb != NULL);
+
+  if (!g_atomic_ref_count_dec (&cb->ref_count))
+    return;
+
+  if (cb->eos_destroy_notify)
+    cb->eos_destroy_notify (cb->eos_user_data);
+  if (cb->new_preroll_destroy_notify)
+    cb->new_preroll_destroy_notify (cb->new_preroll_user_data);
+  if (cb->new_sample_destroy_notify)
+    cb->new_sample_destroy_notify (cb->new_sample_user_data);
+  if (cb->new_event_destroy_notify)
+    cb->new_event_destroy_notify (cb->new_event_user_data);
+  if (cb->propose_allocation_destroy_notify)
+    cb->propose_allocation_destroy_notify (cb->propose_allocation_user_data);
+
+  g_free (cb);
+}
+
+/**
+ * gst_app_sink_simple_callbacks_set_eos:
+ * @cb: the callbacks
+ * @eos_cb: (scope notified) (closure user_data): EOS callback
+ * @user_data: the user data
+ * @destroy_notify: #GDestroyNotify to free the user data
+ *
+ * Sets the EOS callback on @cb.
+ *
+ * Once @cb is set on an #GstAppSink it is not possible anymore to change any of
+ * the callbacks inside it.
+ *
+ * Since: 1.28
+ */
+void
+gst_app_sink_simple_callbacks_set_eos (GstAppSinkSimpleCallbacks * cb,
+    GstAppSinkEosCallback eos_cb, gpointer user_data,
+    GDestroyNotify destroy_notify)
+{
+  g_return_if_fail (cb != NULL);
+  g_return_if_fail (!g_atomic_int_get (&cb->attached));
+
+  if (cb->eos_destroy_notify)
+    cb->eos_destroy_notify (cb->eos_user_data);
+
+  cb->eos_cb = eos_cb;
+  cb->eos_user_data = user_data;
+  cb->eos_destroy_notify = destroy_notify;
+}
+
+/**
+ * gst_app_sink_simple_callbacks_set_new_preroll:
+ * @cb: the callbacks
+ * @new_preroll_cb: (scope notified) (closure user_data): new preroll callback
+ * @user_data: the user data
+ * @destroy_notify: #GDestroyNotify to free the user data
+ *
+ * Sets the new preroll callback on @cb.
+ *
+ * Once @cb is set on an #GstAppSink it is not possible anymore to change any of
+ * the callbacks inside it.
+ *
+ * Since: 1.28
+ */
+void
+gst_app_sink_simple_callbacks_set_new_preroll (GstAppSinkSimpleCallbacks * cb,
+    GstAppSinkNewPrerollCallback new_preroll_cb, gpointer user_data,
+    GDestroyNotify destroy_notify)
+{
+  g_return_if_fail (cb != NULL);
+  g_return_if_fail (!g_atomic_int_get (&cb->attached));
+
+  if (cb->new_preroll_destroy_notify)
+    cb->new_preroll_destroy_notify (cb->new_preroll_user_data);
+
+  cb->new_preroll_cb = new_preroll_cb;
+  cb->new_preroll_user_data = user_data;
+  cb->new_preroll_destroy_notify = destroy_notify;
+}
+
+/**
+ * gst_app_sink_simple_callbacks_set_new_sample:
+ * @cb: the callbacks
+ * @new_sample_cb: (scope notified) (closure user_data): new sample callback
+ * @user_data: the user data
+ * @destroy_notify: #GDestroyNotify to free the user data
+ *
+ * Sets the new sample callback on @cb.
+ *
+ * Once @cb is set on an #GstAppSink it is not possible anymore to change any of
+ * the callbacks inside it.
+ *
+ * Since: 1.28
+ */
+void
+gst_app_sink_simple_callbacks_set_new_sample (GstAppSinkSimpleCallbacks * cb,
+    GstAppSinkNewSampleCallback new_sample_cb, gpointer user_data,
+    GDestroyNotify destroy_notify)
+{
+  g_return_if_fail (cb != NULL);
+  g_return_if_fail (!g_atomic_int_get (&cb->attached));
+
+  if (cb->new_sample_destroy_notify)
+    cb->new_sample_destroy_notify (cb->new_sample_user_data);
+
+  cb->new_sample_cb = new_sample_cb;
+  cb->new_sample_user_data = user_data;
+  cb->new_sample_destroy_notify = destroy_notify;
+}
+
+/**
+ * gst_app_sink_simple_callbacks_set_new_event:
+ * @cb: the callbacks
+ * @new_event_cb: (scope notified) (closure user_data): new event callback
+ * @user_data: the user data
+ * @destroy_notify: #GDestroyNotify to free the user data
+ *
+ * Sets the new event callback on @cb.
+ *
+ * Once @cb is set on an #GstAppSink it is not possible anymore to change any of
+ * the callbacks inside it.
+ *
+ * Since: 1.28
+ */
+void
+gst_app_sink_simple_callbacks_set_new_event (GstAppSinkSimpleCallbacks * cb,
+    GstAppSinkNewEventCallback new_event_cb, gpointer user_data,
+    GDestroyNotify destroy_notify)
+{
+  g_return_if_fail (cb != NULL);
+  g_return_if_fail (!g_atomic_int_get (&cb->attached));
+
+  if (cb->new_event_destroy_notify)
+    cb->new_event_destroy_notify (cb->new_event_user_data);
+
+  cb->new_event_cb = new_event_cb;
+  cb->new_event_user_data = user_data;
+  cb->new_event_destroy_notify = destroy_notify;
+}
+
+/**
+ * gst_app_sink_simple_callbacks_set_propose_allocation:
+ * @cb: the callbacks
+ * @propose_allocation_cb: (scope notified) (closure user_data): propose allocation callback
+ * @user_data: the user data
+ * @destroy_notify: #GDestroyNotify to free the user data
+ *
+ * Sets the new event callback on @cb.
+ *
+ * Once @cb is set on an #GstAppSink it is not possible anymore to change any of
+ * the callbacks inside it.
+ *
+ * Since: 1.28
+ */
+void
+gst_app_sink_simple_callbacks_set_propose_allocation (GstAppSinkSimpleCallbacks
+    * cb, GstAppSinkProposeAllocationCallback propose_allocation_cb,
+    gpointer user_data, GDestroyNotify destroy_notify)
+{
+  g_return_if_fail (cb != NULL);
+  g_return_if_fail (!g_atomic_int_get (&cb->attached));
+
+  if (cb->propose_allocation_destroy_notify)
+    cb->propose_allocation_destroy_notify (cb->propose_allocation_user_data);
+
+  cb->propose_allocation_cb = propose_allocation_cb;
+  cb->propose_allocation_user_data = user_data;
+  cb->propose_allocation_destroy_notify = destroy_notify;
 }

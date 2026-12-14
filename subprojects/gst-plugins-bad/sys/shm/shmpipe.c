@@ -23,11 +23,15 @@
  */
 
 
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
+
 #ifdef HAVE_CONFIG_H
 #include "config.h"
 #endif
 
-#ifdef HAVE_OSX
+#ifdef __APPLE__
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL SO_NOSIGPIPE
 #endif
@@ -206,7 +210,11 @@ sp_writer_create (const char *path, size_t size, mode_t perms)
 
   memset (self, 0, sizeof (ShmPipe));
 
+#ifdef SOCK_CLOEXEC
+  self->main_socket = socket (PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
   self->main_socket = socket (PF_UNIX, SOCK_STREAM, 0);
+#endif
   self->use_count = 1;
 
   if (self->main_socket < 0)
@@ -217,8 +225,13 @@ sp_writer_create (const char *path, size_t size, mode_t perms)
   if (flags < 0)
     RETURN_ERROR ("fcntl(F_GETFL) failed (%d): %s\n", errno, strerror (errno));
 
-  if (fcntl (self->main_socket, F_SETFL, flags | O_NONBLOCK | FD_CLOEXEC) < 0)
+  if (fcntl (self->main_socket, F_SETFL, flags | O_NONBLOCK) < 0)
     RETURN_ERROR ("fcntl(F_SETFL) failed (%d): %s\n", errno, strerror (errno));
+
+#ifndef SOCK_CLOEXEC
+  if (fcntl (self->main_socket, F_SETFD, FD_CLOEXEC) < 0)
+    RETURN_ERROR ("fcntl(F_SETFD) failed (%d): %s\n", errno, strerror (errno));
+#endif
 
   sock_un.sun_family = AF_UNIX;
   strncpy (sock_un.sun_path, path, sizeof (sock_un.sun_path) - 1);
@@ -292,7 +305,7 @@ sp_open_shm (char *path, int id, mode_t perms, size_t size)
   if (path)
     flags = O_RDONLY;
   else
-#ifdef HAVE_OSX
+#ifdef __APPLE__
     flags = O_RDWR | O_CREAT | O_EXCL;
 #else
     flags = O_RDWR | O_CREAT | O_TRUNC | O_EXCL;
@@ -616,7 +629,7 @@ sp_writer_send_buf (ShmPipe * self, char *buf, size_t size, void *tag)
     struct CommandBuffer cb = { 0 };
     cb.payload.buffer.offset = offset;
     cb.payload.buffer.size = bsize;
-    if (!send_command (client->fd, &cb, COMMAND_NEW_BUFFER, self->shm_area->id))
+    if (!send_command (client->fd, &cb, COMMAND_NEW_BUFFER, area->id))
       continue;
     sb->clients[i++] = client->fd;
     c++;
@@ -760,11 +773,12 @@ sp_client_recv_finish (ShmPipe * self, char *buf)
 
   offset = buf - shm_area->shm_area_buf;
 
+  int shm_area_id = shm_area->id;
+
   sp_shm_area_dec (self, shm_area);
 
   cb.payload.ack_buffer.offset = offset;
-  return send_command (self->main_socket, &cb, COMMAND_ACK_BUFFER,
-      self->shm_area->id);
+  return send_command (self->main_socket, &cb, COMMAND_ACK_BUFFER, shm_area_id);
 }
 
 ShmPipe *
@@ -772,22 +786,23 @@ sp_client_open (const char *path)
 {
   ShmPipe *self = spalloc_new (ShmPipe);
   struct sockaddr_un sock_un;
-  int flags;
 
   memset (self, 0, sizeof (ShmPipe));
 
+#ifdef SOCK_CLOEXEC
+  self->main_socket = socket (PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
   self->main_socket = socket (PF_UNIX, SOCK_STREAM, 0);
+#endif
   self->use_count = 1;
 
   if (self->main_socket < 0)
     goto error;
 
-  flags = fcntl (self->main_socket, F_GETFL, 0);
-  if (flags < 0)
+#ifndef SOCK_CLOEXEC
+  if (fcntl (self->main_socket, F_SETFD, FD_CLOEXEC) < 0)
     goto error;
-
-  if (fcntl (self->main_socket, F_SETFL, flags | FD_CLOEXEC) < 0)
-    goto error;
+#endif
 
   sock_un.sun_family = AF_UNIX;
   strncpy (sock_un.sun_path, path, sizeof (sock_un.sun_path) - 1);
@@ -813,7 +828,13 @@ sp_writer_accept_client (ShmPipe * self)
   int pathlen = strlen (self->shm_area->shm_area_name) + 1;
 
 
+#ifdef __linux__
+  fd = accept4 (self->main_socket, NULL, NULL, SOCK_CLOEXEC);
+#else
   fd = accept (self->main_socket, NULL, NULL);
+  if (fd >= 0)
+    fcntl (fd, F_SETFD, FD_CLOEXEC);
+#endif
 
   if (fd < 0) {
     fprintf (stderr, "Could not client connection");

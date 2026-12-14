@@ -33,6 +33,11 @@
 GST_DEBUG_CATEGORY_STATIC (rtptheoradepay_debug);
 #define GST_CAT_DEFAULT (rtptheoradepay_debug)
 
+/* A reassembled data group has no total-size bound in the format: the
+ * subpacket lengths are 16 bits but the number of subpackets is not limited,
+ * so cap the assembly at a generous robustness limit. */
+#define DEFAULT_MAX_FRAGMENTATION_UNIT_SIZE (32 * 1024 * 1024)
+
 static GstStaticPadTemplate gst_rtp_theora_depay_sink_template =
 GST_STATIC_PAD_TEMPLATE ("sink",
     GST_PAD_SINK,
@@ -317,7 +322,7 @@ gst_rtp_theora_depay_parse_inband_configuration (GstRtpTheoraDepay *
     return FALSE;
 
   /* transform inline to out-of-band and parse that one */
-  confbuf = gst_buffer_new_and_alloc (size + 9);
+  confbuf = gst_buffer_new_and_alloc (length + 9);
   gst_buffer_map (confbuf, &map, GST_MAP_WRITE);
   /* 1 header */
   GST_WRITE_UINT32_BE (map.data, 1);
@@ -326,7 +331,7 @@ gst_rtp_theora_depay_parse_inband_configuration (GstRtpTheoraDepay *
   /* write sort-of-length */
   GST_WRITE_UINT16_BE (map.data + 7, length);
   /* copy remainder */
-  memcpy (map.data + 9, configuration, size);
+  memcpy (map.data + 9, configuration, length);
   gst_buffer_unmap (confbuf, &map);
 
   return gst_rtp_theora_depay_parse_configuration (rtptheoradepay, confbuf);
@@ -465,6 +470,10 @@ gst_rtp_theora_depay_process (GstRTPBaseDepayload * depayload,
   F = (header & 0xc0) >> 6;
   packets = (header & 0xf);
 
+  /* fragments carry a 2 byte length after the 4 byte header */
+  if (G_UNLIKELY (F != 0 && payload_len < 6))
+    goto packet_short;
+
   GST_DEBUG_OBJECT (depayload, "ident: 0x%08x, F: %d, TDT: %d, packets: %d",
       ident, F, TDT, packets);
 
@@ -510,8 +519,19 @@ gst_rtp_theora_depay_process (GstRTPBaseDepayload * depayload,
     gst_adapter_push (rtptheoradepay->adapter, vdata);
 
     /* packet is not complete, we are done */
-    if (F != 3)
+    if (F != 3) {
+      if (gst_adapter_available (rtptheoradepay->adapter) >
+          DEFAULT_MAX_FRAGMENTATION_UNIT_SIZE) {
+        GST_WARNING_OBJECT (rtptheoradepay,
+            "Too big (> %u bytes) frame, dropping.",
+            DEFAULT_MAX_FRAGMENTATION_UNIT_SIZE);
+        rtptheoradepay->assembling = FALSE;
+        gst_rtp_base_depayload_flush (depayload, FALSE);
+        gst_rtp_base_depayload_dropped (depayload);
+        gst_adapter_clear (rtptheoradepay->adapter);
+      }
       goto no_output;
+    }
 
     /* construct assembled buffer */
     length = gst_adapter_available (rtptheoradepay->adapter);
@@ -626,7 +646,7 @@ switch_failed:
 packet_short:
   {
     GST_ELEMENT_WARNING (rtptheoradepay, STREAM, DECODE,
-        (NULL), ("Packet was too short (%d < 4)", payload_len));
+        (NULL), ("Packet was too short (%d bytes)", payload_len));
     gst_rtp_base_depayload_dropped (depayload);
     goto request_keyframe;
   }

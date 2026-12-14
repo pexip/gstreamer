@@ -36,7 +36,8 @@
 #include "ges.h"
 #include <gst/base/base.h>
 
-static GstElementFactory *compositor_factory = NULL;
+
+static GstElement *compositor_pad_creator = NULL;
 
 /**
  * ges_timeline_new_audio_video:
@@ -130,196 +131,6 @@ ges_pspec_hash (gconstpointer key_spec)
   return h;
 }
 
-static gboolean
-find_compositor (GstPluginFeature * feature, gpointer udata)
-{
-  gboolean res = FALSE;
-  const gchar *klass;
-  GstPluginFeature *loaded_feature = NULL;
-  GstElement *elem = NULL;
-
-  if (G_UNLIKELY (!GST_IS_ELEMENT_FACTORY (feature)))
-    return FALSE;
-
-  klass = gst_element_factory_get_metadata (GST_ELEMENT_FACTORY_CAST (feature),
-      GST_ELEMENT_METADATA_KLASS);
-
-  if (strstr (klass, "Compositor") == NULL)
-    return FALSE;
-
-  loaded_feature = gst_plugin_feature_load (feature);
-  if (!loaded_feature) {
-    GST_ERROR ("Could not load feature: %" GST_PTR_FORMAT, feature);
-    return FALSE;
-  }
-
-  /* glvideomixer consists of bin with internal mixer element */
-  if (g_type_is_a (gst_element_factory_get_element_type (GST_ELEMENT_FACTORY
-              (loaded_feature)), GST_TYPE_BIN)) {
-    GParamSpec *pspec;
-    GstElement *mixer = NULL;
-
-    elem =
-        gst_element_factory_create (GST_ELEMENT_FACTORY_CAST (loaded_feature),
-        NULL);
-
-    /* Checks whether this element has mixer property and the internal element
-     * is aggregator subclass */
-    if (!elem) {
-      GST_ERROR ("Could not create element from factory %" GST_PTR_FORMAT,
-          feature);
-      goto done;
-    }
-
-    pspec = g_object_class_find_property (G_OBJECT_GET_CLASS (elem), "mixer");
-    if (!pspec)
-      goto done;
-
-    if (!g_type_is_a (pspec->value_type, GST_TYPE_ELEMENT))
-      goto done;
-
-    g_object_get (elem, "mixer", &mixer, NULL);
-    if (!mixer)
-      goto done;
-
-    if (GST_IS_AGGREGATOR (mixer))
-      res = TRUE;
-
-    gst_object_unref (mixer);
-  } else {
-    res =
-        g_type_is_a (gst_element_factory_get_element_type (GST_ELEMENT_FACTORY
-            (loaded_feature)), GST_TYPE_AGGREGATOR);
-  }
-
-  if (res) {
-    const gchar *needed_props[] = { "width", "height", "xpos", "ypos" };
-    GObjectClass *klass =
-        g_type_class_ref (gst_element_factory_get_element_type
-        (GST_ELEMENT_FACTORY (loaded_feature)));
-    GstPadTemplate *templ =
-        gst_element_class_get_pad_template (GST_ELEMENT_CLASS (klass),
-        "sink_%u");
-
-    g_type_class_unref (klass);
-    if (!templ) {
-      GST_INFO_OBJECT (loaded_feature, "No sink template found, ignoring");
-      res = FALSE;
-      goto done;
-    }
-
-    GType pad_type;
-    g_object_get (templ, "gtype", &pad_type, NULL);
-    klass = g_type_class_ref (pad_type);
-    for (gint i = 0; i < G_N_ELEMENTS (needed_props); i++) {
-      GParamSpec *pspec;
-
-      if (!(pspec = g_object_class_find_property (klass, needed_props[i]))) {
-        GST_INFO_OBJECT (loaded_feature, "No property %s found, ignoring",
-            needed_props[i]);
-        res = FALSE;
-        break;
-      }
-
-      if (pspec->value_type != G_TYPE_INT && pspec->value_type != G_TYPE_FLOAT
-          && pspec->value_type != G_TYPE_DOUBLE) {
-        GST_INFO_OBJECT (loaded_feature,
-            "Property %s is not of type int or float, or double, ignoring",
-            needed_props[i]);
-        res = FALSE;
-        break;
-      }
-    }
-    g_type_class_unref (klass);
-  }
-
-done:
-  gst_clear_object (&elem);
-  gst_object_unref (loaded_feature);
-  return res;
-}
-
-gboolean
-ges_util_structure_get_clocktime (GstStructure * structure, const gchar * name,
-    GstClockTime * val, GESFrameNumber * frames)
-{
-  gboolean found = FALSE;
-
-  const GValue *gvalue;
-
-  if (!val && !frames)
-    return FALSE;
-
-  gvalue = gst_structure_get_value (structure, name);
-  if (!gvalue)
-    return FALSE;
-
-  if (frames)
-    *frames = GES_FRAME_NUMBER_NONE;
-
-  found = TRUE;
-  if (val && G_VALUE_TYPE (gvalue) == GST_TYPE_CLOCK_TIME) {
-    *val = (GstClockTime) g_value_get_uint64 (gvalue);
-  } else if (val && G_VALUE_TYPE (gvalue) == G_TYPE_UINT64) {
-    *val = (GstClockTime) g_value_get_uint64 (gvalue);
-  } else if (val && G_VALUE_TYPE (gvalue) == G_TYPE_UINT) {
-    *val = (GstClockTime) g_value_get_uint (gvalue);
-  } else if (val && G_VALUE_TYPE (gvalue) == G_TYPE_INT) {
-    *val = (GstClockTime) g_value_get_int (gvalue);
-  } else if (val && G_VALUE_TYPE (gvalue) == G_TYPE_INT64) {
-    *val = (GstClockTime) g_value_get_int64 (gvalue);
-  } else if (val && G_VALUE_TYPE (gvalue) == G_TYPE_DOUBLE) {
-    gdouble d = g_value_get_double (gvalue);
-
-    if (d == -1.0)
-      *val = GST_CLOCK_TIME_NONE;
-    else
-      *val = d * GST_SECOND;
-  } else if (frames && G_VALUE_TYPE (gvalue) == G_TYPE_STRING) {
-    const gchar *str = g_value_get_string (gvalue);
-
-    found = FALSE;
-    if (str && str[0] == 'f') {
-      GValue v = G_VALUE_INIT;
-
-      g_value_init (&v, G_TYPE_UINT64);
-      if (gst_value_deserialize (&v, &str[1])) {
-        *frames = g_value_get_uint64 (&v);
-        if (val)
-          *val = GST_CLOCK_TIME_NONE;
-        found = TRUE;
-      }
-      g_value_reset (&v);
-    }
-  } else {
-    found = FALSE;
-
-  }
-
-  return found;
-}
-
-
-GstElementFactory *
-ges_get_compositor_factory (void)
-{
-  GList *result;
-
-  if (compositor_factory)
-    return compositor_factory;
-
-  result = gst_registry_feature_filter (gst_registry_get (),
-      (GstPluginFeatureFilter) find_compositor, FALSE, NULL);
-
-  /* sort on rank and name */
-  result = g_list_sort (result, gst_plugin_feature_rank_compare_func);
-  g_assert (result);
-
-  compositor_factory = result->data;
-  gst_plugin_feature_list_free (result);
-
-  return compositor_factory;
-}
 
 void
 ges_timeout_add (guint interval, GSourceFunc func, gpointer udata,
@@ -370,4 +181,167 @@ ges_nle_object_commit (GstElement * nlesource, gboolean recurse)
   g_signal_emit_by_name (nlesource, "commit", recurse, &ret);
 
   return ret;
+}
+
+static GstElement *
+get_internal_mixer (GstElementFactory * factory)
+{
+  GstElement *mixer = NULL, *elem = NULL;
+
+  if (g_type_is_a (gst_element_factory_get_element_type (factory),
+          GST_TYPE_AGGREGATOR)) {
+    return gst_element_factory_create (factory, NULL);
+  }
+
+  if (!g_type_is_a (gst_element_factory_get_element_type (factory),
+          GST_TYPE_BIN)) {
+    goto done;
+  }
+
+  GParamSpec *pspec;
+
+  elem = gst_element_factory_create (factory, NULL);
+
+  /* Checks whether this element has mixer property and the internal element
+   * is aggregator subclass */
+  if (!elem) {
+    goto done;
+  }
+
+  pspec = g_object_class_find_property (G_OBJECT_GET_CLASS (elem), "mixer");
+  if (!pspec) {
+    goto done;
+  }
+
+  if (!g_type_is_a (pspec->value_type, GST_TYPE_ELEMENT)) {
+    goto done;
+  }
+
+  g_object_get (elem, "mixer", &mixer, NULL);
+  if (!mixer) {
+    goto done;
+  }
+
+  if (!GST_IS_AGGREGATOR (mixer)) {
+    gst_clear_object (&mixer);
+  }
+
+done:
+  gst_clear_object (&elem);
+
+  return mixer;
+}
+
+static inline void
+_init_value_from_spec_for_serialization (GValue * value, GParamSpec * spec)
+{
+
+  if (g_type_is_a (spec->value_type, G_TYPE_ENUM) ||
+      g_type_is_a (spec->value_type, G_TYPE_FLAGS))
+    g_value_init (value, G_TYPE_INT);
+  else
+    g_value_init (value, spec->value_type);
+}
+
+GstStructure *
+ges_util_object_properties_to_structure (GObject * object,
+    const gchar ** ignored_fields)
+{
+  guint n_props, j;
+  GParamSpec *spec, **pspecs;
+  GObjectClass *class = G_OBJECT_GET_CLASS (object);
+  GstStructure *structure = gst_structure_new_empty ("properties");
+
+  pspecs = g_object_class_list_properties (class, &n_props);
+  for (j = 0; j < n_props; j++) {
+    GValue val = { 0 };
+
+
+    spec = pspecs[j];
+    if (!ges_util_can_serialize_spec (spec))
+      continue;
+
+    if (ignored_fields) {
+      if (g_strv_contains ((const gchar * const *) ignored_fields, spec->name))
+        continue;
+    }
+
+    _init_value_from_spec_for_serialization (&val, spec);
+    g_object_get_property (object, spec->name, &val);
+
+    /* A NULL structure (e.g. an unset `converter-config`) can't be
+     * serialized and is the default value anyway */
+    if (G_VALUE_HOLDS (&val, GST_TYPE_STRUCTURE) &&
+        gst_value_get_structure (&val) == NULL) {
+      GST_LOG ("Ignoring %s as it is NULL", spec->name);
+      goto next;
+    }
+
+    const GValue *default_val = g_param_spec_get_default_value (spec);
+    if (g_type_is_a (spec->value_type, G_TYPE_ENUM) ||
+        g_type_is_a (spec->value_type, G_TYPE_FLAGS)) {
+      gint default_int = g_type_is_a (spec->value_type,
+          G_TYPE_ENUM) ? g_value_get_enum (default_val) :
+          g_value_get_flags (default_val);
+      if (g_value_get_int (&val) == default_int) {
+        GST_LOG ("Ignoring %s as it is using the default value", spec->name);
+        goto next;
+      }
+
+    } else {
+      if (gst_value_compare (default_val, &val) == GST_VALUE_EQUAL) {
+        GST_LOG ("Ignoring %s as it is using the default value", spec->name);
+        goto next;
+      }
+    }
+
+    if (spec->value_type == GST_TYPE_CAPS) {
+      gchar *caps_str;
+      const GstCaps *caps = gst_value_get_caps (&val);
+
+      caps_str = gst_caps_to_string (caps);
+      gst_structure_set (structure, spec->name, G_TYPE_STRING, caps_str, NULL);
+      g_free (caps_str);
+      goto next;
+    }
+
+    gst_structure_set_value (structure, spec->name, &val);
+
+  next:
+    g_value_unset (&val);
+  }
+  g_free (pspecs);
+
+
+  return structure;
+}
+
+void
+ges_compositor_pad_reset (void)
+{
+  gst_clear_object (&compositor_pad_creator);
+}
+
+GstPad *
+ges_compositor_pad_new (void)
+{
+  if (!compositor_pad_creator) {
+    GstElementFactory *factory = NULL;
+    GstElement *compositor =
+        ges_video_element_selector_make_compositor
+        (ges_video_element_selector (), NULL);
+
+    if (!compositor)
+      return NULL;
+
+    factory = gst_element_get_factory (compositor);
+    if (factory)
+      compositor_pad_creator = get_internal_mixer (factory);
+    gst_object_unref (compositor);
+  }
+
+  if (!compositor_pad_creator)
+    return NULL;
+
+  return gst_element_request_pad_simple (compositor_pad_creator, "sink_%u");
 }

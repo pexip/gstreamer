@@ -264,11 +264,15 @@ _priv_gst_tag_initialize (void)
   gst_tag_register_static (GST_TAG_SERIAL, GST_TAG_FLAG_ENCODED,
       G_TYPE_UINT, _("serial"), _("serial number of track"), NULL);
   gst_tag_register_static (GST_TAG_TRACK_GAIN, GST_TAG_FLAG_META,
-      G_TYPE_DOUBLE, _("replaygain track gain"), _("track gain in db"), NULL);
+      G_TYPE_DOUBLE, _("replaygain track gain"), _("track gain in dB"), NULL);
+  gst_tag_register_static (GST_TAG_TRACK_GAIN_R128, GST_TAG_FLAG_META,
+      G_TYPE_DOUBLE, _("r128 track gain"), _("track gain in dB (r128)"), NULL);
   gst_tag_register_static (GST_TAG_TRACK_PEAK, GST_TAG_FLAG_META,
       G_TYPE_DOUBLE, _("replaygain track peak"), _("peak of the track"), NULL);
   gst_tag_register_static (GST_TAG_ALBUM_GAIN, GST_TAG_FLAG_META,
-      G_TYPE_DOUBLE, _("replaygain album gain"), _("album gain in db"), NULL);
+      G_TYPE_DOUBLE, _("replaygain album gain"), _("album gain in dB"), NULL);
+  gst_tag_register_static (GST_TAG_ALBUM_GAIN_R128, GST_TAG_FLAG_META,
+      G_TYPE_DOUBLE, _("r128 album gain"), _("album gain in dB (r128)"), NULL);
   gst_tag_register_static (GST_TAG_ALBUM_PEAK, GST_TAG_FLAG_META,
       G_TYPE_DOUBLE, _("replaygain album peak"), _("peak of the album"), NULL);
   gst_tag_register_static (GST_TAG_REFERENCE_LEVEL, GST_TAG_FLAG_META,
@@ -888,13 +892,22 @@ gst_tag_list_to_string (const GstTagList * list)
 GstTagList *
 gst_tag_list_new_from_string (const gchar * str)
 {
+  return priv_gst_tag_list_from_string_depth (str, 1);
+}
+
+G_GNUC_INTERNAL GstTagList *
+priv_gst_tag_list_from_string_depth (const gchar * str, gint depth)
+{
   GstTagList *tag_list;
   GstStructure *s;
 
   g_return_val_if_fail (str != NULL, NULL);
-  g_return_val_if_fail (g_str_has_prefix (str, "taglist"), NULL);
+  if (G_UNLIKELY (!g_str_has_prefix (str, "taglist"))) {
+    GST_WARNING ("invalid taglist string: '%s'", str);
+    return NULL;
+  }
 
-  s = gst_structure_from_string (str, NULL);
+  s = priv_gst_structure_from_string (str, NULL, depth);
   if (s == NULL)
     return NULL;
 

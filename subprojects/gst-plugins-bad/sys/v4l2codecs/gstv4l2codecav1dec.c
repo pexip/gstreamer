@@ -287,6 +287,8 @@ gst_v4l2_codec_av1_dec_stop (GstVideoDecoder * decoder)
 
   gst_v4l2_codec_av1_dec_reset_allocation (self);
 
+  self->min_pool_size = 0;
+
   if (self->output_state)
     gst_video_codec_state_unref (self->output_state);
   self->output_state = NULL;
@@ -414,6 +416,10 @@ gst_v4l2_codec_av1_dec_decide_allocation (GstVideoDecoder * decoder,
   guint min = 0, num_bitstream;
   gboolean has_videometa;
 
+  /* negotiate() only resets the allocation on a format change */
+  if (self->streaming && self->src_allocator)
+    goto no_internal_changes;
+
   g_clear_object (&self->src_pool);
   g_clear_object (&self->src_allocator);
   g_clear_object (&self->sink_allocator);
@@ -483,6 +489,7 @@ gst_v4l2_codec_av1_dec_decide_allocation (GstVideoDecoder * decoder,
   self->src_pool =
       gst_v4l2_codec_pool_new (self->src_allocator, &self->vinfo_drm);
 
+no_internal_changes:
   /* Our buffer pool is internal, we will let the base class create a video
    * pool, and use it if we are running out of buffers or if downstream does
    * not support GstVideoMeta */
@@ -1297,7 +1304,7 @@ gst_v4l2_codec_av1_dec_end_picture (GstAV1Decoder * decoder,
 {
   GstV4l2CodecAV1Dec *self = GST_V4L2_CODEC_AV1_DEC (decoder);
   GstVideoCodecFrame *frame;
-  GstV4l2Request *request;
+  GstV4l2Request *request = NULL;
   GstBuffer *buffer;
   GstFlowReturn flow_ret;
   guint count = 1;
@@ -1406,7 +1413,14 @@ gst_v4l2_codec_av1_dec_end_picture (GstAV1Decoder * decoder,
   return GST_FLOW_OK;
 
 fail:
+  if (request)
+    gst_v4l2_request_unref (request);
+
   gst_v4l2_codec_av1_dec_reset_picture (self);
+
+  if (flow_ret != GST_FLOW_OK)
+    return flow_ret;
+
   return GST_FLOW_ERROR;
 }
 

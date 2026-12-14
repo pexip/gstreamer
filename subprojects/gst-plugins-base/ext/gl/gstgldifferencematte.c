@@ -45,6 +45,10 @@
 #include "gstgldifferencematte.h"
 #include "effects/gstgleffectssources.h"
 
+#ifndef G_OS_WIN32
+#include <fcntl.h>
+#endif
+
 #if PNG_LIBPNG_VER >= 10400
 #define int_p_NULL         NULL
 #define png_infopp_NULL    NULL
@@ -251,12 +255,14 @@ gst_gl_differencematte_class_init (GstGLDifferenceMatteClass * klass)
       g_param_spec_string ("location",
           "Background image location",
           "Background image location", NULL,
-          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
+          GST_PARAM_UNTRUSTED_SENSITIVE));
 
   gst_element_class_set_static_metadata (element_class,
       "Gstreamer OpenGL DifferenceMatte", "Filter/Effect/Video",
       "Saves a background frame and replace it with a pixbuf",
       "Filippo Argiolas <filippo.argiolas@gmail.com>");
+  gst_element_class_mark_as_untrusted_aware (element_class);
 
   GST_GL_BASE_FILTER_CLASS (klass)->supported_gl_api =
       GST_GL_API_OPENGL | GST_GL_API_OPENGL3 | GST_GL_API_GLES2;
@@ -535,6 +541,11 @@ gst_gl_differencematte_loader (GstGLFilter * filter)
 
   if ((fp = fopen (differencematte->location, "rb")) == NULL)
     LOAD_ERROR ("file not found");
+
+#ifndef G_OS_WIN32
+  /* cannot be atomic, fopen() has no portable CLOEXEC mode */
+  fcntl (fileno (fp), F_SETFD, FD_CLOEXEC);
+#endif
 
   png_ptr = png_create_read_struct (PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
 

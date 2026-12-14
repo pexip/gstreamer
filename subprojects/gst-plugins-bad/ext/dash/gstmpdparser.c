@@ -280,6 +280,10 @@ gst_mpdparser_parse_seg_base_type_ext (GstMPDSegmentBaseNode ** pointer,
   GST_LOG ("attributes of SegmentBaseType extension:");
   if (gst_xml_helper_get_prop_unsigned_integer (a_node, "timescale", 1,
           &intval)) {
+    if (intval == 0) {
+      GST_WARNING ("SegmentBase timescale can not be 0, using 1 instead");
+      intval = 1;
+    }
     seg_base_type->timescale = intval;
   }
   if (gst_xml_helper_get_prop_unsigned_integer_64 (a_node,
@@ -418,6 +422,7 @@ gst_mpdparser_parse_mult_seg_base_node (GstMPDMultSegmentBaseNode *
   if (xmlStrcmp (a_node->parent->name, (xmlChar *) "Representation") == 0
       && !has_duration && !has_timeline) {
     GST_ERROR ("segment has neither duration nor timeline");
+    return FALSE;
   }
 
   return TRUE;
@@ -793,26 +798,26 @@ gst_mpdparser_parse_segment_template_node (GstMPDSegmentTemplateNode ** pointer,
   GST_LOG ("attributes of SegmentTemplate node:");
   if (gst_xml_helper_get_prop_string (a_node, "media", &strval)) {
     new_segment_template->media = strval;
-  } else if (parent) {
+  } else if (parent && parent->media) {
     new_segment_template->media = xmlMemStrdup (parent->media);
   }
 
   if (gst_xml_helper_get_prop_string (a_node, "index", &strval)) {
     new_segment_template->index = strval;
-  } else if (parent) {
+  } else if (parent && parent->index) {
     new_segment_template->index = xmlMemStrdup (parent->index);
   }
 
   if (gst_xml_helper_get_prop_string (a_node, "initialization", &strval)) {
     new_segment_template->initialization = strval;
-  } else if (parent) {
+  } else if (parent && parent->initialization) {
     new_segment_template->initialization =
         xmlMemStrdup (parent->initialization);
   }
 
   if (gst_xml_helper_get_prop_string (a_node, "bitstreamSwitching", &strval)) {
     new_segment_template->bitstreamSwitching = strval;
-  } else if (parent) {
+  } else if (parent && parent->bitstreamSwitching) {
     new_segment_template->bitstreamSwitching =
         xmlMemStrdup (parent->bitstreamSwitching);
   }

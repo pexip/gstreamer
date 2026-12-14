@@ -42,6 +42,8 @@
 #include <components/Component.h>
 #include <components/VideoEncoderHEVC.h>
 #include <core/Factory.h>
+#include <gst/codecparsers/gsth265parser.h>
+#include <gst/pbutils/codec-utils.h>
 #include <set>
 #include <string>
 #include <vector>
@@ -71,9 +73,14 @@ typedef struct
   amf_int64 query_timeout_support;
   amf_int64 default_qp_i;
   amf_int64 default_qp_p;
+  amf_int64 default_qvbr_quality;
+  amf_int64 max_usage;
+  amf_int64 max_rate_control;
+  amf_int64 max_preset;
   amf_int64 min_gop_size;
   amf_int64 max_gop_size;
   amf_int64 default_gop_size;
+  amf_int64 default_input_queue_size;
   guint valign;
   gboolean pre_encode_supported;
   gboolean smart_access_supported;
@@ -121,6 +128,26 @@ gst_amf_h265_enc_usage_get_type (void)
      * Webcam usage
      */
     {AMF_VIDEO_ENCODER_HEVC_USAGE_WEBCAM, "Webcam", "webcam"},
+
+    /**
+     * GstAmfH265EncUsage::high-quality:
+     *
+     * High Quality usage
+     *
+     * Since: 1.30
+     */
+    {AMF_VIDEO_ENCODER_HEVC_USAGE_HIGH_QUALITY,
+        "High Quality", "high-quality"},
+
+    /**
+     * GstAmfH265EncUsage::low-latency-hq:
+     *
+     * Low Latency High Quality
+     *
+     * Since: 1.30
+     */
+    {AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY_HIGH_QUALITY,
+        "Low Latency High Quality", "low-latency-hq"},
     {0, nullptr, nullptr}
   };
 
@@ -183,6 +210,36 @@ gst_amf_h265_enc_rate_control_get_type (void)
      * Constant Bitrate
      */
     {AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR, "Constant Bitrate", "cbr"},
+
+    /**
+     * GstAmfH265EncRateControl::qvbr:
+     *
+     * Quality VBR
+     *
+     * Since: 1.30
+     */
+    {AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_QUALITY_VBR,
+        "Quality VBR", "qvbr"},
+
+    /**
+     * GstAmfH265EncRateControl::hqvbr:
+     *
+     * High quality VBR
+     *
+     * Since: 1.30
+     */
+    {AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR,
+        "High quality VBR", "hqvbr"},
+
+    /**
+     * GstAmfH265EncRateControl::hqcbr:
+     *
+     * High quality CBR
+     *
+     * Since: 1.30
+     */
+    {AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR,
+        "High quality CBR", "hqcbr"},
     {0, nullptr, nullptr}
   };
 
@@ -210,7 +267,7 @@ gst_amf_h265_enc_preset_get_type (void)
   static GType preset_type = 0;
   static const GEnumValue presets[] = {
     /**
-     * GstAmfH265EncRateControl::default:
+     * GstAmfH265EncPreset::default:
      *
      * Default preset depends on usage
      */
@@ -218,25 +275,35 @@ gst_amf_h265_enc_preset_get_type (void)
         "default"},
 
     /**
-     * GstAmfH265EncRateControl::quality:
+     * GstAmfH265EncPreset::quality:
      *
      * Quality oriented preset
      */
     {AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_QUALITY, "Quality", "quality"},
     /**
      *
-     * GstAmfH265EncRateControl::balanced:
+     * GstAmfH265EncPreset::balanced:
      *
      * Balanced preset
      */
     {AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_BALANCED, "Balanced", "balanced"},
 
     /**
-     * GstAmfH265EncRateControl::speed:
+     * GstAmfH265EncPreset::speed:
      *
      * Speed oriented preset
      */
     {AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED, "Speed", "speed"},
+
+    /**
+     * GstAmfH265EncPreset::high-quality:
+     *
+     * High quality oriented preset
+     *
+     * Since: 1.30
+     */
+    {AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_HIGH_QUALITY,
+        "High quality", "high-quality"},
     {0, nullptr, nullptr}
   };
 
@@ -293,6 +360,7 @@ enum
   PROP_PA_PAQ_MODE,
   PROP_PA_TAQ_MODE,
   PROP_PA_HQMB_MODE,
+  PROP_QVBR_QUALITY,
 };
 
 #define DEFAULT_USAGE AMF_VIDEO_ENCODER_HEVC_USAGE_TRANSCODING
@@ -310,13 +378,14 @@ enum
     "width = (int) [ 128, 4096 ], height = (int) [ 128, 4096 ]"
 
 #define DOC_SINK_CAPS \
+    "video/x-raw(memory:D3D12Memory), " DOC_SINK_CAPS_COMM "; " \
     "video/x-raw(memory:D3D11Memory), " DOC_SINK_CAPS_COMM "; " \
     "video/x-raw, " DOC_SINK_CAPS_COMM
 
 #define DOC_SRC_CAPS \
     "video/x-h265, width = (int) [ 128, 4096 ], height = (int) [ 128, 4096 ], " \
-    "profile = (string) {main, main-10}, stream-format = (string) byte-stream, " \
-    "alignment = (string) au"
+    "profile = (string) {main, main-10}, tier = (string) { main, high }, " \
+    "stream-format = (string) byte-stream, alignment = (string) au"
 
 typedef struct _GstAmfH265Enc
 {
@@ -337,6 +406,7 @@ typedef struct _GstAmfH265Enc
   gint max_qp_p;
   guint qp_i;
   guint qp_p;
+  guint qvbr_quality;
   guint ref_frames;
 
   gboolean aud;
@@ -450,6 +520,18 @@ gst_amf_h265_enc_class_init (GstAmfH265EncClass * klass, gpointer data)
       g_param_spec_uint ("qp-p", "QP P",
           "Constant QP for P frames", 0, 51,
           (guint) dev_caps->default_qp_p, param_flags));
+
+  /**
+   * GstAmfH265Enc:qvbr-quality:
+   *
+   * Quality level for "qvbr" rate-control mode
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (object_class, PROP_QVBR_QUALITY,
+      g_param_spec_uint ("qvbr-quality", "QVBR Quality",
+          "Quality level for \"qvbr\" rate-control mode", 1, 51,
+          (guint) dev_caps->default_qvbr_quality, param_flags));
   g_object_class_install_property (object_class, PROP_REF_FRAMES,
       g_param_spec_uint ("ref-frames", "Reference Frames",
           "Number of reference frames", (guint) dev_caps->min_ref_frames,
@@ -747,6 +829,7 @@ gst_amf_h265_enc_class_init (GstAmfH265EncClass * klass, gpointer data)
       GST_DEBUG_FUNCPTR (gst_amf_h265_enc_create_output_buffer);
   amf_class->check_reconfigure =
       GST_DEBUG_FUNCPTR (gst_amf_h265_enc_check_reconfigure);
+  amf_class->input_queue_size = cdata->dev_caps.default_input_queue_size;
 
   klass->dev_caps = cdata->dev_caps;
   klass->adapter_luid = cdata->adapter_luid;
@@ -786,6 +869,7 @@ gst_amf_h265_enc_init (GstAmfH265Enc * self)
   self->max_qp_p = DEFAULT_MIN_MAX_QP;
   self->qp_i = (guint) dev_caps->default_qp_i;
   self->qp_p = (guint) dev_caps->default_qp_p;
+  self->qvbr_quality = (guint) dev_caps->default_qvbr_quality;
   self->ref_frames = (guint) dev_caps->min_ref_frames;
   self->aud = DEFAULT_AUD;
   self->smart_access = DEFAULT_SMART_ACCESS;
@@ -970,6 +1054,9 @@ gst_amf_h265_enc_set_property (GObject * object, guint prop_id,
     case PROP_PA_HQMB_MODE:
       update_enum (self, &self->pa.hmqb_mode, value);
       break;
+    case PROP_QVBR_QUALITY:
+      update_uint (self, &self->qvbr_quality, value);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -1081,6 +1168,9 @@ gst_amf_h265_enc_get_property (GObject * object, guint prop_id,
     case PROP_PA_HQMB_MODE:
       g_value_set_enum (value, self->pa.hmqb_mode);
       break;
+    case PROP_QVBR_QUALITY:
+      g_value_set_uint (value, self->qvbr_quality);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -1133,23 +1223,80 @@ gst_amf_h265_enc_get_downstream_profiles (GstAmfH265Enc * self,
   gst_clear_caps (&allowed_caps);
 }
 
+static void
+gst_amf_h265_enc_get_downstream_level_for_profile (GstAmfH265Enc * self,
+    const gchar * profile, gint & level_idc, gint & tier)
+{
+  GstCaps *allowed_caps;
+  GstCaps *filter;
+  GstCaps *filtered;
+  GstStructure *s;
+
+  level_idc = 0;
+  tier = -1;
+
+  if (!profile)
+    return;
+
+  allowed_caps = gst_pad_get_allowed_caps (GST_VIDEO_ENCODER_SRC_PAD (self));
+  if (!allowed_caps || gst_caps_is_empty (allowed_caps) ||
+      gst_caps_is_any (allowed_caps)) {
+    gst_clear_caps (&allowed_caps);
+
+    return;
+  }
+
+  filter = gst_caps_new_simple ("video/x-h265",
+      "profile", G_TYPE_STRING, profile, nullptr);
+  filtered = gst_caps_intersect (allowed_caps, filter);
+  gst_caps_unref (filter);
+  gst_caps_unref (allowed_caps);
+
+  if (gst_caps_is_empty (filtered)) {
+    gst_caps_unref (filtered);
+
+    return;
+  }
+
+  filtered = gst_caps_fixate (filtered);
+  s = gst_caps_get_structure (filtered, 0);
+
+  {
+    const gchar *level = gst_structure_get_string (s, "level");
+    if (level)
+      level_idc = gst_codec_utils_h265_get_level_idc (level);
+  }
+
+  {
+    const gchar *tier_str = gst_structure_get_string (s, "tier");
+    if (g_strcmp0 (tier_str, "high") == 0)
+      tier = (gint) AMF_VIDEO_ENCODER_HEVC_TIER_HIGH;
+  }
+
+  gst_caps_unref (filtered);
+}
+
 static GstCaps *
 gst_amf_h265_enc_getcaps (GstVideoEncoder * encoder, GstCaps * filter)
 {
   GstAmfH265Enc *self = GST_AMF_H265_ENC (encoder);
   GstCaps *template_caps;
-  GstCaps *supported_caps;
+  GstCaps *caps;
   std::set < std::string > downstream_profiles;
   std::set < std::string > allowed_formats;
+  GValue formats = G_VALUE_INIT;
 
   gst_amf_h265_enc_get_downstream_profiles (self, downstream_profiles);
 
   GST_DEBUG_OBJECT (self, "Downstream specified %" G_GSIZE_FORMAT " profiles",
       downstream_profiles.size ());
 
-  if (downstream_profiles.size () == 0)
-    return gst_video_encoder_proxy_getcaps (encoder, NULL, filter);
+  if (downstream_profiles.size () == 0) {
+    caps = gst_video_encoder_proxy_getcaps (encoder, NULL, filter);
+    goto done;
+  }
 
+  g_value_init (&formats, GST_TYPE_LIST);
   /* *INDENT-OFF* */
   for (const auto &iter : downstream_profiles) {
     if (iter == "main") {
@@ -1158,15 +1305,6 @@ gst_amf_h265_enc_getcaps (GstVideoEncoder * encoder, GstCaps * filter)
       allowed_formats.insert("P010_10LE");
     }
   }
-  /* *INDENT-ON* */
-  template_caps = gst_pad_get_pad_template_caps (encoder->sinkpad);
-  template_caps = gst_caps_make_writable (template_caps);
-
-  GValue formats = G_VALUE_INIT;
-
-  g_value_init (&formats, GST_TYPE_LIST);
-
-  /* *INDENT-OFF* */
   for (const auto &iter: allowed_formats) {
     GValue val = G_VALUE_INIT;
     g_value_init (&val, G_TYPE_STRING);
@@ -1175,16 +1313,31 @@ gst_amf_h265_enc_getcaps (GstVideoEncoder * encoder, GstCaps * filter)
     gst_value_list_append_and_take_value (&formats, &val);
   }
   /* *INDENT-ON* */
+  template_caps = gst_pad_get_pad_template_caps (encoder->sinkpad);
+  template_caps = gst_caps_make_writable (template_caps);
 
   gst_caps_set_value (template_caps, "format", &formats);
   g_value_unset (&formats);
-  supported_caps = gst_video_encoder_proxy_getcaps (encoder,
-      template_caps, filter);
+
+  caps = gst_video_encoder_proxy_getcaps (encoder, template_caps, filter);
   gst_caps_unref (template_caps);
 
-  GST_DEBUG_OBJECT (self, "Returning %" GST_PTR_FORMAT, supported_caps);
+done:
+#if defined(G_OS_WIN32) && defined(HAVE_GST_D3D12)
+  {
+    /* Overrides (doesn't chain to) GstAmfEncoder's getcaps, so its
+     * api-based filtering has to be reapplied here too. */
+    GstCaps *filtered = gst_amf_filter_caps_by_api (caps,
+        gst_amf_encoder_get_configured_api (GST_AMF_ENCODER (encoder)));
 
-  return supported_caps;
+    gst_caps_unref (caps);
+    caps = filtered;
+  }
+#endif
+
+  GST_DEBUG_OBJECT (self, "Returning %" GST_PTR_FORMAT, caps);
+
+  return caps;
 }
 
 static gboolean
@@ -1197,7 +1350,6 @@ gst_amf_h265_enc_set_format (GstAmfEncoder * encoder,
   AMFComponent *comp = (AMFComponent *) component;
   GstVideoInfo *info = &state->info;
   const GstVideoColorimetry *cinfo = &info->colorimetry;
-  amf_int64 color_profile;
   AMF_RESULT result;
   AMFRate framerate;
   AMFRatio aspect_ratio;
@@ -1218,17 +1370,37 @@ gst_amf_h265_enc_set_format (GstAmfEncoder * encoder,
     goto error;
   }
 
-  result = comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_USAGE,
-      (amf_int64) self->usage);
-  if (result != AMF_OK) {
-    GST_ERROR_OBJECT (self, "Failed to set usage, result %"
-        GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
-    goto error;
+  {
+    gint usage = self->usage;
+
+    if (usage > dev_caps->max_usage) {
+      GST_WARNING_OBJECT (self, "Usage %d is not supported by AMF runtime "
+          "(max %" G_GINT64_FORMAT "), using default", usage,
+          dev_caps->max_usage);
+      usage = DEFAULT_USAGE;
+    }
+
+    result = comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_USAGE,
+        (amf_int64) usage);
+    if (result != AMF_OK) {
+      GST_ERROR_OBJECT (self, "Failed to set usage, result %"
+          GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
+      goto error;
+    }
   }
 
   if (self->preset > AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_UNKNOWN) {
+    gint preset = self->preset;
+
+    if (preset > dev_caps->max_preset) {
+      GST_WARNING_OBJECT (self, "Preset %d is not supported by AMF runtime "
+          "(max %" G_GINT64_FORMAT "), using 'quality' preset", preset,
+          dev_caps->max_preset);
+      preset = AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_QUALITY;
+    }
+
     result = comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET,
-        (amf_int64) self->preset);
+        (amf_int64) preset);
     if (result != AMF_OK) {
       GST_ERROR_OBJECT (self, "Failed to set quality preset, result %"
           GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
@@ -1274,6 +1446,48 @@ gst_amf_h265_enc_set_format (GstAmfEncoder * encoder,
     GST_ERROR_OBJECT (self, "Failed to set profile, result %"
         GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
     goto error;
+  }
+
+  {
+    gint level_idc = 0;
+    gint tier = -1;
+    if (dev_caps->max_level != 0 || dev_caps->max_tier > -1) {
+      gst_amf_h265_enc_get_downstream_level_for_profile (self,
+          surface_format == AMF_SURFACE_P010 ? "main-10" : "main", level_idc,
+          tier);
+    }
+
+    if (tier > -1 && dev_caps->max_tier > -1) {
+      if (tier > dev_caps->max_tier) {
+        GST_ERROR_OBJECT (self, "Downstream requested unsupported high tier");
+        goto error;
+      }
+
+      result =
+          comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_TIER, (amf_int64) tier);
+      if (result != AMF_OK) {
+        GST_ERROR_OBJECT (self, "Failed to set tier, result %"
+            GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
+        goto error;
+      }
+    }
+
+    if (level_idc != 0 && dev_caps->max_level != 0) {
+      if (level_idc < (gint) AMF_LEVEL_1 ||
+          level_idc > (gint) dev_caps->max_level) {
+        GST_ERROR_OBJECT (self, "Downstream requested unsupported level %d",
+            level_idc);
+        goto error;
+      }
+
+      result = comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_PROFILE_LEVEL,
+          (amf_int64) level_idc);
+      if (result != AMF_OK) {
+        GST_ERROR_OBJECT (self, "Failed to set level, result %"
+            GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
+        goto error;
+      }
+    }
   }
 
   result =
@@ -1323,107 +1537,17 @@ gst_amf_h265_enc_set_format (GstAmfEncoder * encoder,
           GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
     }
   }
-  color_profile = AMF_VIDEO_CONVERTER_COLOR_PROFILE_UNKNOWN;
-  switch (cinfo->matrix) {
-    case GST_VIDEO_COLOR_MATRIX_BT601:
-      if (cinfo->range == GST_VIDEO_COLOR_RANGE_0_255) {
-        color_profile = AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_601;
-      } else {
-        color_profile = AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;
-      }
-      break;
-    case GST_VIDEO_COLOR_MATRIX_BT709:
-      if (cinfo->range == GST_VIDEO_COLOR_RANGE_0_255) {
-        color_profile = AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709;
-      } else {
-        color_profile = AMF_VIDEO_CONVERTER_COLOR_PROFILE_709;
-      }
-      break;
-    case GST_VIDEO_COLOR_MATRIX_BT2020:
-      if (cinfo->range == GST_VIDEO_COLOR_RANGE_0_255) {
-        color_profile = AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_2020;
-      } else {
-        color_profile = AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020;
-      }
-      break;
-    default:
-      break;
-  }
-
-  result =
-      comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,
-      color_profile);
-  if (result != AMF_OK) {
-    GST_ERROR_OBJECT (self, "Failed to set output color profile, result %"
-        GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
-    goto error;
-  }
-
-  result =
-      comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
-      gst_video_transfer_function_to_iso (cinfo->transfer));
-  if (result != AMF_OK) {
-    GST_ERROR_OBJECT (self,
-        "Failed to set output transfer characteristic, result %"
-        GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
-    goto error;
-  }
-
-  result = comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES,
-      gst_video_color_primaries_to_iso (cinfo->primaries));
-  if (result != AMF_OK) {
-    GST_ERROR_OBJECT (self, "Failed to set output color primaries, result %"
-        GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
-    goto error;
-  }
-
-  if (cinfo->transfer == GST_VIDEO_TRANSFER_SMPTE2084 &&
-      state->mastering_display_info && state->content_light_level) {
-    AMFBuffer *hdrmeta_buffer = NULL;
-    result =
-        comp->GetContext ()->AllocBuffer (AMF_MEMORY_HOST,
-        sizeof (AMFHDRMetadata), &hdrmeta_buffer);
-    if (result != AMF_OK) {
-      GST_ERROR_OBJECT (self, "Failed to allocate HDR metadata buffer, result %"
-          GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
+  {
+    GstAmfColorInfoPropertyNames names = {
+      AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,
+      AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
+      AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES,
+      AMF_VIDEO_ENCODER_HEVC_INPUT_HDR_METADATA,
+      AMF_VIDEO_ENCODER_HEVC_OUTPUT_MATRIX_COEFF,
+    };
+    if (!gst_amf_encoder_set_color_info (encoder, comp, state, &names, FALSE))
       goto error;
-    }
-    AMFHDRMetadata *hdrmeta = (AMFHDRMetadata *) hdrmeta_buffer->GetNative ();
-    GstVideoMasteringDisplayInfo *minfo = state->mastering_display_info;
-    GstVideoContentLightLevel *cllinfo = state->content_light_level;
-    hdrmeta->maxMasteringLuminance =
-        (amf_uint32) minfo->max_display_mastering_luminance;
-    hdrmeta->minMasteringLuminance =
-        (amf_uint32) minfo->min_display_mastering_luminance;
-
-    hdrmeta->redPrimary[0] = minfo->display_primaries[0].x;
-    hdrmeta->redPrimary[1] = minfo->display_primaries[0].y;
-
-    hdrmeta->greenPrimary[0] = minfo->display_primaries[1].x;
-    hdrmeta->greenPrimary[1] = minfo->display_primaries[1].y;
-
-    hdrmeta->bluePrimary[0] = minfo->display_primaries[2].x;
-    hdrmeta->bluePrimary[1] = minfo->display_primaries[2].y;
-
-    hdrmeta->whitePoint[0] = minfo->white_point.x;
-    hdrmeta->whitePoint[1] = minfo->white_point.y;
-    hdrmeta->maxContentLightLevel =
-        (amf_uint16) cllinfo->max_content_light_level;
-    hdrmeta->maxFrameAverageLightLevel =
-        (amf_uint16) cllinfo->max_frame_average_light_level;
-
-    result =
-        comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_INPUT_HDR_METADATA,
-        hdrmeta_buffer);
-
-    hdrmeta_buffer->Release ();
-    if (result != AMF_OK) {
-      GST_ERROR_OBJECT (self, "Failed to set HDR metadata, result %"
-          GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
-      goto error;
-    }
   }
-
   if (dev_caps->pre_encode_supported) {
     result = comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE,
         (amf_bool) self->pre_encode);
@@ -1451,6 +1575,54 @@ gst_amf_h265_enc_set_format (GstAmfEncoder * encoder,
     }
   }
 
+  if (self->rate_control != AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_UNKNOWN) {
+    if (self->rate_control > dev_caps->max_rate_control) {
+      GST_WARNING_OBJECT (self, "Rate control %d is not supported by AMF "
+          "runtime (max %" G_GINT64_FORMAT "), using default",
+          self->rate_control, dev_caps->max_rate_control);
+    } else {
+      if (self->rate_control >=
+          AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_QUALITY_VBR) {
+        if (!dev_caps->pre_analysis) {
+          GST_ERROR_OBJECT (self, "qvbr, hqvbr, and hqcbr require "
+              "Pre-Analysis which is not supported by this device");
+          goto error;
+        }
+        if (!self->pa.pre_analysis) {
+          GST_ERROR_OBJECT (self, "qvbr, hqvbr, and hqcbr require "
+              "Pre-Analysis to be enabled (pre-analysis=true)");
+          goto error;
+        }
+      }
+      result = comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
+          (amf_int64) self->rate_control);
+      if (result != AMF_OK) {
+        GST_ERROR_OBJECT (self, "Failed to set rate-control, result %"
+            GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
+        goto error;
+      }
+    }
+  }
+
+  if (comp->HasProperty (AMF_VIDEO_ENCODER_HEVC_QVBR_QUALITY_LEVEL)) {
+    result =
+        comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_QVBR_QUALITY_LEVEL,
+        (amf_int64) self->qvbr_quality);
+    if (result != AMF_OK) {
+      GST_ERROR_OBJECT (self, "Failed to set qvbr quality, result %"
+          GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
+      goto error;
+    }
+  }
+
+  result = comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_GOP_SIZE,
+      (amf_int64) self->gop_size);
+  if (result != AMF_OK) {
+    GST_ERROR_OBJECT (self, "Failed to set gop-size, result %"
+        GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
+    goto error;
+  }
+
   result = comp->Init (surface_format, info->width, info->height);
   if (result != AMF_OK) {
     GST_ERROR_OBJECT (self, "Failed to init component, result %"
@@ -1458,16 +1630,7 @@ gst_amf_h265_enc_set_format (GstAmfEncoder * encoder,
     goto error;
   }
 
-  if (self->rate_control != AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_UNKNOWN) {
-    result = comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
-        (amf_int64) self->rate_control);
-    if (result != AMF_OK) {
-      GST_ERROR_OBJECT (self, "Failed to set rate-control, result %"
-          GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
-      goto error;
-    }
-  }
-
+  /* dynamic properties */
   result = comp->GetProperty (AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
       &int64_val);
   if (result != AMF_OK) {
@@ -1499,6 +1662,7 @@ gst_amf_h265_enc_set_format (GstAmfEncoder * encoder,
 
   switch (rc_mode) {
     case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR:
+    case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR:
       if (self->bitrate > 0) {
         comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE,
             (amf_int64) self->bitrate * 1000);
@@ -1508,6 +1672,7 @@ gst_amf_h265_enc_set_format (GstAmfEncoder * encoder,
       break;
     case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR:
     case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR:
+    case AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR:
       if (self->bitrate > 0) {
         comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE,
             (amf_int64) self->bitrate * 1000);
@@ -1544,14 +1709,6 @@ gst_amf_h265_enc_set_format (GstAmfEncoder * encoder,
     goto error;
   }
 
-  result = comp->SetProperty (AMF_VIDEO_ENCODER_HEVC_GOP_SIZE,
-      (amf_int64) self->gop_size);
-  if (result != AMF_OK) {
-    GST_ERROR_OBJECT (self, "Failed to set gop-size, result %"
-        GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
-    goto error;
-  }
-
   self->property_updated = FALSE;
   g_mutex_unlock (&self->prop_lock);
 
@@ -1563,11 +1720,74 @@ error:
   return FALSE;
 }
 
+static void
+gst_amf_h265_enc_get_level_and_tier_from_sps (AMFComponent * comp,
+    std::string & caps_str)
+{
+  AMF_RESULT result;
+  AMFInterfacePtr iface;
+  AMFBufferPtr spspps_buf;
+  guint8 *spspps;
+  amf_size spspps_size;
+  GstH265Parser *parser;
+  GstH265NalUnit nalu;
+  GstH265ParserResult rst;
+
+  result = comp->GetProperty (AMF_VIDEO_ENCODER_HEVC_EXTRADATA, &iface);
+  if (result != AMF_OK)
+    return;
+
+  spspps_buf = AMFBufferPtr (iface);
+  if (!spspps_buf)
+    return;
+
+  spspps_size = spspps_buf->GetSize ();
+  spspps = (guint8 *) spspps_buf->GetNative ();
+  if (!spspps || spspps_size < 4)
+    return;
+
+  parser = gst_h265_parser_new ();
+
+  rst = gst_h265_parser_identify_nalu (parser, spspps, 0, spspps_size, &nalu);
+  if (rst == GST_H265_PARSER_NO_NAL_END)
+    rst = GST_H265_PARSER_OK;
+
+  while (rst == GST_H265_PARSER_OK) {
+    if (nalu.type == GST_H265_NAL_SPS) {
+      GstH265SPS sps;
+
+      if (gst_h265_parser_parse_sps (parser, &nalu, &sps,
+              FALSE) == GST_H265_PARSER_OK) {
+        const guint8 level_idc = sps.profile_tier_level.level_idc;
+        /* Only general_level_idc (byte 11) is needed here */
+        const guint8 ptl[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, level_idc };
+        const gchar *level = gst_codec_utils_h265_get_level (ptl, 12);
+
+        if (level)
+          caps_str += ", level = (string) " + std::string (level);
+
+        caps_str += ", tier = (string) ";
+        caps_str += sps.profile_tier_level.tier_flag ? "high" : "main";
+      }
+
+      break;
+    }
+
+    rst = gst_h265_parser_identify_nalu (parser, spspps,
+        nalu.offset + nalu.size, spspps_size, &nalu);
+    if (rst == GST_H265_PARSER_NO_NAL_END)
+      rst = GST_H265_PARSER_OK;
+  }
+
+  gst_h265_parser_free (parser);
+}
+
 static gboolean
 gst_amf_h265_enc_set_output_state (GstAmfEncoder * encoder,
     GstVideoCodecState * state, gpointer component)
 {
   GstAmfH265Enc *self = GST_AMF_H265_ENC (encoder);
+  AMFComponent *comp = (AMFComponent *) component;
   GstVideoInfo *info = &state->info;
   GstVideoCodecState *output_state;
   GstCaps *caps;
@@ -1580,6 +1800,9 @@ gst_amf_h265_enc_set_output_state (GstAmfEncoder * encoder,
   } else {
     caps_str += "main";
   }
+
+  gst_amf_h265_enc_get_level_and_tier_from_sps (comp, caps_str);
+
   caps = gst_caps_from_string (caps_str.c_str ());
   output_state = gst_video_encoder_set_output_state (GST_VIDEO_ENCODER (self),
       caps, state);
@@ -1672,15 +1895,18 @@ gst_amf_h265_enc_check_reconfigure (GstAmfEncoder * encoder)
 }
 
 static GstAmfH265EncClassData *
-gst_amf_h265_enc_create_class_data (GstD3D11Device * device,
-    AMFComponent * comp)
+gst_amf_h265_enc_create_class_data (GstObject * device, AMFComponent * comp)
 {
   AMF_RESULT result;
   GstAmfH265EncDeviceCaps dev_caps = { 0, };
+  /* -1 means "unqueried"; AMF_VIDEO_ENCODER_HEVC_TIER_MAIN is 0, so that
+   * can't double as the "unqueried" default. */
+  dev_caps.max_tier = -1;
   std::string sink_caps_str;
   std::string src_caps_str;
   std::set < std::string > profiles;
   std::string profile_str;
+  std::string tier_str;
   std::string resolution_str;
   GstAmfH265EncClassData *cdata;
   AMFCapsPtr amf_caps;
@@ -1700,7 +1926,6 @@ gst_amf_h265_enc_create_class_data (GstD3D11Device * device,
   gboolean d3d11_supported = FALSE;
   gint min_width, max_width, min_height, max_height;
   GstCaps *sink_caps;
-  GstCaps *system_caps;
 
   result = comp->GetCaps (&amf_caps);
   if (result != AMF_OK) {
@@ -1766,11 +1991,14 @@ gst_amf_h265_enc_create_class_data (GstD3D11Device * device,
     if (type == AMF_MEMORY_DX11)
       d3d11_supported = TRUE;
   }
-
+#ifdef G_OS_WIN32
   if (!d3d11_supported) {
     GST_WARNING_OBJECT (device, "D3D11 is not supported");
     return nullptr;
   }
+#else
+  (void) d3d11_supported;
+#endif // G_OS_WIN32
 
   result = amf_caps->GetOutputCaps (&out_iocaps);
   if (result != AMF_OK) {
@@ -1827,7 +2055,35 @@ gst_amf_h265_enc_create_class_data (GstD3D11Device * device,
 
   QUERY_DEFAULT_PROP (AMF_VIDEO_ENCODER_HEVC_QP_I, default_qp_i, 26);
   QUERY_DEFAULT_PROP (AMF_VIDEO_ENCODER_HEVC_QP_P, default_qp_p, 26);
+  QUERY_DEFAULT_PROP (AMF_VIDEO_ENCODER_HEVC_QVBR_QUALITY_LEVEL,
+      default_qvbr_quality, 23);
+  QUERY_DEFAULT_PROP (AMF_VIDEO_ENCODER_HEVC_INPUT_QUEUE_SIZE,
+      default_input_queue_size, 16);
 #undef QUERY_DEFAULT_PROP
+
+#define QUERY_ENUM_MAX_PROP(prop,val,default_val) G_STMT_START { \
+  const AMFPropertyInfo *pinfo = nullptr; \
+  result = comp->GetPropertyInfo (prop, &pinfo); \
+  if (result == AMF_OK && pinfo && pinfo->pEnumDescription && \
+      pinfo->pEnumDescription->name) { \
+    const AMFEnumDescriptionEntry *entry = pinfo->pEnumDescription; \
+    dev_caps.val = entry->value; \
+    for (; entry->name; entry++) \
+      dev_caps.val = MAX (dev_caps.val, (amf_int64) entry->value); \
+    GST_INFO_OBJECT (device, G_STRINGIFY (val) ": %" G_GINT64_FORMAT, \
+        dev_caps.val); \
+  } else { \
+    dev_caps.val = default_val; \
+  } \
+} G_STMT_END
+
+  QUERY_ENUM_MAX_PROP (AMF_VIDEO_ENCODER_HEVC_USAGE,
+      max_usage, AMF_VIDEO_ENCODER_HEVC_USAGE_WEBCAM);
+  QUERY_ENUM_MAX_PROP (AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
+      max_rate_control, AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR);
+  QUERY_ENUM_MAX_PROP (AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET,
+      max_preset, AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED);
+#undef QUERY_ENUM_MAX_PROP
 
   result = comp->GetProperty (AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE,
       &pre_encode_supported);
@@ -1925,6 +2181,10 @@ gst_amf_h265_enc_create_class_data (GstD3D11Device * device,
 
 #undef APPEND_STRING
 
+  tier_str = "tier = (string) main";
+  if (dev_caps.max_tier >= (amf_int64) AMF_VIDEO_ENCODER_HEVC_TIER_HIGH)
+    tier_str = "tier = (string) { main, high }";
+
   min_width = MAX (in_min_width, 1);
   max_width = in_max_width;
   if (max_width == 0) {
@@ -1948,22 +2208,18 @@ gst_amf_h265_enc_create_class_data (GstD3D11Device * device,
       "video/x-raw, " + format_str + ", " + resolution_str +
       ", interlace-mode = (string) progressive";
   src_caps_str =
-      "video/x-h265, " + resolution_str +
-      ", " + profile_str +
+      "video/x-h265, " + resolution_str + ", " + profile_str + ", " + tier_str +
       ", stream-format = (string) byte-stream, alignment = (string) au";
 
-  system_caps = gst_caps_from_string (sink_caps_str.c_str ());
-  sink_caps = gst_caps_copy (system_caps);
-  gst_caps_set_features (sink_caps, 0,
-      gst_caps_features_new_static_str (GST_CAPS_FEATURE_MEMORY_D3D11_MEMORY,
-          nullptr));
-  gst_caps_append (sink_caps, system_caps);
+  sink_caps = gst_amf_get_supported_memory_caps (sink_caps_str.c_str (), comp);
 
   cdata = g_new0 (GstAmfH265EncClassData, 1);
   cdata->sink_caps = sink_caps;
   cdata->src_caps = gst_caps_from_string (src_caps_str.c_str ());
   cdata->dev_caps = dev_caps;
+#ifdef G_OS_WIN32
   g_object_get (device, "adapter-luid", &cdata->adapter_luid, nullptr);
+#endif // G_OS_WIN32
 
   GST_MINI_OBJECT_FLAG_SET (cdata->sink_caps,
       GST_MINI_OBJECT_FLAG_MAY_BE_LEAKED);
@@ -1977,7 +2233,7 @@ gst_amf_h265_enc_create_class_data (GstD3D11Device * device,
 }
 
 void
-gst_amf_h265_enc_register_d3d11 (GstPlugin * plugin, GstD3D11Device * device,
+gst_amf_h265_enc_register (GstPlugin * plugin, GstObject * device,
     gpointer context, guint rank)
 {
   GstAmfH265EncClassData *cdata;

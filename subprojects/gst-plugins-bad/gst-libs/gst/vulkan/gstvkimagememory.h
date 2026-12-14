@@ -74,6 +74,15 @@ struct _GstVulkanBarrierImageInfo
   VkImageSubresourceRange subresource_range;
 };
 
+GST_VULKAN_API
+void            gst_vulkan_barrier_image_info_clear        (GstVulkanBarrierImageInfo * info);
+GST_VULKAN_API
+gboolean        gst_vulkan_barrier_image_info_is_equal     (GstVulkanBarrierImageInfo * info,
+                                                            GstVulkanBarrierImageInfo * other);
+GST_VULKAN_API
+void            gst_vulkan_barrier_image_info_copy_into    (GstVulkanBarrierImageInfo * info,
+                                                            GstVulkanBarrierImageInfo * other);
+
 /**
  * GstVulkanImageMemory:
  * @parent: parent #GstMemory
@@ -102,6 +111,7 @@ struct _GstVulkanImageMemory
   VkImageFormatProperties format_properties;
   VkImageUsageFlags usage;
 
+  /* <protected> */
   GstVulkanBarrierImageInfo barrier;
 
   /* <private> */
@@ -112,6 +122,10 @@ struct _GstVulkanImageMemory
 
   GPtrArray *views;
   GPtrArray *outstanding_views;
+
+  GstVulkanTimelineSemaphore *timeline_semaphore;
+
+  VkExternalMemoryHandleTypeFlags exportable_handle_types;
 
   gpointer _padding[GST_PADDING];
 };
@@ -179,10 +193,31 @@ gboolean        gst_vulkan_image_memory_init            (GstVulkanImageMemory * 
                                                          GDestroyNotify notify);
 
 GST_VULKAN_API
+gboolean        gst_vulkan_image_memory_init_with_external_semaphore           (GstVulkanImageMemory * mem,
+                                                         GstAllocator * allocator,
+                                                         GstMemory * parent,
+                                                         GstVulkanDevice * device,
+                                                         VkFormat format,
+                                                         VkImageUsageFlags usage,
+                                                         VkImageLayout initial_layout,
+                                                         GstAllocationParams * params,
+                                                         gsize size,
+                                                         gpointer user_data,
+                                                         GDestroyNotify notify,
+                                                         VkExternalSemaphoreHandleTypeFlags ext_flags);
+
+GST_VULKAN_API
 GstMemory *     gst_vulkan_image_memory_alloc_with_image_info
                                                        (GstVulkanDevice * device,
                                                         VkImageCreateInfo * image_info,
                                                         VkMemoryPropertyFlags mem_prop_flags);
+
+GST_VULKAN_API
+GstMemory *     gst_vulkan_image_memory_alloc_with_image_info2
+                                                       (GstVulkanDevice * device,
+                                                        VkImageCreateInfo * image_info,
+                                                        VkMemoryPropertyFlags mem_prop_flags,
+                                                        VkExternalSemaphoreHandleTypeFlags ext_sem_handle_types);
 
 GST_VULKAN_API
 GstMemory *     gst_vulkan_image_memory_alloc           (GstVulkanDevice * device,
@@ -205,6 +240,14 @@ GstMemory *     gst_vulkan_image_memory_wrapped         (GstVulkanDevice * devic
                                                          GDestroyNotify notify);
 
 GST_VULKAN_API
+GstMemory *     gst_vulkan_image_memory_wrapped_with_image_info
+                                                        (GstVulkanDevice * device,
+                                                         VkImage image,
+                                                         const VkImageCreateInfo * image_info,
+                                                         gpointer user_data,
+                                                         GDestroyNotify notify);
+
+GST_VULKAN_API
 guint32         gst_vulkan_image_memory_get_width       (GstVulkanImageMemory * image);
 GST_VULKAN_API
 guint32         gst_vulkan_image_memory_get_height      (GstVulkanImageMemory * image);
@@ -216,7 +259,18 @@ GstVulkanImageView *gst_vulkan_image_memory_find_view   (GstVulkanImageMemory * 
 GST_VULKAN_API
 void            gst_vulkan_image_memory_add_view        (GstVulkanImageMemory * image,
                                                          GstVulkanImageView * view);
+GST_VULKAN_API
+void            gst_vulkan_image_memory_lock            (GstVulkanImageMemory * image);
+GST_VULKAN_API
+void            gst_vulkan_image_memory_unlock          (GstVulkanImageMemory * image);
+GST_VULKAN_API
+void            gst_vulkan_image_memory_peek_barrier_unlocked(GstVulkanImageMemory * image,
+                                                         GstVulkanBarrierImageInfo * info);
 
+GST_VULKAN_API
+gboolean        gst_vulkan_image_memory_compare_exchange_barrier_unlocked (GstVulkanImageMemory * image,
+                                                                  GstVulkanBarrierImageInfo * old_info,
+                                                                  GstVulkanBarrierImageInfo * new_info);
 
 G_END_DECLS
 

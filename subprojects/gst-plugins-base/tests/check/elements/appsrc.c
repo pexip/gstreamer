@@ -48,7 +48,6 @@ setup_appsrc (void)
   GstElement *appsrc;
 
   GST_DEBUG ("setup_appsrc");
-  g_mutex_init (&expected_mutex);
   appsrc = gst_check_setup_element ("appsrc");
   mysinkpad = gst_check_setup_sink_pad (appsrc, &sinktemplate);
 
@@ -65,7 +64,6 @@ cleanup_appsrc (GstElement * appsrc)
   gst_check_drop_buffers ();
   gst_check_teardown_sink_pad (appsrc);
   gst_check_teardown_element (appsrc);
-  g_mutex_clear (&expected_mutex);
 }
 
 /*
@@ -430,17 +428,36 @@ GST_END_TEST;
  * caps event into it's queue and then push it downstream when create() is
  * called. */
 
+typedef struct
+{
+  GMutex lock;
+  GCond cond;
+  gboolean caps_seen;
+} CapsEventWait;
+
 static GstPadProbeReturn
 caps_event_probe_cb (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
 {
-  GMainLoop *loop = user_data;
+  CapsEventWait *wait = user_data;
 
   if (GST_EVENT_TYPE (info->data) == GST_EVENT_CAPS) {
-    g_main_loop_quit (loop);
+    g_mutex_lock (&wait->lock);
+    wait->caps_seen = TRUE;
+    g_cond_signal (&wait->cond);
+    g_mutex_unlock (&wait->lock);
     return GST_PAD_PROBE_OK;
   }
 
   return GST_PAD_PROBE_PASS;
+}
+
+static void
+wait_for_caps_event (CapsEventWait * wait)
+{
+  g_mutex_lock (&wait->lock);
+  while (!wait->caps_seen)
+    g_cond_wait (&wait->cond, &wait->lock);
+  g_mutex_unlock (&wait->lock);
 }
 
 GST_START_TEST (test_appsrc_blocked_on_caps)
@@ -449,9 +466,10 @@ GST_START_TEST (test_appsrc_blocked_on_caps)
   GstPad *pad = NULL;
   GstCaps *caps = NULL;
   GError *error = NULL;
-  GMainLoop *loop;
+  CapsEventWait wait = { 0, };
 
-  loop = g_main_loop_new (NULL, FALSE);
+  g_mutex_init (&wait.lock);
+  g_cond_init (&wait.cond);
 
   pipeline = gst_parse_launch ("appsrc is-live=1 name=app ! fakesink", &error);
   g_assert_no_error (error);
@@ -461,7 +479,7 @@ GST_START_TEST (test_appsrc_blocked_on_caps)
 
   gst_pad_add_probe (pad,
       GST_PAD_PROBE_TYPE_BLOCK | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
-      caps_event_probe_cb, loop, NULL);
+      caps_event_probe_cb, &wait, NULL);
   gst_object_unref (app);
   gst_object_unref (pad);
 
@@ -471,7 +489,7 @@ GST_START_TEST (test_appsrc_blocked_on_caps)
   gst_app_src_set_caps (GST_APP_SRC (app), caps);
   gst_caps_unref (caps);
 
-  g_main_loop_run (loop);
+  wait_for_caps_event (&wait);
 
 #if 0
   /* This would work around the issue by deblocking the source on older
@@ -483,10 +501,77 @@ GST_START_TEST (test_appsrc_blocked_on_caps)
    * lock use to remains held and prevented the state change from happening. */
   gst_element_set_state (pipeline, GST_STATE_NULL);
   gst_object_unref (pipeline);
-  g_main_loop_unref (loop);
+  g_cond_clear (&wait.cond);
+  g_mutex_clear (&wait.lock);
 }
 
 GST_END_TEST;
+
+/* Test that sending EOS to a blocked appsrc
+ * simply enqueues the event without hanging,
+ * and that subsequent push attempts return FLOW_EOS,
+ * and that unblocking eventually sends the EOS */
+GST_START_TEST (test_appsrc_blocked_eos)
+{
+  GstElement *pipeline = NULL, *app = NULL;
+  GstPad *pad = NULL;
+  GstCaps *caps = NULL;
+  GError *error = NULL;
+  CapsEventWait wait = { 0, };
+
+  g_mutex_init (&wait.lock);
+  g_cond_init (&wait.cond);
+
+  pipeline =
+      gst_parse_launch ("appsrc is-live=1 max-buffers=1 name=app ! fakesink",
+      &error);
+  g_assert_no_error (error);
+
+  app = gst_bin_get_by_name (GST_BIN (pipeline), "app");
+  pad = gst_element_get_static_pad (app, "src");
+
+  guint block_id = gst_pad_add_probe (pad,
+      GST_PAD_PROBE_TYPE_BLOCK | GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+      caps_event_probe_cb, &wait, NULL);
+
+  gst_element_set_state (pipeline, GST_STATE_PLAYING);
+
+  caps = gst_caps_from_string ("application/x-test");
+  gst_app_src_set_caps (GST_APP_SRC (app), caps);
+  gst_caps_unref (caps);
+
+  wait_for_caps_event (&wait);
+
+  /* appsrc is now blocked - sending EOS should not hang */
+  GstEvent *eos = gst_event_new_eos ();
+  gst_element_send_event (GST_ELEMENT (pipeline), eos);
+
+  /* Pushing a buffer now must return FLOW_EOS */
+  GstBuffer *buf = gst_buffer_new ();
+  GstFlowReturn flow = gst_app_src_push_buffer (GST_APP_SRC (app), buf);
+  fail_unless (flow == GST_FLOW_EOS);
+
+  /* Now unblock and check EOS arrives */
+  gst_pad_remove_probe (pad, block_id);
+
+  GstMessage *msg = gst_bus_timed_pop_filtered (GST_ELEMENT_BUS (pipeline), -1,
+      GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
+  fail_unless (msg);
+  fail_unless (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_EOS);
+  gst_message_unref (msg);
+
+  /* Clean up */
+  gst_object_unref (app);
+  gst_object_unref (pad);
+
+  gst_element_set_state (pipeline, GST_STATE_NULL);
+  gst_object_unref (pipeline);
+  g_cond_clear (&wait.cond);
+  g_mutex_clear (&wait.lock);
+}
+
+GST_END_TEST;
+
 
 static guint expect_offset;
 static gboolean chainlist_called;
@@ -762,6 +847,7 @@ GST_START_TEST (test_appsrc_period_with_custom_segment)
   GList *expected = NULL;
   SegmentTestData test_data;
 
+  g_mutex_init (&expected_mutex);
   g_mutex_init (&test_data.lock);
   g_cond_init (&test_data.cond);
   test_data.last_buf_count = 0;
@@ -928,6 +1014,7 @@ GST_START_TEST (test_appsrc_period_with_custom_segment)
 
   g_mutex_clear (&test_data.lock);
   g_cond_clear (&test_data.cond);
+  g_mutex_clear (&expected_mutex);
 }
 
 GST_END_TEST;
@@ -947,6 +1034,8 @@ GST_START_TEST (test_appsrc_custom_segment_twice)
   GList *expected = NULL;
   GstSegment segment;
   GstBuffer *buffer;
+
+  g_mutex_init (&expected_mutex);
 
   for (tc = 0; tc < 4; tc++) {
     /* Case 0: Push segment1 without buffer,
@@ -1087,6 +1176,8 @@ GST_START_TEST (test_appsrc_custom_segment_twice)
       g_mutex_unlock (&expected_mutex);
     }
   }
+
+  g_mutex_clear (&expected_mutex);
 }
 
 GST_END_TEST;
@@ -1492,6 +1583,145 @@ GST_START_TEST (test_appsrc_send_custom_event)
 
 GST_END_TEST;
 
+GST_START_TEST (test_appsrc_sticky_events_kept_on_flush)
+{
+  GstHarness *h;
+  GstAppSrc *src;
+  GstCaps *caps;
+  GstEvent *event;
+  gboolean got_sticky = FALSE;
+
+  h = gst_harness_new ("appsrc");
+  src = GST_APP_SRC (h->element);
+  gst_harness_play (h);
+
+  /* Without caps, the events wait while appsrc goes EOS, then flush */
+  fail_unless (gst_element_send_event (h->element,
+          gst_event_new_custom (GST_EVENT_CUSTOM_DOWNSTREAM_STICKY,
+              gst_structure_new_empty ("sticky"))));
+  fail_unless (gst_element_send_event (h->element,
+          gst_event_new_stream_group_done (1)));
+  fail_unless (gst_element_send_event (h->element,
+          gst_event_new_custom (GST_EVENT_CUSTOM_DOWNSTREAM,
+              gst_structure_new_empty ("not-sticky"))));
+  fail_unless_equals_int (gst_app_src_end_of_stream (src), GST_FLOW_OK);
+  while ((event = gst_harness_pull_event (h))) {
+    gboolean eos = GST_EVENT_TYPE (event) == GST_EVENT_EOS;
+
+    gst_event_unref (event);
+    if (eos)
+      break;
+  }
+  fail_unless (gst_element_send_event (h->element,
+          gst_event_new_flush_start ()));
+  fail_unless (gst_element_send_event (h->element,
+          gst_event_new_flush_stop (TRUE)));
+
+  caps = gst_caps_new_empty_simple ("foo/bar");
+  gst_app_src_set_caps (src, caps);
+  gst_caps_unref (caps);
+  fail_unless_equals_int (gst_app_src_push_buffer (src,
+          gst_buffer_new_and_alloc (1)), GST_FLOW_OK);
+  gst_buffer_unref (gst_harness_pull (h));
+
+  /* Nothing sends the sticky event again, it must be kept */
+  while ((event = gst_harness_try_pull_event (h))) {
+    if (gst_event_has_name (event, "sticky"))
+      got_sticky = TRUE;
+    fail_if (gst_event_has_name (event, "not-sticky"));
+    fail_if (GST_EVENT_TYPE (event) == GST_EVENT_STREAM_GROUP_DONE);
+    gst_event_unref (event);
+  }
+  fail_unless (got_sticky);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+static GMutex buffer_blocked_mutex;
+static GCond buffer_blocked_cond;
+static gboolean buffer_blocked;
+
+static GstPadProbeReturn
+buffer_blocked_probe (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
+{
+  g_mutex_lock (&buffer_blocked_mutex);
+  buffer_blocked = TRUE;
+  g_cond_signal (&buffer_blocked_cond);
+  g_mutex_unlock (&buffer_blocked_mutex);
+
+  return GST_PAD_PROBE_OK;
+}
+
+GST_START_TEST (test_appsrc_queued_sticky_events_kept_on_flush)
+{
+  GstHarness *h;
+  GstAppSrc *src;
+  GstPad *srcpad;
+  GstCaps *caps, *current;
+  GstEvent *event;
+  gboolean flushed = FALSE, got_sticky = FALSE;
+  gulong probe;
+
+  h = gst_harness_new ("appsrc");
+  src = GST_APP_SRC (h->element);
+  srcpad = gst_element_get_static_pad (h->element, "src");
+  gst_harness_play (h);
+
+  /* Block the streaming thread on a buffer, so the caps and sticky event
+   * stay queued, then flush */
+  buffer_blocked = FALSE;
+  probe = gst_pad_add_probe (srcpad,
+      GST_PAD_PROBE_TYPE_BLOCK | GST_PAD_PROBE_TYPE_BUFFER,
+      buffer_blocked_probe, NULL, NULL);
+  caps = gst_caps_new_empty_simple ("foo/first");
+  gst_app_src_set_caps (src, caps);
+  gst_caps_unref (caps);
+  fail_unless_equals_int (gst_app_src_push_buffer (src,
+          gst_buffer_new_and_alloc (1)), GST_FLOW_OK);
+  g_mutex_lock (&buffer_blocked_mutex);
+  while (!buffer_blocked)
+    g_cond_wait (&buffer_blocked_cond, &buffer_blocked_mutex);
+  g_mutex_unlock (&buffer_blocked_mutex);
+
+  caps = gst_caps_new_empty_simple ("foo/second");
+  gst_app_src_set_caps (src, caps);
+  fail_unless (gst_element_send_event (h->element,
+          gst_event_new_custom (GST_EVENT_CUSTOM_DOWNSTREAM_STICKY,
+              gst_structure_new_empty ("sticky"))));
+  fail_unless (gst_element_send_event (h->element,
+          gst_event_new_flush_start ()));
+  gst_pad_remove_probe (srcpad, probe);
+  fail_unless (gst_element_send_event (h->element,
+          gst_event_new_flush_stop (TRUE)));
+
+  fail_unless_equals_int (gst_app_src_push_buffer (src,
+          gst_buffer_new_and_alloc (1)), GST_FLOW_OK);
+  gst_buffer_unref (gst_harness_pull (h));
+
+  /* The sticky event is kept, and goes after the new caps */
+  while ((event = gst_harness_try_pull_event (h))) {
+    if (GST_EVENT_TYPE (event) == GST_EVENT_FLUSH_STOP)
+      flushed = TRUE;
+    if (flushed && GST_EVENT_TYPE (event) == GST_EVENT_CAPS)
+      fail_if (got_sticky);
+    if (gst_event_has_name (event, "sticky"))
+      got_sticky = TRUE;
+    gst_event_unref (event);
+  }
+  fail_unless (got_sticky);
+  current = gst_pad_get_current_caps (h->sinkpad);
+  fail_unless (gst_caps_is_equal (current, caps));
+  gst_caps_unref (current);
+  gst_caps_unref (caps);
+
+  gst_object_unref (srcpad);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 enum ExpectedObj
 {
   EXPECTED_STREAM_START,
@@ -1691,6 +1921,7 @@ appsrc_suite (void)
   tcase_add_test (tc_chain, test_appsrc_set_caps_twice);
   tcase_add_test (tc_chain, test_appsrc_caps_in_push_modes);
   tcase_add_test (tc_chain, test_appsrc_blocked_on_caps);
+  tcase_add_test (tc_chain, test_appsrc_blocked_eos);
   tcase_add_test (tc_chain, test_appsrc_push_buffer_list);
   tcase_add_test (tc_chain, test_appsrc_period_with_custom_segment);
   tcase_add_test (tc_chain, test_appsrc_custom_segment_twice);
@@ -1699,6 +1930,8 @@ appsrc_suite (void)
   tcase_add_test (tc_chain, test_appsrc_send_event_before_buffer);
   tcase_add_test (tc_chain, test_appsrc_send_event_before_sample);
   tcase_add_test (tc_chain, test_appsrc_send_event_between_caps_buffer);
+  tcase_add_test (tc_chain, test_appsrc_sticky_events_kept_on_flush);
+  tcase_add_test (tc_chain, test_appsrc_queued_sticky_events_kept_on_flush);
 
   if (RUNNING_ON_VALGRIND)
     tcase_add_loop_test (tc_chain, test_appsrc_block_deadlock, 0, 5);

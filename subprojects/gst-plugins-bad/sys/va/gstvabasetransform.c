@@ -32,8 +32,12 @@
 #include "gstvacaps.h"
 #include "gstvapluginutils.h"
 
+GST_DEBUG_CATEGORY_STATIC (gst_va_base_transform_debug);
+#ifndef GST_DISABLE_GST_DEBUG
 #define GST_CAT_DEFAULT gst_va_base_transform_debug
-GST_DEBUG_CATEGORY_STATIC (GST_CAT_DEFAULT);
+#else
+#define GST_CAT_DEFAULT NULL
+#endif
 
 enum
 {
@@ -58,13 +62,13 @@ struct _GstVaBaseTransformPrivate
 
   GstBufferPool *other_pool;
 
-  GstCaps *sinkpad_caps;
   GstVideoInfo sinkpad_info;
   GstBufferPool *sinkpad_pool;
   guint uncropped_width;
   guint uncropped_height;
 
-  GstCaps *filter_caps;
+  GstCaps *sink_filter_caps;
+  GstCaps *src_filter_caps;
 };
 
 /**
@@ -78,8 +82,7 @@ struct _GstVaBaseTransformPrivate
 G_DEFINE_ABSTRACT_TYPE_WITH_CODE (GstVaBaseTransform, gst_va_base_transform,
     GST_TYPE_BASE_TRANSFORM, G_ADD_PRIVATE (GstVaBaseTransform)
     GST_DEBUG_CATEGORY_INIT (gst_va_base_transform_debug,
-        "vabasetransform", 0, "vabasetransform element");
-    );
+        "vabasetransform", 0, "vabasetransform element"););
 
 static void
 gst_va_base_transform_get_property (GObject * object, guint prop_id,
@@ -117,7 +120,8 @@ gst_va_base_transform_dispose (GObject * object)
   gst_clear_caps (&self->out_caps);
   gst_clear_caps (&self->in_caps);
 
-  gst_clear_caps (&self->priv->filter_caps);
+  gst_clear_caps (&self->priv->sink_filter_caps);
+  gst_clear_caps (&self->priv->src_filter_caps);
 
   gst_clear_object (&self->filter);
   gst_clear_object (&self->display);
@@ -126,8 +130,6 @@ gst_va_base_transform_dispose (GObject * object)
     gst_buffer_pool_set_active (self->priv->sinkpad_pool, FALSE);
     gst_clear_object (&self->priv->sinkpad_pool);
   }
-
-  gst_clear_caps (&self->priv->sinkpad_caps);
 
   G_OBJECT_CLASS (parent_class)->dispose (object);
 }
@@ -236,85 +238,20 @@ gst_va_base_transform_propose_allocation (GstBaseTransform * trans,
     GstQuery * decide_query, GstQuery * query)
 {
   GstVaBaseTransform *self = GST_VA_BASE_TRANSFORM (trans);
-  GstAllocator *allocator = NULL;
-  GstAllocationParams params = { 0, };
-  GstBufferPool *pool;
-  GstCaps *caps;
-  gboolean update_allocator = FALSE;
-  guint size, usage_hint;
+  gboolean ret;
 
-  gst_clear_caps (&self->priv->sinkpad_caps);
-
-  if (!GST_BASE_TRANSFORM_CLASS (parent_class)->propose_allocation (trans,
-          decide_query, query))
-    return FALSE;
+  ret =
+      GST_BASE_TRANSFORM_CLASS (parent_class)->propose_allocation (trans,
+      decide_query, query);
 
   /* passthrough, we're done */
   if (!decide_query)
-    return TRUE;
+    return ret;
 
-  if (gst_query_get_n_allocation_pools (query) > 0)
-    return TRUE;
-
-  gst_query_parse_allocation (query, &caps, NULL);
-  if (!caps)
-    return FALSE;
-
-  usage_hint = va_get_surface_usage_hint (self->display,
-      VAEntrypointVideoProc, GST_PAD_SINK, gst_video_is_dma_drm_caps (caps));
-
-  if (gst_query_get_n_allocation_params (query) > 0) {
-    gst_query_parse_nth_allocation_param (query, 0, &allocator, &params);
-    if (!GST_IS_VA_DMABUF_ALLOCATOR (allocator)
-        && !GST_IS_VA_ALLOCATOR (allocator))
-      gst_clear_object (&allocator);
-    update_allocator = TRUE;
-  } else {
-    gst_allocation_params_init (&params);
-  }
-
-  if (!allocator) {
-    if (!(allocator = gst_va_base_transform_allocator_from_caps (self, caps)))
-      return FALSE;
-  }
-
-  pool = gst_va_pool_new_with_config (caps, 1 + self->extra_min_buffers, 0,
-      usage_hint, GST_VA_FEATURE_AUTO, allocator, &params);
-  if (!pool) {
-    gst_object_unref (allocator);
-    goto config_failed;
-  }
-
-  if (update_allocator)
-    gst_query_set_nth_allocation_param (query, 0, allocator, &params);
-  else
-    gst_query_add_allocation_param (query, allocator, &params);
-
-  if (!gst_va_pool_get_buffer_size (pool, &size))
-    goto config_failed;
-
-  gst_query_add_allocation_pool (query, pool, size, 1 + self->extra_min_buffers,
-      0);
-
-  GST_DEBUG_OBJECT (self,
-      "proposing %" GST_PTR_FORMAT " with allocator %" GST_PTR_FORMAT,
-      pool, allocator);
-
-  gst_object_unref (allocator);
-  gst_object_unref (pool);
-
-  gst_query_add_allocation_meta (query, GST_VIDEO_META_API_TYPE, NULL);
-
-  self->priv->sinkpad_caps = gst_caps_ref (caps);
-
-  return TRUE;
-
-  /* ERRORS */
-config_failed:
-  {
-    GST_ERROR_OBJECT (self, "failed to set config");
-    return FALSE;
-  }
+  return gst_va_base_propose_allocation (GST_ELEMENT (self), GST_CAT_DEFAULT,
+      self->display, VAEntrypointVideoProc,
+      gst_va_filter_get_surface_formats (self->filter),
+      self->extra_min_buffers + 1, query);
 }
 
 /* configure the allocation query that was answered downstream, we can
@@ -397,8 +334,7 @@ gst_va_base_transform_decide_allocation (GstBaseTransform * trans,
   if (!pool)
     pool = gst_va_pool_new ();
 
-  usage_hint = va_get_surface_usage_hint (self->display,
-      VAEntrypointVideoProc, GST_PAD_SRC, gst_video_is_dma_drm_caps (outcaps));
+  usage_hint = va_get_surface_usage_hint (VAEntrypointVideoProc, GST_PAD_SRC);
 
   config = gst_buffer_pool_get_config (pool);
   gst_buffer_pool_config_set_allocator (config, allocator, &params);
@@ -488,13 +424,14 @@ gst_va_base_transform_generate_output (GstBaseTransform * trans,
     GstBuffer ** outbuf)
 {
   GstVaBaseTransform *self = GST_VA_BASE_TRANSFORM (trans);
+  GstBaseTransformClass *btrans_klass = GST_BASE_TRANSFORM_CLASS (parent_class);
   GstVideoFrame src_frame;
   GstVideoFrame dest_frame;
   GstBuffer *buffer = NULL;
   GstFlowReturn ret;
+  gboolean res;
 
-  ret = GST_BASE_TRANSFORM_CLASS (parent_class)->generate_output (trans,
-      outbuf);
+  ret = btrans_klass->generate_output (trans, outbuf);
 
   if (ret != GST_FLOW_OK || *outbuf == NULL)
     return ret;
@@ -534,7 +471,17 @@ gst_va_base_transform_generate_output (GstBaseTransform * trans,
   gst_video_frame_unmap (&src_frame);
   gst_video_frame_unmap (&dest_frame);
 
-  gst_buffer_replace (outbuf, buffer);
+  res = btrans_klass->copy_metadata (trans, *outbuf, buffer);
+  if (!res)
+    GST_WARNING_OBJECT (self, "failed to copy metadata");
+
+  res = gst_buffer_replace (outbuf, buffer);
+  if (!res) {
+    GST_ERROR_OBJECT (self, "couldn't replace output buffer");
+    gst_buffer_unref (buffer);
+    return GST_FLOW_ERROR;
+  }
+
   ret = GST_FLOW_OK;
 
 out:
@@ -556,7 +503,8 @@ gst_va_base_transform_change_state (GstElement * element,
               &self->display))
         goto open_failed;
       g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_DEVICE_PATH]);
-      gst_clear_caps (&self->priv->filter_caps);
+      gst_clear_caps (&self->priv->sink_filter_caps);
+      gst_clear_caps (&self->priv->src_filter_caps);
       gst_clear_object (&self->filter);
       self->filter = gst_va_filter_new (self->display);
       if (!gst_va_filter_open (self->filter))
@@ -575,7 +523,8 @@ gst_va_base_transform_change_state (GstElement * element,
       gst_va_filter_close (self->filter);
       break;
     case GST_STATE_CHANGE_READY_TO_NULL:
-      gst_clear_caps (&self->priv->filter_caps);
+      gst_clear_caps (&self->priv->sink_filter_caps);
+      gst_clear_caps (&self->priv->src_filter_caps);
       gst_clear_object (&self->filter);
       gst_clear_object (&self->display);
       g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_DEVICE_PATH]);
@@ -680,7 +629,7 @@ gst_va_base_transform_allocator_from_caps (GstVaBaseTransform * self,
 {
   GstAllocator *allocator = NULL;
 
-  if (gst_caps_is_dmabuf (caps)) {
+  if (gst_video_is_dma_drm_caps (caps)) {
     allocator = gst_va_dmabuf_allocator_new (self->display);
   } else {
     GArray *surface_formats = gst_va_filter_get_surface_formats (self->filter);
@@ -748,10 +697,7 @@ _get_sinkpad_pool (GstElement * element, gpointer data)
   if (self->priv->sinkpad_pool)
     return self->priv->sinkpad_pool;
 
-  if (self->priv->sinkpad_caps)
-    caps = gst_caps_copy (self->priv->sinkpad_caps);
-  else
-    caps = gst_caps_copy (self->in_caps);
+  caps = gst_caps_copy (self->in_caps);
 
   if (!gst_va_base_convert_caps_to_va (caps)) {
     GST_ERROR_OBJECT (self, "Invalid caps %" GST_PTR_FORMAT, caps);
@@ -769,8 +715,7 @@ _get_sinkpad_pool (GstElement * element, gpointer data)
     gst_caps_set_simple (caps, "height", G_TYPE_INT,
         self->priv->uncropped_height, NULL);
 
-  usage_hint = va_get_surface_usage_hint (self->display,
-      VAEntrypointVideoProc, GST_PAD_SINK, FALSE);
+  usage_hint = va_get_surface_usage_hint (VAEntrypointVideoProc, GST_PAD_SINK);
 
   allocator = gst_va_base_transform_allocator_from_caps (self, caps);
   g_assert (GST_IS_VA_ALLOCATOR (allocator));
@@ -879,13 +824,20 @@ bail:
 }
 
 GstCaps *
-gst_va_base_transform_get_filter_caps (GstVaBaseTransform * self)
+gst_va_base_transform_get_filter_caps (GstVaBaseTransform * self,
+    GstPadDirection direction)
 {
   GstCaps *ret = NULL;
+  GstCaps **filter_caps;
 
   g_return_val_if_fail (GST_IS_VA_BASE_TRANSFORM (self), NULL);
+  g_return_val_if_fail (direction == GST_PAD_SINK
+      || direction == GST_PAD_SRC, NULL);
 
-  gst_caps_replace (&ret, self->priv->filter_caps);
+  filter_caps = (direction == GST_PAD_SINK) ?
+      &self->priv->sink_filter_caps : &self->priv->src_filter_caps;
+
+  gst_caps_replace (&ret, *filter_caps);
 
   if (ret) {
     /* Release the extra reference. */
@@ -896,9 +848,9 @@ gst_va_base_transform_get_filter_caps (GstVaBaseTransform * self)
   if (!self->filter)
     return NULL;
 
-  ret = gst_va_filter_get_caps (self->filter);
+  ret = gst_va_filter_get_caps (self->filter, direction);
   /* We do not cmp and assign here, just use our new value. */
-  gst_caps_replace (&self->priv->filter_caps, ret);
+  gst_caps_replace (filter_caps, ret);
   /* Release the extra got reference. */
   gst_caps_unref (ret);
   return ret;

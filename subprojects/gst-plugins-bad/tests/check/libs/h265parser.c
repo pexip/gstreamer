@@ -113,6 +113,13 @@ static guint8 h265_sei_pic_timing[] = {
   0xff, 0xfe, 0x80
 };
 
+/* Same picture timing SEI, but the payload ends while the decoding unit loop
+ * is still running. The decoding unit arrays have been allocated by then. */
+static guint8 h265_sei_pic_timing_truncated[] = {
+  0x00, 0x00, 0x00, 0x01, 0x4e, 0x01, 0x01, 0x10, 0x04, 0x00, 0x00, 0x03, 0x00,
+  0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x08, 0xaf
+};
+
 /* hdr10plus dynamic metadata */
 static guint8 h265_sei_user_data_registered[] = {
   0x00, 0x00, 0x00, 0x01, 0x4e, 0x01, 0x04, 0x40, 0xb5, 0x00, 0x3c, 0x00, 0x01,
@@ -133,6 +140,17 @@ static guint8 h265_sei_user_data_unregistered[] = {
   0x80
 };
 
+/* Broken stream where payloadSize includes the emulation_prevention_three_byte
+ * in the UUID. */
+static guint8 h265_sei_user_data_unregistered_ebsp_size[] = {
+  0x00, 0x00, 0x00, 0x01, 0x4e, 0x01,
+  0x05, 0x18,
+  0x01, 0x00, 0x00, 0x03, 0x00, 0x02, 0x03, 0x04,
+  0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+  0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+  0x80
+};
+
 static guint8 h265_sei_time_code[] = {
   0x00, 0x00, 0x00, 0x01, 0x4e, 0x01, 0x88, 0x06, 0x60, 0x40, 0x00, 0x00, 0x03,
   0x00, 0x10, 0x80
@@ -146,6 +164,53 @@ static guint8 h265_sei_mdcv[] = {
 
 static guint8 h265_sei_cll[] = {
   0x00, 0x00, 0x00, 0x01, 0x4e, 0x01, 0x90, 0x04, 0x03, 0xe8, 0x01, 0x90, 0x80
+};
+
+static guint8 h265_sei_dsc_initialization[] = {
+  0x00, 0x00, 0x00, 0x01,
+  0x4e, 0x01,
+  0xDC,
+  0x13,
+
+  0x01,
+  0x00,
+  0xA8,
+
+  0x68, 0x74, 0x74, 0x70, 0x73, 0x3a, 0x2f, 0x2f,
+  0x6b, 0x65, 0x79, 0x2e, 0x63, 0x6f, 0x6d, 0x00,
+
+  0x80
+};
+
+static guint8 h265_sei_dsc_selection[] = {
+  0x00, 0x00, 0x00, 0x01,
+  0x4e, 0x01,
+  0xDD,
+  0x02,
+
+  0x01,
+  0x00,
+
+  0x80
+};
+
+static guint8 h265_sei_dsc_verification[] = {
+  0x00, 0x00, 0x00, 0x01,
+  0x50, 0x01,
+  0xDE,
+  0x26,
+
+  0x01,
+  0x00,
+  0x00, 0x03, 0x00, 0x1F,
+
+  0x6B, 0x86, 0xB2, 0x73, 0xFF, 0x34, 0xFC, 0xE1,
+  0x9D, 0x6B, 0x80, 0x4E, 0xFF, 0x5A, 0x3F, 0x57,
+  0x46, 0xAD, 0xA4, 0xEB, 0xE2, 0x4C, 0x8C, 0xE8,
+  0x81, 0x1A, 0xC7, 0xB7, 0x74, 0xFA, 0x73, 0xD9,
+  0xc0,
+
+  0x80,
 };
 
 GST_START_TEST (test_h265_parse_slice_eos_slice_eob)
@@ -197,6 +262,46 @@ GST_START_TEST (test_h265_parse_slice_eos_slice_eob)
 
 GST_END_TEST;
 
+GST_START_TEST (test_h265_sei_user_data_unregistered_ebsp_size)
+{
+  static const guint8 expected_uuid[] = {
+    0x01, 0x00, 0x00, 0x00, 0x02, 0x03, 0x04, 0x05,
+    0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d
+  };
+  static const guint8 expected_data[] = {
+    0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17
+  };
+  GstH265Parser *parser = gst_h265_parser_new ();
+  GstH265ParserResult res;
+  GstH265NalUnit nalu;
+  GArray *messages = NULL;
+  GstH265SEIMessage *sei;
+  GstH265UserDataUnregistered *user_data;
+
+  res = gst_h265_parser_identify_nalu_unchecked (parser,
+      h265_sei_user_data_unregistered_ebsp_size, 0,
+      G_N_ELEMENTS (h265_sei_user_data_unregistered_ebsp_size), &nalu);
+  assert_equals_int (res, GST_H265_PARSER_OK);
+
+  res = gst_h265_parser_parse_sei (parser, &nalu, &messages);
+  assert_equals_int (res, GST_H265_PARSER_OK);
+  assert_equals_int (messages->len, 1);
+
+  sei = &g_array_index (messages, GstH265SEIMessage, 0);
+  assert_equals_int (sei->payloadType, GST_H265_SEI_USER_DATA_UNREGISTERED);
+  user_data = &sei->payload.user_data_unregistered;
+  fail_unless (memcmp (user_data->uuid, expected_uuid,
+          sizeof (expected_uuid)) == 0);
+  assert_equals_int (user_data->size, sizeof (expected_data));
+  fail_unless (memcmp (user_data->data, expected_data,
+          sizeof (expected_data)) == 0);
+
+  g_array_unref (messages);
+  gst_h265_parser_free (parser);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_h265_parse_pic_timing)
 {
   GstH265NalUnit nalu;
@@ -243,6 +348,71 @@ GST_START_TEST (test_h265_parse_pic_timing)
   }
   g_array_free (messages, TRUE);
   gst_h265_parser_free (parser);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_h265_parse_pic_timing_truncated)
+{
+  GstH265NalUnit nalu;
+  GstH265Parser *parser = gst_h265_parser_new ();
+  const guint8 *buf = h265_sps;
+  guint buf_size = sizeof (h265_sps);
+  GArray *messages;
+  GstH265SPS sps;
+
+  assert_equals_int (gst_h265_parser_identify_nalu (parser, buf, 0, buf_size,
+          &nalu), GST_H265_PARSER_NO_NAL_END);
+  assert_equals_int (gst_h265_parser_parse_sps (parser, &nalu, &sps, TRUE),
+      GST_H265_PARSER_OK);
+
+  buf = h265_sei_pic_timing_truncated;
+  buf_size = sizeof (h265_sei_pic_timing_truncated);
+
+  assert_equals_int (gst_h265_parser_identify_nalu (parser, buf, 0, buf_size,
+          &nalu), GST_H265_PARSER_NO_NAL_END);
+  assert_equals_int (nalu.type, GST_H265_NAL_PREFIX_SEI);
+
+  /* The message must be rejected, and the arrays allocated for its decoding
+   * units must not be leaked. */
+  assert_equals_int (gst_h265_parser_parse_sei (parser, &nalu, &messages),
+      GST_H265_PARSER_ERROR);
+  assert_equals_int (messages->len, 0);
+
+  g_array_free (messages, TRUE);
+  gst_h265_parser_free (parser);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_h265_sei_free_pic_timing_single_du)
+{
+  GstH265SEIMessage sei = { 0, };
+  GstH265SEIMessage copy = { 0, };
+
+  /* A single decoding unit still gets arrays allocated by the parser. */
+  sei.payloadType = GST_H265_SEI_PIC_TIMING;
+  sei.payload.pic_timing.num_decoding_units_minus1 = 0;
+  sei.payload.pic_timing.num_nalus_in_du_minus1 = g_new0 (guint32, 1);
+  sei.payload.pic_timing.du_cpb_removal_delay_increment_minus1 =
+      g_new0 (guint8, 1);
+
+  /* The copy must own its own arrays, not alias the source ones. */
+  fail_unless (gst_h265_sei_copy (&copy, &sei));
+  fail_unless (copy.payload.pic_timing.num_nalus_in_du_minus1 != NULL);
+  fail_unless (copy.payload.pic_timing.num_nalus_in_du_minus1 !=
+      sei.payload.pic_timing.num_nalus_in_du_minus1);
+  fail_unless (copy.payload.pic_timing.du_cpb_removal_delay_increment_minus1 !=
+      NULL);
+  fail_unless (copy.payload.pic_timing.du_cpb_removal_delay_increment_minus1 !=
+      sei.payload.pic_timing.du_cpb_removal_delay_increment_minus1);
+
+  gst_h265_sei_free (&copy);
+  gst_h265_sei_free (&sei);
+
+  fail_unless (sei.payload.pic_timing.num_nalus_in_du_minus1 == NULL);
+  fail_unless (sei.payload.pic_timing.du_cpb_removal_delay_increment_minus1 ==
+      NULL);
 }
 
 GST_END_TEST;
@@ -896,8 +1066,8 @@ GST_START_TEST (test_h265_nal_type_classification)
         test_vector[i].is_rasl);
   }
 
-  for (i = RESERVED_NON_IRAP_NAL_TYPE_MIN;
-      i <= UNSPECIFIED_NON_VCL_NAL_TYPE_MAX; i++) {
+  for (i = GST_H265_RESERVED_NON_IRAP_NAL_TYPE_MIN;
+      i <= GST_H265_UNSPECIFIED_NON_VCL_NAL_TYPE_MAX; i++) {
     assert_equals_int (GST_H265_IS_NAL_TYPE_IDR (i), FALSE);
     assert_equals_int (GST_H265_IS_NAL_TYPE_IRAP (i), FALSE);
     assert_equals_int (GST_H265_IS_NAL_TYPE_BLA (i), FALSE);
@@ -955,6 +1125,159 @@ GST_START_TEST (test_h265_sei_registered_user_data)
 
   other_user_data = &other_sei.payload.registered_user_data;
   fail_if (memcmp (user_data->data, other_user_data->data, user_data->size));
+
+  g_array_unref (messages);
+  gst_h265_sei_free (&other_sei);
+  gst_h265_parser_free (parser);
+}
+
+GST_END_TEST;
+
+static gboolean
+check_sei_dsc_initialization (const GstH274DigitallySignedContentInitialization
+    * a, const GstH274DigitallySignedContentInitialization * b);
+
+static gboolean
+check_sei_dsc_selection (const GstH274DigitallySignedContentSelection * a,
+    const GstH274DigitallySignedContentSelection * b);
+
+static gboolean
+check_sei_dsc_verification (const GstH274DigitallySignedContentVerification * a,
+    const GstH274DigitallySignedContentVerification * b);
+
+GST_START_TEST (test_h265_sei_dsc_initialization)
+{
+  GstH265ParserResult res;
+  GstH265NalUnit nalu;
+  GArray *messages = NULL;
+  GstH265SEIMessage *sei;
+  GstH265SEIMessage other_sei;
+  GstH274DigitallySignedContentInitialization *dsc_init;
+  GstH274DigitallySignedContentInitialization *other_dsc_init;
+  GstH265Parser *parser = gst_h265_parser_new ();
+
+  res = gst_h265_parser_identify_nalu_unchecked (parser,
+      h265_sei_dsc_initialization, 0,
+      G_N_ELEMENTS (h265_sei_dsc_initialization), &nalu);
+  assert_equals_int (res, GST_H265_PARSER_OK);
+  assert_equals_int (nalu.type, GST_H265_NAL_PREFIX_SEI);
+
+  res = gst_h265_parser_parse_sei (parser, &nalu, &messages);
+  assert_equals_int (res, GST_H265_PARSER_OK);
+  fail_unless (messages != NULL);
+  assert_equals_int (messages->len, 1);
+
+  sei = &g_array_index (messages, GstH265SEIMessage, 0);
+  assert_equals_int (sei->payloadType,
+      GST_H265_SEI_DIGITALLY_SIGNED_CONTENT_INITIALIZATION);
+
+  dsc_init = &sei->payload.dsc_initialization;
+  assert_equals_int (dsc_init->id, 1);
+  assert_equals_int (dsc_init->hash_method_type, 0);
+  assert_equals_int (dsc_init->num_verification_substreams, 1);
+  fail_unless (dsc_init->key_source_uri != NULL);
+  fail_unless (strcmp ((const char *) dsc_init->key_source_uri,
+          "https://key.com") == 0);
+
+  memset (&other_sei, 0, sizeof (GstH265SEIMessage));
+  fail_unless (gst_h265_sei_copy (&other_sei, sei));
+  assert_equals_int (other_sei.payloadType,
+      GST_H265_SEI_DIGITALLY_SIGNED_CONTENT_INITIALIZATION);
+
+  other_dsc_init = &other_sei.payload.dsc_initialization;
+  fail_unless (check_sei_dsc_initialization (dsc_init, other_dsc_init));
+
+  g_array_unref (messages);
+  gst_h265_sei_free (&other_sei);
+  gst_h265_parser_free (parser);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_h265_sei_dsc_selection)
+{
+  GstH265ParserResult res;
+  GstH265NalUnit nalu;
+  GArray *messages = NULL;
+  GstH265SEIMessage *sei;
+  GstH265SEIMessage other_sei;
+  GstH274DigitallySignedContentSelection *dsc_sel;
+  GstH274DigitallySignedContentSelection *other_dsc_sel;
+  GstH265Parser *parser = gst_h265_parser_new ();
+
+  res = gst_h265_parser_identify_nalu_unchecked (parser,
+      h265_sei_dsc_selection, 0, G_N_ELEMENTS (h265_sei_dsc_selection), &nalu);
+  assert_equals_int (res, GST_H265_PARSER_OK);
+  assert_equals_int (nalu.type, GST_H265_NAL_PREFIX_SEI);
+
+  res = gst_h265_parser_parse_sei (parser, &nalu, &messages);
+  assert_equals_int (res, GST_H265_PARSER_OK);
+  fail_unless (messages != NULL);
+  assert_equals_int (messages->len, 1);
+
+  sei = &g_array_index (messages, GstH265SEIMessage, 0);
+  assert_equals_int (sei->payloadType,
+      GST_H265_SEI_DIGITALLY_SIGNED_CONTENT_SELECTION);
+
+  dsc_sel = &sei->payload.dsc_selection;
+  assert_equals_int (dsc_sel->id, 1);
+  assert_equals_int (dsc_sel->verification_substream_id, 0);
+
+  memset (&other_sei, 0, sizeof (GstH265SEIMessage));
+  fail_unless (gst_h265_sei_copy (&other_sei, sei));
+  assert_equals_int (other_sei.payloadType,
+      GST_H265_SEI_DIGITALLY_SIGNED_CONTENT_SELECTION);
+
+  other_dsc_sel = &other_sei.payload.dsc_selection;
+  fail_unless (check_sei_dsc_selection (dsc_sel, other_dsc_sel));
+
+  g_array_unref (messages);
+  gst_h265_sei_free (&other_sei);
+  gst_h265_parser_free (parser);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_h265_sei_dsc_verification)
+{
+  GstH265ParserResult res;
+  GstH265NalUnit nalu;
+  GArray *messages = NULL;
+  GstH265SEIMessage *sei;
+  GstH265SEIMessage other_sei;
+  GstH274DigitallySignedContentVerification *dsc_ver;
+  GstH274DigitallySignedContentVerification *other_dsc_ver;
+  GstH265Parser *parser = gst_h265_parser_new ();
+
+  res = gst_h265_parser_identify_nalu_unchecked (parser,
+      h265_sei_dsc_verification, 0, G_N_ELEMENTS (h265_sei_dsc_verification),
+      &nalu);
+  assert_equals_int (res, GST_H265_PARSER_OK);
+  assert_equals_int (nalu.type, GST_H265_NAL_SUFFIX_SEI);
+
+  res = gst_h265_parser_parse_sei (parser, &nalu, &messages);
+  assert_equals_int (res, GST_H265_PARSER_OK);
+  fail_unless (messages != NULL);
+  assert_equals_int (messages->len, 1);
+
+  sei = &g_array_index (messages, GstH265SEIMessage, 0);
+  assert_equals_int (sei->payloadType,
+      GST_H265_SEI_DIGITALLY_SIGNED_CONTENT_VERIFICATION);
+
+  dsc_ver = &sei->payload.dsc_verification;
+  assert_equals_int (dsc_ver->id, 1);
+  assert_equals_int (dsc_ver->verification_substream_id, 0);
+  assert_equals_int (dsc_ver->signature_length_in_octets_minus1, 31);
+  fail_unless (dsc_ver->signature != NULL);
+  assert_equals_int (dsc_ver->signed_content_end_flag, 1);
+
+  memset (&other_sei, 0, sizeof (GstH265SEIMessage));
+  fail_unless (gst_h265_sei_copy (&other_sei, sei));
+  assert_equals_int (other_sei.payloadType,
+      GST_H265_SEI_DIGITALLY_SIGNED_CONTENT_VERIFICATION);
+
+  other_dsc_ver = &other_sei.payload.dsc_verification;
+  fail_unless (check_sei_dsc_verification (dsc_ver, other_dsc_ver));
 
   g_array_unref (messages);
   gst_h265_sei_free (&other_sei);
@@ -1072,6 +1395,90 @@ check_sei_cll (const GstH265ContentLightLevel * a,
 {
   return (a->max_content_light_level == b->max_content_light_level) &&
       (a->max_pic_average_light_level == b->max_pic_average_light_level);
+}
+
+static gboolean
+check_sei_dsc_initialization (const GstH274DigitallySignedContentInitialization
+    * a, const GstH274DigitallySignedContentInitialization * b)
+{
+  if (a->id != b->id)
+    return FALSE;
+  if (a->hash_method_type != b->hash_method_type)
+    return FALSE;
+  if (a->key_retrieval_mode_idc != b->key_retrieval_mode_idc)
+    return FALSE;
+  if (a->use_key_register_idx_flag != b->use_key_register_idx_flag)
+    return FALSE;
+  if (a->content_uuid_present_flag != b->content_uuid_present_flag)
+    return FALSE;
+  if (a->num_verification_substreams != b->num_verification_substreams)
+    return FALSE;
+  if (a->vss_implicit_association_mode_flag !=
+      b->vss_implicit_association_mode_flag)
+    return FALSE;
+  if (a->signed_content_start_flag != b->signed_content_start_flag)
+    return FALSE;
+  if (a->sei_signing_flag != b->sei_signing_flag)
+    return FALSE;
+
+  if (a->content_uuid_present_flag) {
+    if (memcmp (a->content_uuid, b->content_uuid, 16) != 0)
+      return FALSE;
+  }
+
+  if (a->ref_substream_flag_len != b->ref_substream_flag_len)
+    return FALSE;
+
+  if (a->ref_substream_flag_len > 0) {
+    if (!a->ref_substream_flag || !b->ref_substream_flag)
+      return FALSE;
+    if (memcmp (a->ref_substream_flag, b->ref_substream_flag,
+            a->ref_substream_flag_len) != 0)
+      return FALSE;
+  }
+
+  if ((a->key_source_uri != NULL) != (b->key_source_uri != NULL))
+    return FALSE;
+  if (a->key_source_uri && strcmp ((const char *) a->key_source_uri,
+          (const char *) b->key_source_uri) != 0)
+    return FALSE;
+
+  return TRUE;
+}
+
+static gboolean
+check_sei_dsc_selection (const GstH274DigitallySignedContentSelection * a,
+    const GstH274DigitallySignedContentSelection * b)
+{
+  return a->id == b->id &&
+      a->verification_substream_id == b->verification_substream_id;
+}
+
+static gboolean
+check_sei_dsc_verification (const GstH274DigitallySignedContentVerification * a,
+    const GstH274DigitallySignedContentVerification * b)
+{
+  if (a->id != b->id)
+    return FALSE;
+  if (a->verification_substream_id != b->verification_substream_id)
+    return FALSE;
+  if (a->signature_length_in_octets_minus1 !=
+      b->signature_length_in_octets_minus1)
+    return FALSE;
+
+  if (a->signature_length_in_octets_minus1 + 1 > 0) {
+    if (!a->signature || !b->signature)
+      return FALSE;
+    if (memcmp (a->signature, b->signature,
+            a->signature_length_in_octets_minus1 + 1) != 0)
+      return FALSE;
+  }
+
+  if (a->verification_substream_id == 0 &&
+      a->signed_content_end_flag != b->signed_content_end_flag)
+    return FALSE;
+
+  return TRUE;
 }
 
 GST_START_TEST (test_h265_create_sei)
@@ -1192,6 +1599,112 @@ GST_START_TEST (test_h265_create_sei)
     gst_h265_sei_free (&test_list[i].parsed_message);
 
   g_array_unref (msg_array);
+  gst_h265_parser_free (parser);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_h265_create_sei_dsc_verification_suffix)
+{
+  GstH265Parser *parser;
+  GstH265ParserResult parse_ret;
+  GstH265NalUnit nalu;
+  GArray *msg_array = NULL;
+  GstMemory *mem;
+  GstMapInfo info;
+
+  parser = gst_h265_parser_new ();
+
+  parse_ret = gst_h265_parser_identify_nalu_unchecked (parser,
+      h265_sei_dsc_verification, 0, G_N_ELEMENTS (h265_sei_dsc_verification),
+      &nalu);
+  assert_equals_int (parse_ret, GST_H265_PARSER_OK);
+  assert_equals_int (nalu.type, GST_H265_NAL_SUFFIX_SEI);
+
+  parse_ret = gst_h265_parser_parse_sei (parser, &nalu, &msg_array);
+  assert_equals_int (parse_ret, GST_H265_PARSER_OK);
+  fail_unless (msg_array != NULL);
+  assert_equals_int (msg_array->len, 1);
+
+  mem = gst_h265_create_sei_memory (nalu.layer_id, nalu.temporal_id_plus1,
+      4, msg_array);
+  fail_unless (mem != NULL);
+  fail_unless (gst_memory_map (mem, &info, GST_MAP_READ));
+  parse_ret = gst_h265_parser_identify_nalu_unchecked (parser,
+      info.data, 0, info.size, &nalu);
+  gst_memory_unmap (mem, &info);
+  gst_memory_unref (mem);
+  assert_equals_int (parse_ret, GST_H265_PARSER_OK);
+  assert_equals_int (nalu.type, GST_H265_NAL_SUFFIX_SEI);
+
+  mem = gst_h265_create_sei_memory_hevc (nalu.layer_id, nalu.temporal_id_plus1,
+      4, msg_array);
+  fail_unless (mem != NULL);
+  fail_unless (gst_memory_map (mem, &info, GST_MAP_READ));
+  parse_ret = gst_h265_parser_identify_nalu_hevc (parser,
+      info.data, 0, info.size, 4, &nalu);
+  gst_memory_unmap (mem, &info);
+  gst_memory_unref (mem);
+  assert_equals_int (parse_ret, GST_H265_PARSER_OK);
+  assert_equals_int (nalu.type, GST_H265_NAL_SUFFIX_SEI);
+
+  g_array_unref (msg_array);
+  gst_h265_parser_free (parser);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_h265_create_sei_mixed_prefix_suffix_fails)
+{
+  GstH265Parser *parser;
+  GstH265ParserResult parse_ret;
+  GstH265NalUnit nalu;
+  GArray *messages = NULL;
+  GArray *single = NULL;
+  GstH265SEIMessage sei_msg;
+  GstMemory *mem;
+
+  parser = gst_h265_parser_new ();
+  messages = g_array_new (FALSE, FALSE, sizeof (GstH265SEIMessage));
+
+  parse_ret = gst_h265_parser_identify_nalu_unchecked (parser,
+      h265_sei_dsc_initialization, 0,
+      G_N_ELEMENTS (h265_sei_dsc_initialization), &nalu);
+  assert_equals_int (parse_ret, GST_H265_PARSER_OK);
+  parse_ret = gst_h265_parser_parse_sei (parser, &nalu, &single);
+  assert_equals_int (parse_ret, GST_H265_PARSER_OK);
+  assert_equals_int (single->len, 1);
+  memset (&sei_msg, 0, sizeof (sei_msg));
+  fail_unless (gst_h265_sei_copy (&sei_msg,
+          &g_array_index (single, GstH265SEIMessage, 0)));
+  g_array_append_val (messages, sei_msg);
+  g_array_unref (single);
+
+  parse_ret = gst_h265_parser_identify_nalu_unchecked (parser,
+      h265_sei_dsc_verification, 0, G_N_ELEMENTS (h265_sei_dsc_verification),
+      &nalu);
+  assert_equals_int (parse_ret, GST_H265_PARSER_OK);
+  parse_ret = gst_h265_parser_parse_sei (parser, &nalu, &single);
+  assert_equals_int (parse_ret, GST_H265_PARSER_OK);
+  assert_equals_int (single->len, 1);
+  memset (&sei_msg, 0, sizeof (sei_msg));
+  fail_unless (gst_h265_sei_copy (&sei_msg,
+          &g_array_index (single, GstH265SEIMessage, 0)));
+  g_array_append_val (messages, sei_msg);
+  g_array_unref (single);
+
+  mem = gst_h265_create_sei_memory (0, 1, 4, messages);
+  fail_unless (mem == NULL);
+
+  mem = gst_h265_create_sei_memory_hevc (0, 1, 4, messages);
+  fail_unless (mem == NULL);
+
+  for (guint i = 0; i < messages->len; i++) {
+    GstH265SEIMessage *msg = &g_array_index (messages, GstH265SEIMessage, i);
+    gst_h265_sei_free (msg);
+  }
+
+  g_array_unref (messages);
   gst_h265_parser_free (parser);
 }
 
@@ -1492,6 +2005,157 @@ GST_START_TEST (test_h265_parse_partial_nal)
 
 GST_END_TEST;
 
+/* SPS with a conformance window cropping more than the whole picture.
+ * The conf_win offsets are unbounded ue() values; the resulting
+ * cropped width used to wrap around and be accepted as a negative
+ * gint. */
+static guint8 h265_sps_oversized_conformance_window[] = {
+  0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x80, 0x00, 0x00, 0x03,
+  0x00, 0x80, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0xa0, 0x20,
+  0x81, 0x06, 0x06, 0x5f, 0xff, 0xf0, 0x82
+};
+
+GST_START_TEST (test_h265_parse_sps_oversized_conformance_window)
+{
+  GstH265Parser *parser;
+  GstH265NalUnit nalu;
+  GstH265SPS sps;
+  GstH265ParserResult res;
+
+  parser = gst_h265_parser_new ();
+
+  res = gst_h265_parser_identify_nalu (parser,
+      h265_sps_oversized_conformance_window, 0,
+      sizeof (h265_sps_oversized_conformance_window), &nalu);
+  assert_equals_int (res, GST_H265_PARSER_NO_NAL_END);
+  assert_equals_int (nalu.type, GST_H265_NAL_SPS);
+
+  res = gst_h265_parser_parse_sps (parser, &nalu, &sps, TRUE);
+  assert_equals_int (res, GST_H265_PARSER_ERROR);
+
+  gst_h265_parser_free (parser);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_h265_reject_forbidden_nals)
+{
+  const guint8 annexb[] = { 0x00, 0x00, 0x01, 0xc6, 0x01, 0x80 };
+  const guint8 single[] = { 0x00, 0x00, 0x00, 0x02, 0xc6, 0x01 };
+  guint8 packet[] = {
+    0x00, 0x00, 0x00, 0x11,
+    0x46, 0x01,
+    0x00, 0x00, 0x01, 0xc6, 0x01,
+    0x00, 0x00, 0x01, 0x48, 0x01,
+    0x00, 0x00, 0x01, 0xc8, 0x01
+  };
+  GstH265Parser *parser = gst_h265_parser_new ();
+  GstH265NalUnit nalu = { 0, };
+  GArray *nalus = g_array_new (FALSE, FALSE, sizeof (GstH265NalUnit));
+  gsize consumed;
+
+  fail_unless_equals_int (gst_h265_parser_identify_nalu (parser,
+          annexb, 0, sizeof (annexb), &nalu), GST_H265_PARSER_BROKEN_DATA);
+  fail_unless_equals_int (gst_h265_parser_identify_nalu_hevc (parser,
+          single, 0, sizeof (single), 4, &nalu), GST_H265_PARSER_BROKEN_DATA);
+
+  /* Keep valid NALs before and after a forbidden chunk, including when
+   * the last chunk is forbidden. */
+  fail_unless_equals_int (gst_h265_parser_identify_and_split_nalu_hevc (parser,
+          packet, 0, sizeof (packet), 4, nalus, &consumed), GST_H265_PARSER_OK);
+  fail_unless_equals_int (consumed, sizeof (packet));
+  fail_unless_equals_int (nalus->len, 2);
+  fail_unless_equals_int (g_array_index (nalus, GstH265NalUnit, 0).type,
+      GST_H265_NAL_AUD);
+  fail_unless_equals_int (g_array_index (nalus, GstH265NalUnit, 1).type,
+      GST_H265_NAL_EOS);
+
+  /* An entirely forbidden packet must not produce any usable NALs. */
+  packet[4] |= 0x80;
+  packet[14] |= 0x80;
+  fail_unless_equals_int (gst_h265_parser_identify_and_split_nalu_hevc (parser,
+          packet, 0, sizeof (packet), 4, nalus, &consumed),
+      GST_H265_PARSER_BROKEN_DATA);
+  fail_unless_equals_int (consumed, sizeof (packet));
+  fail_unless_equals_int (nalus->len, 0);
+
+  g_array_unref (nalus);
+  gst_h265_parser_free (parser);
+}
+
+GST_END_TEST;
+
+/* Prefix SEI NAL unit holding @n_messages minimal messages of an unhandled
+ * payload type (0x7e, payloadSize 0), terminated by rbsp trailing bits. */
+static GByteArray *
+build_many_messages_sei (guint n_messages)
+{
+  GByteArray *data = g_byte_array_new ();
+  const guint8 header[] = { 0x00, 0x00, 0x00, 0x01, 0x4e, 0x01 };
+  const guint8 message[] = { 0x7e, 0x00 };
+  guint i;
+
+  g_byte_array_append (data, header, sizeof (header));
+  for (i = 0; i < n_messages; i++)
+    g_byte_array_append (data, message, sizeof (message));
+  g_byte_array_append (data, (const guint8 *) "\x80", 1);
+
+  return data;
+}
+
+GST_START_TEST (test_h265_sei_message_cap)
+{
+  GstH265Parser *parser = gst_h265_parser_new ();
+  GstH265NalUnit nalu;
+  GstH265ParserResult res;
+  GArray *messages = NULL;
+  GByteArray *data;
+  guint i;
+
+  /* Keep in sync with GST_H265_MAX_SEI_MESSAGES in gsth265parser.c. */
+  const guint cap = 1024;
+
+  /* More messages than the cap: parsing must stop with an error and leave
+   * the messages parsed so far in the array. */
+  data = build_many_messages_sei (cap + 1);
+
+  res = gst_h265_parser_identify_nalu_unchecked (parser, data->data, 0,
+      data->len, &nalu);
+  assert_equals_int (res, GST_H265_PARSER_OK);
+  assert_equals_int (nalu.type, GST_H265_NAL_PREFIX_SEI);
+
+  res = gst_h265_parser_parse_sei (parser, &nalu, &messages);
+  assert_equals_int (res, GST_H265_PARSER_ERROR);
+  fail_unless (messages != NULL);
+  assert_equals_int (messages->len, cap);
+
+  for (i = 0; i < messages->len; i++) {
+    GstH265SEIMessage *msg = &g_array_index (messages, GstH265SEIMessage, i);
+
+    assert_equals_int (msg->payloadType, 0x7e);
+  }
+
+  g_array_free (messages, TRUE);
+  g_byte_array_unref (data);
+
+  /* Exactly the cap still parses fine. */
+  data = build_many_messages_sei (cap);
+
+  res = gst_h265_parser_identify_nalu_unchecked (parser, data->data, 0,
+      data->len, &nalu);
+  assert_equals_int (res, GST_H265_PARSER_OK);
+
+  res = gst_h265_parser_parse_sei (parser, &nalu, &messages);
+  assert_equals_int (res, GST_H265_PARSER_OK);
+  assert_equals_int (messages->len, cap);
+
+  g_array_free (messages, TRUE);
+  g_byte_array_unref (data);
+  gst_h265_parser_free (parser);
+}
+
+GST_END_TEST;
+
 static Suite *
 h265parser_suite (void)
 {
@@ -1500,8 +2164,11 @@ h265parser_suite (void)
   TCase *tc_chain = tcase_create ("general");
 
   suite_add_tcase (s, tc_chain);
+  tcase_add_test (tc_chain, test_h265_reject_forbidden_nals);
   tcase_add_test (tc_chain, test_h265_parse_slice_eos_slice_eob);
   tcase_add_test (tc_chain, test_h265_parse_pic_timing);
+  tcase_add_test (tc_chain, test_h265_parse_pic_timing_truncated);
+  tcase_add_test (tc_chain, test_h265_sei_free_pic_timing_single_du);
   tcase_add_test (tc_chain, test_h265_parse_slice_6bytes);
   tcase_add_test (tc_chain, test_h265_parse_identify_nalu_hevc);
   tcase_add_test (tc_chain, test_h265_base_profiles);
@@ -1513,10 +2180,18 @@ h265parser_suite (void)
   tcase_add_test (tc_chain, test_h265_parse_scc);
   tcase_add_test (tc_chain, test_h265_nal_type_classification);
   tcase_add_test (tc_chain, test_h265_sei_registered_user_data);
+  tcase_add_test (tc_chain, test_h265_sei_user_data_unregistered_ebsp_size);
+  tcase_add_test (tc_chain, test_h265_sei_dsc_initialization);
+  tcase_add_test (tc_chain, test_h265_sei_dsc_selection);
+  tcase_add_test (tc_chain, test_h265_sei_dsc_verification);
+  tcase_add_test (tc_chain, test_h265_sei_message_cap);
   tcase_add_test (tc_chain, test_h265_create_sei);
+  tcase_add_test (tc_chain, test_h265_create_sei_dsc_verification_suffix);
+  tcase_add_test (tc_chain, test_h265_create_sei_mixed_prefix_suffix_fails);
   tcase_add_test (tc_chain, test_h265_split_hevc);
   tcase_add_test (tc_chain, test_h265_decoder_config_record);
   tcase_add_test (tc_chain, test_h265_parse_partial_nal);
+  tcase_add_test (tc_chain, test_h265_parse_sps_oversized_conformance_window);
 
   return s;
 }

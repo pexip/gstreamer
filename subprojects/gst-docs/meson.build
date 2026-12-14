@@ -1,5 +1,5 @@
 project('GStreamer manuals and tutorials', 'c',
-  version: '1.27.2.1',
+  version: '1.29.2.1',
   meson_version : '>= 1.4')
 
 hotdoc_p = find_program('hotdoc')
@@ -115,7 +115,6 @@ sitemap = custom_target(command: [
   '--lib-configs', libs_configs],
   input: 'sitemap.txt',
   output: 'sitemap.txt')
-deps += [sitemap]
 
 html_theme = 'https://github.com/hotdoc/hotdoc_lumen_theme/releases/download/0.16/hotdoc_lumen_theme-0.16.tar.xz?sha256=b7d7dde51285d1c90836c44ae298754e4cfa957e9a6d14ee5844b8a2cac04b5a'
 
@@ -136,6 +135,7 @@ gstreamer_doc = hotdoc.generate_doc('GStreamer',
     ],
     html_extra_theme: join_paths(meson.current_source_dir(), 'theme/extra'),
     dependencies: deps,
+    depends: sitemap,
     subprojects: hotdoc_subprojects,
     disable_incremental_build: true,
     gst_list_plugins_page: 'gst-index',
@@ -166,4 +166,16 @@ run_target('release',
   depends: [gstreamer_doc]
 )
 
-meson.add_dist_script('scripts/gen-changelog.py', meson.project_name(), '1.26.0', meson.project_version())
+install_local_cmd = [find_program('scripts/install-doc-local.py'),
+                     gstreamer_doc.full_path() / 'devhelp' / 'books' / 'GStreamer']
+run_target('install-local',
+  command: install_local_cmd,
+  depends: gstreamer_doc
+)
+
+meson.add_dist_script('scripts/gen-changelog.py', meson.project_name(), '1.28.0', meson.project_version())
+
+# dist common files from monorepo root
+if not meson.is_subproject()
+  meson.add_dist_script('scripts/dist-common-files.py', meson.project_version())
+endif

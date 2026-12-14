@@ -37,7 +37,6 @@
 #include "gst-validate-override-registry.h"
 #include "gst-validate-runner.h"
 #include "gst-validate-reporter.h"
-#include "gst-validate-mockdecryptor.h"
 
 GST_DEBUG_CATEGORY_STATIC (gst_validate_runner_debug);
 #undef GST_CAT_DEFAULT
@@ -449,6 +448,8 @@ gst_validate_runner_class_init (GstValidateRunnerClass * klass)
 static void
 gst_validate_runner_init (GstValidateRunner * runner)
 {
+  GstPluginFeature *feature;
+
   runner->priv = gst_validate_runner_get_instance_private (runner);
 
   g_mutex_init (&runner->priv->mutex);
@@ -463,8 +464,15 @@ gst_validate_runner_init (GstValidateRunner * runner)
   gst_tracing_register_hook (GST_TRACER (runner), "element-new",
       G_CALLBACK (do_element_new));
 
-  gst_element_register (NULL, GST_MOCKDECRYPTOR_NAME, GST_RANK_MARGINAL,
-      GST_TYPE_MOCKDECRYPTOR);
+  feature = gst_registry_find_feature (gst_registry_get (), "mockdecryptor",
+      GST_TYPE_ELEMENT_FACTORY);
+  if (feature) {
+    gst_plugin_feature_set_rank (feature, GST_RANK_MARGINAL);
+    gst_clear_object (&feature);
+  } else {
+    GST_WARNING_OBJECT (runner, "mockdecryptor element not found; "
+        "validating encrypted media will not be available");
+  }
 }
 
 /**
@@ -804,6 +812,11 @@ gst_validate_runner_get_reports (GstValidateRunner * runner)
   return ret;
 }
 
+/* In synthetic mode a single issue type can be detected on hundreds of
+ * reporters, flooding the report with "Detected on <...>" lines. Cap them and
+ * point at GST_VALIDATE_REPORTING_DETAILS=all to get the full listing. */
+#define MAX_SYNTHETIC_DETECTED_ON 5
+
 static GList *
 _do_report_synthesis (GstValidateRunner * runner)
 {
@@ -811,6 +824,11 @@ _do_report_synthesis (GstValidateRunner * runner)
   GList *reports, *tmp;
   gpointer key, value;
   GList *criticals = NULL;
+  gboolean show_all;
+  guint n_printed, n_suppressed;
+
+  show_all = gst_validate_runner_get_default_reporting_level (runner) ==
+      GST_VALIDATE_SHOW_ALL;
 
   /* Take the lock so the hash table won't be modified while we are iterating
    * over it */
@@ -825,26 +843,51 @@ _do_report_synthesis (GstValidateRunner * runner)
 
     report = (GstValidateReport *) (reports->data);
 
+    if (report->level == GST_VALIDATE_REPORT_LEVEL_CRITICAL) {
+      criticals = g_list_append (criticals, report);
+    }
+
+    if (!gst_validate_report_should_print (report))
+      continue;
+
     gst_validate_report_print_level (report);
     gst_validate_report_print_detected_on (report);
 
-    if (report->level == GST_VALIDATE_REPORT_LEVEL_CRITICAL) {
-      criticals = g_list_append (criticals, report);
-      gst_validate_report_print_details (report);
-    } else if (report->issue->flags & GST_VALIDATE_ISSUE_FLAGS_FULL_DETAILS)
-      gst_validate_report_print_details (report);
-
+    n_printed = 1;
+    n_suppressed = 0;
     for (tmp = g_list_next (reports); tmp; tmp = tmp->next) {
-      report = (GstValidateReport *) tmp->data;
-      gst_validate_report_print_detected_on (report);
+      gboolean full_details;
 
-      if ((report->level == GST_VALIDATE_REPORT_LEVEL_CRITICAL) ||
-          (report->issue->flags & GST_VALIDATE_ISSUE_FLAGS_FULL_DETAILS)) {
-        if (report->level == GST_VALIDATE_REPORT_LEVEL_CRITICAL)
-          criticals = g_list_append (criticals, report);
+      report = (GstValidateReport *) tmp->data;
+
+      full_details = (report->level == GST_VALIDATE_REPORT_LEVEL_CRITICAL) ||
+          (report->issue->flags & GST_VALIDATE_ISSUE_FLAGS_FULL_DETAILS);
+
+      if (report->level == GST_VALIDATE_REPORT_LEVEL_CRITICAL)
+        criticals = g_list_append (criticals, report);
+
+      /* Critical / full-details reports are always printed in full, they carry
+       * the information one actually needs to debug. */
+      if (full_details) {
+        gst_validate_report_print_detected_on (report);
         gst_validate_report_print_details (report);
+        continue;
       }
+
+      if (!show_all && n_printed >= MAX_SYNTHETIC_DETECTED_ON) {
+        n_suppressed++;
+        continue;
+      }
+
+      gst_validate_report_print_detected_on (report);
+      n_printed++;
     }
+
+    if (n_suppressed)
+      gst_validate_printf (NULL,
+          "%*s ... and %u more (set GST_VALIDATE_REPORTING_DETAILS=all to list them)\n",
+          12, "", n_suppressed);
+
     report = (GstValidateReport *) (reports->data);
     gst_validate_report_print_description (report);
     gst_validate_printf (NULL, "\n");

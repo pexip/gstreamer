@@ -116,9 +116,10 @@ gst_gl_color_convert_element_class_init (GstGLColorConvertElementClass * klass)
       &gst_gl_color_convert_element_sink_pad_template);
 
   gst_element_class_set_static_metadata (element_class,
-      "OpenGL color converter", "Filter/Converter/Video",
+      "OpenGL color converter", "Filter/Converter/Video/Colorspace",
       "Converts between color spaces using OpenGL shaders",
       "Matthew Waters <matthew@centricular.com>");
+  gst_element_class_mark_as_untrusted_aware (element_class);
 
   filter_class->gl_stop = gst_gl_color_convert_element_gl_stop;
   filter_class->gl_set_caps = gst_gl_color_convert_element_gl_set_caps;
@@ -151,7 +152,6 @@ static GstCaps *
 gst_gl_color_convert_element_transform_caps (GstBaseTransform * bt,
     GstPadDirection direction, GstCaps * caps, GstCaps * filter)
 {
-  GstGLColorConvertElement *convert = GST_GL_COLOR_CONVERT_ELEMENT (bt);
   GstGLBaseFilter *base_filter = GST_GL_BASE_FILTER (bt);
   GstGLContext *context;
   GstCaps *ret;
@@ -160,9 +160,6 @@ gst_gl_color_convert_element_transform_caps (GstBaseTransform * bt,
     return gst_caps_new_empty ();
 
   context = gst_gl_base_filter_get_gl_context (base_filter);
-
-  if (!convert->convert && context)
-    convert->convert = gst_gl_color_convert_new (context);
 
   ret = gst_gl_color_convert_transform_caps (context, direction, caps, filter);
 

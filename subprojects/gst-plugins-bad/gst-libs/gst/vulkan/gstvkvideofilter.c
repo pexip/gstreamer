@@ -54,9 +54,6 @@ static gboolean gst_vulkan_video_filter_set_caps (GstBaseTransform * bt,
 static GstCaps *gst_vulkan_video_filter_transform_caps (GstBaseTransform *
     bt, GstPadDirection direction, GstCaps * caps, GstCaps * filter);
 static gboolean
-gst_vulkan_video_filter_propose_allocation (GstBaseTransform * bt,
-    GstQuery * decide_query, GstQuery * query);
-static gboolean
 gst_vulkan_video_filter_decide_allocation (GstBaseTransform * bt,
     GstQuery * query);
 
@@ -92,6 +89,8 @@ gst_vulkan_video_filter_class_init (GstVulkanVideoFilterClass * klass)
 
   gobject_class->finalize = gst_vulkan_video_filter_finalize;
 
+  klass->queue_flags = VK_QUEUE_GRAPHICS_BIT;
+
   gstelement_class->set_context = gst_vulkan_video_filter_set_context;
   gstbasetransform_class->start =
       GST_DEBUG_FUNCPTR (gst_vulkan_video_filter_start);
@@ -102,8 +101,6 @@ gst_vulkan_video_filter_class_init (GstVulkanVideoFilterClass * klass)
   gstbasetransform_class->set_caps = gst_vulkan_video_filter_set_caps;
   gstbasetransform_class->transform_caps =
       gst_vulkan_video_filter_transform_caps;
-  gstbasetransform_class->propose_allocation =
-      gst_vulkan_video_filter_propose_allocation;
   gstbasetransform_class->decide_allocation =
       gst_vulkan_video_filter_decide_allocation;
 }
@@ -132,6 +129,12 @@ gst_vulkan_video_filter_query (GstBaseTransform * bt,
 
   switch (GST_QUERY_TYPE (query)) {
     case GST_QUERY_CONTEXT:{
+      if (gst_vulkan_requested_extensions_handle_context_query (GST_ELEMENT
+              (render), query,
+              direction == GST_PAD_SINK ? GST_PAD_SRC : GST_PAD_SINK,
+              render->instance))
+        return TRUE;
+
       if (gst_vulkan_handle_context_query (GST_ELEMENT (render), query,
               NULL, render->instance, render->device))
         return TRUE;
@@ -202,14 +205,6 @@ gst_vulkan_video_filter_set_caps (GstBaseTransform * bt,
 }
 
 static gboolean
-gst_vulkan_video_filter_propose_allocation (GstBaseTransform * bt,
-    GstQuery * decide_query, GstQuery * query)
-{
-  /* FIXME: */
-  return FALSE;
-}
-
-static gboolean
 gst_vulkan_video_filter_decide_allocation (GstBaseTransform * bt,
     GstQuery * query)
 {
@@ -248,6 +243,10 @@ gst_vulkan_video_filter_decide_allocation (GstBaseTransform * bt,
 
   gst_buffer_pool_config_set_params (config, caps, size, min, max);
 
+  if (gst_buffer_pool_has_option (pool, GST_BUFFER_POOL_OPTION_VIDEO_META))
+    gst_buffer_pool_config_add_option (config,
+        GST_BUFFER_POOL_OPTION_VIDEO_META);
+
   if (!gst_buffer_pool_set_config (pool, config)) {
     gst_object_unref (pool);
     return FALSE;
@@ -267,6 +266,7 @@ static gboolean
 gst_vulkan_video_filter_start (GstBaseTransform * bt)
 {
   GstVulkanVideoFilter *render = GST_VULKAN_VIDEO_FILTER (bt);
+  VkQueueFlags flags = GST_VULKAN_VIDEO_FILTER_GET_CLASS (render)->queue_flags;
 
   if (!gst_vulkan_ensure_element_data (GST_ELEMENT (bt), NULL,
           &render->instance)) {
@@ -280,11 +280,19 @@ gst_vulkan_video_filter_start (GstBaseTransform * bt)
     return FALSE;
   }
 
-  if (!gst_vulkan_queue_run_context_query (GST_ELEMENT (render),
-          &render->queue)) {
-    GST_DEBUG_OBJECT (render, "No queue retrieved from peer elements");
-    render->queue =
-        gst_vulkan_device_select_queue (render->device, VK_QUEUE_GRAPHICS_BIT);
+  if (gst_vulkan_queue_run_context_query (GST_ELEMENT (render), &render->queue)) {
+    GstVulkanPhysicalDevice *gpu = render->device->physical_device;
+    guint32 family = render->queue->family;
+
+    if ((gpu->queue_family_props[family].queueFlags & flags) != flags) {
+      GST_DEBUG_OBJECT (render,
+          "Queue from peer elements does not support the required flags");
+      gst_clear_object (&render->queue);
+    }
+  }
+
+  if (!render->queue) {
+    render->queue = gst_vulkan_device_select_queue (render->device, flags);
   }
   if (!render->queue)
     return FALSE;

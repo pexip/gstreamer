@@ -48,11 +48,7 @@
 #if GST_GL_HAVE_PLATFORM_EGL
 #include "egl/gstglcontext_egl_private.h"
 #include "egl/gsteglimage.h"
-#if GST_GL_HAVE_DMABUF
-#ifdef HAVE_LIBDRM
-#include <drm_fourcc.h>
-#endif
-#endif
+#include "ext/drm_fourcc.h"
 #endif
 
 #define USING_OPENGL(context) (gst_gl_context_check_gl_version (context, GST_GL_API_OPENGL, 1, 0))
@@ -385,7 +381,7 @@ gst_gl_handle_set_context (GstElement * element, GstContext * context,
     if (gst_structure_get (s, "context", GST_TYPE_GL_CONTEXT,
             &context_replacement, NULL)) {
       context_display = gst_gl_context_get_display (context_replacement);
-      element_display = display_replacement ? display_replacement : *display;
+      element_display = *display;
       if (element_display
           && (gst_gl_display_get_handle_type (element_display) &
               gst_gl_display_get_handle_type (context_display)) == 0) {
@@ -626,17 +622,6 @@ gst_gl_get_plane_data_size (const GstVideoInfo * info,
   const GstVideoFormatInfo *finfo = info->finfo;
   gint comp[GST_VIDEO_MAX_COMPONENTS];
   gint padded_height;
-  gsize plane_size;
-
-  gst_video_format_info_component (info->finfo, plane, comp);
-
-  padded_height = info->height;
-
-  if (align)
-    padded_height += align->padding_top + align->padding_bottom;
-
-  padded_height =
-      GST_VIDEO_FORMAT_INFO_SCALE_HEIGHT (info->finfo, comp[0], padded_height);
 
   if (GST_VIDEO_FORMAT_INFO_IS_TILED (finfo)) {
     gsize stride;
@@ -648,12 +633,23 @@ gst_gl_get_plane_data_size (const GstVideoInfo * info,
     y_tiles = GST_VIDEO_TILE_Y_TILES (stride);
     tile_size = GST_VIDEO_FORMAT_INFO_TILE_SIZE (info->finfo, plane);
 
-    plane_size = x_tiles * y_tiles * tile_size;
-  } else {
-    plane_size = GST_VIDEO_INFO_PLANE_STRIDE (info, plane) * padded_height;
+    return x_tiles * y_tiles * tile_size;
   }
 
-  return plane_size;
+  gst_video_format_info_component (info->finfo, plane, comp);
+
+  padded_height = info->height;
+  if (align)
+    padded_height += align->padding_top + align->padding_bottom;
+
+  /* Round according to the UV vertical subsampling */
+  padded_height =
+      GST_ROUND_UP_N (padded_height, 1 << info->finfo->h_sub[GST_VIDEO_COMP_U]);
+
+  padded_height =
+      GST_VIDEO_FORMAT_INFO_SCALE_HEIGHT (info->finfo, comp[0], padded_height);
+
+  return GST_VIDEO_INFO_PLANE_STRIDE (info, plane) * padded_height;
 }
 
 /**
@@ -955,6 +951,29 @@ _append_drm_formats_from_video_format (GstGLContext * context,
   if ((flags & GST_GL_DRM_FORMAT_LINEAR_ONLY) &&
       modifier != DRM_FORMAT_MOD_LINEAR)
     return;
+
+  /* RGBA is imported directly with the negotiated modifier, so any
+   * non-external modifier supported for its fourcc can be used. Other
+   * formats are imported with a linear modifier only. */
+  if (!(flags & GST_GL_DRM_FORMAT_LINEAR_ONLY) &&
+      format == GST_VIDEO_FORMAT_RGBA) {
+    const GArray *mods = NULL;
+
+    if (gst_gl_context_egl_get_format_modifiers (context, fourcc, &mods)
+        && mods) {
+      for (guint i = 0; i < mods->len; i++) {
+        GstGLDmaModifier *mod = &g_array_index (mods, GstGLDmaModifier, i);
+
+        if (mod->modifier == DRM_FORMAT_MOD_LINEAR)
+          continue;
+        if (mod->external_only && !include_external)
+          continue;
+
+        g_ptr_array_add (drm_formats,
+            gst_video_dma_drm_fourcc_to_string (fourcc, mod->modifier));
+      }
+    }
+  }
 
   if (gst_gl_context_egl_format_supports_modifier (context, fourcc, modifier,
           include_external)) {

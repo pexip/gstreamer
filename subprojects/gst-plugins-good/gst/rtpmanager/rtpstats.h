@@ -114,6 +114,8 @@ typedef struct {
   guint16       header_ext_bit_pattern;
   guint8        ntp64_ext_id;
   gboolean      have_ntp64_ext;
+  gboolean      is_rtx;
+  guint8        ecn_cp;
 } RTPPacketInfo;
 
 /**
@@ -283,5 +285,7 @@ void           rtp_stats_set_min_interval           (RTPSessionStats *stats,
 
 gboolean __g_socket_address_equal (GSocketAddress *a, GSocketAddress *b);
 gchar * __g_socket_address_to_string (GSocketAddress * addr);
+
+GstStructure * rtp_ccfb_stats_get_report_structure (GSList * report_blocks, guint32 report_timestamp);
 
 #endif /* __RTP_STATS_H__ */

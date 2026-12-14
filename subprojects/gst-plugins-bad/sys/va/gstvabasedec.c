@@ -227,7 +227,7 @@ _create_allocator (GstVaBaseDec * base, GstCaps * caps)
 {
   GstAllocator *allocator = NULL;
 
-  if (gst_caps_is_dmabuf (caps))
+  if (gst_video_is_dma_drm_caps (caps))
     allocator = gst_va_dmabuf_allocator_new (base->display);
   else {
     GArray *surface_formats =
@@ -391,8 +391,7 @@ _decide_allocation_for_video_crop (GstVideoDecoder * decoder,
     if (_need_video_crop (base))
       gst_buffer_pool_config_set_va_alignment (config, &base->valign);
 
-    usage_hint = va_get_surface_usage_hint (base->display,
-        VAEntrypointVLD, GST_PAD_SRC, gst_video_is_dma_drm_caps (caps));
+    usage_hint = va_get_surface_usage_hint (VAEntrypointVLD, GST_PAD_SRC);
 
     gst_buffer_pool_config_set_va_allocation_params (config,
         usage_hint, _use_derived (base));
@@ -484,7 +483,13 @@ gst_va_base_dec_decide_allocation (GstVideoDecoder * decoder, GstQuery * query)
   gboolean has_videometa, has_video_crop_meta;
   gboolean dont_use_other_pool = FALSE, ret = FALSE;
 
-  g_assert (base->min_buffers > 0);
+  if (base->min_buffers == 0) {
+    GST_DEBUG_OBJECT (base,
+        "Don't know minimum number of required buffers yet");
+    return
+        GST_VIDEO_DECODER_CLASS (GST_VA_BASE_DEC_GET_PARENT_CLASS
+        (decoder))->decide_allocation (decoder, query);
+  }
 
   gst_query_parse_allocation (query, &caps, NULL);
 
@@ -579,8 +584,7 @@ gst_va_base_dec_decide_allocation (GstVideoDecoder * decoder, GstQuery * query)
     if (base->need_valign)
       gst_buffer_pool_config_set_va_alignment (config, &base->valign);
 
-    usage_hint = va_get_surface_usage_hint (base->display,
-        VAEntrypointVLD, GST_PAD_SRC, gst_video_is_dma_drm_caps (caps));
+    usage_hint = va_get_surface_usage_hint (VAEntrypointVLD, GST_PAD_SRC);
 
     gst_buffer_pool_config_set_va_allocation_params (config,
         usage_hint, _use_derived (base));

@@ -6,12 +6,17 @@
 #include <QQuickWindow>
 #include <QQuickGraphicsDevice>
 #include <QQuickItem>
+#include <QQuickOpenGLUtils>
 #include <QQuickRenderTarget>
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
 #include <QAnimationDriver>
 #include <QCoreApplication>
 #include <QEventLoop>
+#include <QOffscreenSurface>
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+#include <rhi/qrhi.h>
+#endif
 
 #include <gst/gl/gl.h>
 #include "gstqt6gl.h"
@@ -125,6 +130,8 @@ struct SharedRenderData
   GstQt6AnimationDriver *m_animationDriver;
   QOpenGLContext *m_context;
   GstQt6BackingSurface *m_surface;
+  /* QRhi fallback surface, created on the GUI thread */
+  QOffscreenSurface *m_fallbackSurface;
   QThread *m_renderThread;
 };
 
@@ -160,6 +167,10 @@ shared_render_data_free (struct SharedRenderData * data)
   if (data->m_surface)
     data->m_surface->deleteLater();
   data->m_surface = nullptr;
+  /* after all the QRhis using it are gone, on the GUI thread */
+  if (data->m_fallbackSurface)
+    data->m_fallbackSurface->deleteLater();
+  data->m_fallbackSurface = nullptr;
 }
 
 static struct SharedRenderData *
@@ -205,7 +216,11 @@ GstQt6QuickRenderer::GstQt6QuickRenderer()
       gl_allocator(NULL),
       gl_params(NULL),
       gl_mem(NULL),
-      m_sharedRenderData(NULL)
+      previous_gl_mem(NULL),
+      m_sharedRenderData(NULL),
+      m_needsGenerateCallback(NULL),
+      m_needsGenerateCallbackData(NULL),
+      m_needsGenerateCallbackDestroy(NULL)
 {
   init_debug ();
 }
@@ -269,6 +284,14 @@ bool Qt6CreateSurfaceWorker::event(QEvent * ev)
         GST_TRACE ("%p creating surface", m_sharedRenderData);
         /* create the window surface in the main thread */
         g_mutex_lock (&m_sharedRenderData->lock);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+        /* Fallback surface for the QRhi (see initializeGstGL()). Unlike the
+         * backing window, a QOffscreenSurface is not closed when the
+         * application quits, and creating it here keeps its reaction to
+         * screen removal on this thread. */
+        m_sharedRenderData->m_fallbackSurface =
+            QRhiGles2InitParams::newFallbackSurface(m_sharedRenderData->m_context->format());
+#endif
         m_sharedRenderData->m_surface = new GstQt6BackingSurface;
         m_sharedRenderData->m_surface->create();
         GST_TRACE ("%p created surface %p", m_sharedRenderData,
@@ -405,12 +428,17 @@ bool GstQt6QuickRenderer::init (GstGLContext * context, GError ** error)
     }
 
     m_renderControl = new QQuickRenderControl();
+    connect(m_renderControl, &QQuickRenderControl::sceneChanged, this,
+        &GstQt6QuickRenderer::sceneChanged);
+    connect(m_renderControl, &QQuickRenderControl::renderRequested, this,
+        &GstQt6QuickRenderer::renderRequested);
     /* Create a QQuickWindow that is associated with our render control. Note that this
      * window never gets created or shown, meaning that it will never get an underlying
      * native (platform) window.
      */
     m_quickWindow = new QQuickWindow(m_renderControl);
     m_quickWindow->setGraphicsDevice(QQuickGraphicsDevice::fromOpenGLContext(qt_native_context));
+    m_quickWindow->setColor(m_backgroundColour);
     /* after QQuickWindow creation as QQuickRenderControl requires it */
     m_renderControl->prepareThread (m_sharedRenderData->m_renderThread);
     g_mutex_unlock (&m_sharedRenderData->lock);
@@ -467,6 +495,9 @@ GstQt6QuickRenderer::~GstQt6QuickRenderer()
     if (gl_params)
         gst_gl_allocation_params_free (gl_params);
     gst_clear_object (&gl_allocator);
+
+    if (m_needsGenerateCallbackDestroy)
+      m_needsGenerateCallbackDestroy (m_needsGenerateCallbackData);
 }
 
 void GstQt6QuickRenderer::stopGL ()
@@ -478,15 +509,11 @@ void GstQt6QuickRenderer::stopGL ()
     /* Invalidating the renderer will cause Qt6 to clear the current qt-tracked OpenGL context.
      * We however may be using the QOpenGLContext for multiple qml6gloverlay
      * elements so need to recurrent it */
-    if (current_qt_context)
-      g_assert (current_qt_context == m_sharedRenderData->m_context);
-    else
+    if (current_qt_context != m_sharedRenderData->m_context)
       m_sharedRenderData->m_context->makeCurrent(m_sharedRenderData->m_surface);
 
     if (m_renderControl)
         m_renderControl->invalidate();
-
-    GST_ERROR ("%p %p", this, QOpenGLContext::currentContext());
 
     QEventLoop loop;
     if (loop.processEvents())
@@ -497,10 +524,30 @@ void GstQt6QuickRenderer::stopAfterGL ()
 {
     GST_DEBUG ("%p stop QOpenGLContext curent: %p stored: %p", this,
         QOpenGLContext::currentContext(), m_sharedRenderData->m_context);
+    /* Run pending Qt events (e.g. a queued QQmlAnimationTimer::stopTimer) on
+     * this (GL) thread *before* the shared render data and the thread's TLS
+     * are torn down. This lets any QML animation timer unregister from the
+     * QUnifiedTimer while it is still alive, avoiding the use-after-free in
+     * QUnifiedTimer::stopAnimationTimer at thread exit (Qt couples this to
+     * the ordering of thread_local QUnifiedTimer vs QThreadStorage
+     * QQmlAnimationTimer destruction). */
+    {
+        QEventLoop loop;
+        if (loop.processEvents())
+            GST_LOG ("%p pending QEvents processed", this);
+    }
+    /* Our QRhi (see initializeGstGL()): released after the render control
+     * and the window that used it are gone, and before its fallback surface
+     * may be. Qt Quick does not own it, so unlike its own QRhi, invalidating
+     * the render control left the wrapped context current: release that too,
+     * as Qt Quick would have. */
+    if (m_rhi) {
+        delete m_rhi;
+        m_rhi = nullptr;
+        if (m_sharedRenderData && QOpenGLContext::currentContext() == m_sharedRenderData->m_context)
+            m_sharedRenderData->m_context->doneCurrent();
+    }
     g_assert (QOpenGLContext::currentContext() == nullptr);
-
-    if (!m_sharedRenderData->m_context->makeCurrent(m_sharedRenderData->m_surface))
-      g_warn_if_reached();
 
     if (m_sharedRenderData)
         shared_render_data_unref (m_sharedRenderData);
@@ -514,6 +561,9 @@ void GstQt6QuickRenderer::stopAfterGL ()
 
 void GstQt6QuickRenderer::cleanup()
 {
+    if (previous_gl_mem)
+        gst_memory_unref (GST_MEMORY_CAST(previous_gl_mem));
+    previous_gl_mem = NULL;
     if (gl_context)
         gst_gl_context_thread_add (gl_context,
             (GstGLContextThreadFunc) GstQt6QuickRenderer::stop_c, this);
@@ -556,10 +606,17 @@ gl_params_get_QSize(GstGLAllocationParams * gl_params)
     return QSize(GST_VIDEO_INFO_WIDTH (gl_vid_params->v_info), GST_VIDEO_INFO_HEIGHT(gl_vid_params->v_info));
 }
 
+static QSize
+gl_memory_get_QSize(GstGLMemory * gl_mem)
+{
+  return QSize(gst_gl_memory_get_texture_width (gl_mem), gst_gl_memory_get_texture_height (gl_mem));
+}
+
 void
 GstQt6QuickRenderer::renderGstGL ()
 {
-//    const GstGLFuncs *gl = gl_context->gl_vtable;
+    const GstGLFuncs *gl = gl_context->gl_vtable;
+    GstMapInfo map_info = GST_MAP_INFO_INIT;
 
     GST_TRACE ("%p current QOpenGLContext %p", this,
         QOpenGLContext::currentContext());
@@ -572,56 +629,90 @@ GstQt6QuickRenderer::renderGstGL ()
 
     loop.exit();
 
-   if (gl_params && gl_params_get_QSize(gl_params) != m_sharedRenderData->m_surface->size()) {
-        gst_gl_allocation_params_free(gl_params);
-        gl_params = NULL;
+    if (!gl_mem) {
+      if (gl_params && gl_params_get_QSize(gl_params) != m_sharedRenderData->m_surface->size()) {
+          gst_gl_allocation_params_free(gl_params);
+          gl_params = NULL;
+      }
+
+      if (!gl_params)
+          gl_params = (GstGLAllocationParams *)
+              gst_gl_video_allocation_params_new (gl_context,
+                  NULL, &this->v_info, 0, NULL, GST_GL_TEXTURE_TARGET_2D, GST_GL_RGBA8);
+
+      gl_mem = (GstGLMemory *) gst_gl_base_memory_alloc (gl_allocator, gl_params);
     }
-
-    if (!gl_params)
-        gl_params = (GstGLAllocationParams *)
-            gst_gl_video_allocation_params_new (gl_context,
-                NULL, &this->v_info, 0, NULL, GST_GL_TEXTURE_TARGET_2D, GST_GL_RGBA8);
-
-    gl_mem = (GstGLMemory *) gst_gl_base_memory_alloc (gl_allocator, gl_params);
-    m_quickWindow->setRenderTarget(QQuickRenderTarget::fromOpenGLTexture(gst_gl_memory_get_texture_id (gl_mem), gl_params_get_QSize(gl_params)));
+    if (!gst_memory_map(GST_MEMORY_CAST(gl_mem), &map_info, (GstMapFlags) (GST_MAP_WRITE | GST_MAP_GL))) {
+      GST_ERROR ("%p failed to map GL texture", this);
+      gst_memory_unref (GST_MEMORY_CAST (gl_mem));
+      gl_mem = NULL;
+      return;
+    }
+    m_quickWindow->setRenderTarget(QQuickRenderTarget::fromOpenGLTexture(gst_gl_memory_get_texture_id (gl_mem), gl_memory_get_QSize(gl_mem)));
 
     m_renderControl->beginFrame();
-    if (m_renderControl->sync())
-        GST_LOG ("sync successful");
+    if (this->m_needsSync) {
+        if (m_renderControl->sync())
+            GST_LOG ("sync successful");
+        this->m_needsSync = false;
+    }
 
     m_renderControl->render();
     m_renderControl->endFrame();
+    gst_memory_unmap (GST_MEMORY_CAST (gl_mem), &map_info);
 
+    if (previous_gl_mem)
+      gst_memory_unref (GST_MEMORY_CAST (previous_gl_mem));
+    previous_gl_mem = gst_memory_ref (GST_MEMORY_CAST(gl_mem));
+
+    QQuickOpenGLUtils::resetOpenGLState ();
     /* Qt doesn't seem to reset this, breaking glimagesink */
-//    if (gl->DrawBuffer)
-//      gl->DrawBuffer (GL_BACK);
+    if (gl->DrawBuffer)
+      gl->DrawBuffer (GL_BACK);
 }
 
 GstGLMemory *GstQt6QuickRenderer::generateOutput(GstClockTime input_ns)
 {
-    m_sharedRenderData->m_animationDriver->setNextTime(input_ns / GST_MSECOND);
+  gl_mem = NULL;
+  generate(input_ns);
 
-    /* run an event loop to update any changed values for rendering */
-    QEventLoop loop;
-    if (loop.processEvents())
-        GST_LOG ("pending QEvents processed");
+  GstGLMemory *tmp = gl_mem;
+  gl_mem = NULL;
 
-    GST_LOG ("generating output for time %" GST_TIME_FORMAT " ms: %"
-        G_GUINT64_FORMAT, GST_TIME_ARGS (input_ns), input_ns / GST_MSECOND);
+  return tmp;
+}
 
-    m_quickWindow->update();
+bool GstQt6QuickRenderer::generateInto(GstClockTime input_ns, GstGLMemory * input_gl_mem)
+{
+  gl_mem = input_gl_mem;
+  generate(input_ns);
+  gl_mem = NULL;
+  return true;
+}
 
-    /* Polishing happens on the gui thread. */
+void GstQt6QuickRenderer::generate(GstClockTime input_ns)
+{
+  m_sharedRenderData->m_animationDriver->setNextTime(input_ns / GST_MSECOND);
+
+  /* run an event loop to update any changed values for rendering */
+  QEventLoop loop;
+  if (loop.processEvents())
+      GST_LOG ("pending QEvents processed");
+
+  GST_LOG ("generating output for time %" GST_TIME_FORMAT " ms: %"
+      G_GUINT64_FORMAT, GST_TIME_ARGS (input_ns), input_ns / GST_MSECOND);
+
+  m_quickWindow->update();
+
+  /* Polishing happens on the gui thread. */
+  if (this->m_needsPolish) {
     m_renderControl->polishItems();
+    this->m_needsPolish = false;
+  }
 
-    /* TODO: an async version could be used instead */
-    gst_gl_context_thread_add (gl_context,
-            (GstGLContextThreadFunc) GstQt6QuickRenderer::render_gst_gl_c, this);
-
-    GstGLMemory *tmp = gl_mem;
-    gl_mem = NULL;
-
-    return tmp;
+  /* TODO: an async version could be used instead */
+  gst_gl_context_thread_add (gl_context,
+          (GstGLContextThreadFunc) GstQt6QuickRenderer::render_gst_gl_c, this);
 }
 
 void GstQt6QuickRenderer::initializeGstGL ()
@@ -643,6 +734,33 @@ void GstQt6QuickRenderer::initializeGstGL ()
      * ASSERT: "!m_gl->property(QSG_RENDERCONTEXT_PROPERTY).isValid()" in file /path/to/qt5/qtdeclarative/src/quick/scenegraph/qsgdefaultrendercontext.cpp, line 121
      */
     //m_sharedRenderData->m_context->setProperty("_q_sgrendercontext", QVariant());
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+    /* Create Qt Quick's QRhi here instead of letting
+     * QQuickRenderControl::initialize() do it. Qt Quick would create it with
+     * a fallback QOffscreenSurface made on this thread (GStreamer's OpenGL
+     * thread), which then belongs to this thread: when its screen is removed
+     * (a monitor unplugged or switched off), the QScreen is deleted on the GUI
+     * thread and the surface's reaction runs here later, on the freed screen,
+     * and crashes. Qt documents that QSurface subclasses can often be created
+     * on the GUI thread only, so the fallback surface is created on the GUI
+     * thread (Qt6CreateSurfaceWorker). It is a QOffscreenSurface rather than
+     * the backing window, which is closed when the application quits and
+     * could then not be made current when this QRhi is released. */
+    {
+        QRhiGles2InitParams params;
+        params.format = m_sharedRenderData->m_context->format();
+        params.fallbackSurface = m_sharedRenderData->m_fallbackSurface;
+        QRhiGles2NativeHandles importDev;
+        importDev.context = m_sharedRenderData->m_context;
+        m_rhi = QRhi::create(QRhi::OpenGLES2, &params, QRhi::Flags(), &importDev);
+        if (!m_rhi) {
+            m_errorString = "Failed to create a QRhi for Qt's wrapped OpenGL context";
+            return;
+        }
+        m_quickWindow->setGraphicsDevice(QQuickGraphicsDevice::fromRhi(m_rhi));
+    }
+#endif
 
     m_renderControl->initialize();
 
@@ -697,6 +815,53 @@ void GstQt6QuickRenderer::initializeQml()
     initializeWinsys();
 }
 
+void GstQt6QuickRenderer::sceneChanged()
+{
+    GST_TRACE("%p sceneChanged", this);
+    this->m_needsPolish = true;
+    this->m_needsSync = true;
+    callNeedsGenerateCB();
+}
+
+void GstQt6QuickRenderer::renderRequested()
+{
+    GST_TRACE("%p renderRequested", this);
+    this->m_needsSync = true;
+    callNeedsGenerateCB();
+}
+
+void GstQt6QuickRenderer::callNeedsGenerateCB()
+{
+  if (m_needsGenerateCallback)
+    ((GDestroyNotify) m_needsGenerateCallback) (m_needsGenerateCallbackData);
+}
+
+bool GstQt6QuickRenderer::needsGenerate()
+{
+    return this->m_needsSync || this->m_needsPolish;
+}
+
+void GstQt6QuickRenderer::setNeedsGenerateCallback(GCallback cb, gpointer data, GDestroyNotify destroy_notify)
+{
+  if (m_needsGenerateCallbackDestroy)
+    m_needsGenerateCallbackDestroy (m_needsGenerateCallbackData);
+  m_needsGenerateCallback = cb;
+  m_needsGenerateCallbackData = data;
+  m_needsGenerateCallbackDestroy = destroy_notify;
+}
+
+void GstQt6QuickRenderer::setBackgroundColour(QColor background_colour)
+{
+  m_backgroundColour = background_colour;
+  if (m_quickWindow)
+    m_quickWindow->setColor(m_backgroundColour);
+}
+
+QColor GstQt6QuickRenderer::backgroundColour()
+{
+  return m_backgroundColour;
+}
+
 void GstQt6QuickRenderer::initializeWinsys()
 {
     /* The root item is ready. Associate it with the window. */
@@ -731,8 +896,14 @@ void GstQt6QuickRenderer::updateSizes()
 
 void GstQt6QuickRenderer::setSize(int w, int h)
 {
-    static_cast<GstQt6BackingSurface *>(m_sharedRenderData->m_surface)->setSize(w, h);
-    updateSizes();
+    if (!m_sharedRenderData)
+        return;
+
+    GstQt6BackingSurface *surface = static_cast<GstQt6BackingSurface *>(m_sharedRenderData->m_surface);
+    if (surface) {
+        surface->setSize(w, h);
+        updateSizes();
+    }
 }
 
 bool GstQt6QuickRenderer::setQmlScene (const gchar * scene, GError ** error)

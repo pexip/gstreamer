@@ -288,11 +288,11 @@ from_monotonic (GstClockTime timestamp, GstClockTime base_time,
   if (GST_CLOCK_TIME_IS_VALID (timestamp)) {
     /* Convert from system monotonic clock time to pipeline clock time */
     if (clock_diff > 0 && clock_diff > timestamp)
-      return 0;
+      return GST_CLOCK_TIME_NONE;
     timestamp -= clock_diff;
     /* Convert to running time */
     if (base_time > timestamp)
-      return 0;
+      return GST_CLOCK_TIME_NONE;
     timestamp -= base_time;
   }
   return timestamp;
@@ -385,6 +385,21 @@ again:
       GST_BUFFER_OFFSET_END (*outbuf) = new_buffer->offset_end;
       GST_BUFFER_FLAGS (*outbuf) = new_buffer->flags;
 
+      /* If monotonic PTS/DTS cannot be converted to pipeline running time,
+       * it means they are before this pipeline started. */
+      if ((GST_CLOCK_TIME_IS_VALID (new_buffer->pts)
+              && !GST_BUFFER_PTS_IS_VALID (*outbuf))
+          || (GST_CLOCK_TIME_IS_VALID (new_buffer->dts)
+              && !GST_BUFFER_DTS_IS_VALID (*outbuf))) {
+        GST_DEBUG_OBJECT (self,
+            "Drop buffer with PTS %" GST_TIME_FORMAT " and DTS %"
+            GST_TIME_FORMAT " before this pipeline base time",
+            GST_TIME_ARGS (new_buffer->pts), GST_TIME_ARGS (new_buffer->dts));
+        close_and_free_fds (fds_arr, fds_arr_len);
+        gst_clear_buffer (outbuf);
+        break;
+      }
+
       for (int i = 0; i < new_buffer->n_meta; i++) {
         guint32 consumed = 0;
         gst_meta_deserialize (*outbuf, (guint8 *) payload + payload_off,
@@ -408,7 +423,7 @@ again:
           GstMemory *mem = gst_fd_allocator_alloc_full (allocator, fds_arr[i],
               new_buffer->memories[i].offset + new_buffer->memories[i].size,
               new_buffer->memories[i].offset, new_buffer->memories[i].size,
-              GST_FD_MEMORY_FLAG_NONE);
+              GST_FD_MEMORY_FLAG_KEEP_MAPPED);
           GST_MINI_OBJECT_FLAG_SET (mem, GST_MEMORY_FLAG_READONLY);
 
           g_hash_table_insert (self->memories, mem, ctx);
@@ -470,12 +485,8 @@ gst_unix_fd_src_set_clock (GstElement * element, GstClock * clock)
 {
   GstUnixFdSrc *self = (GstUnixFdSrc *) element;
 
-  self->uses_monotonic_clock = FALSE;
-  if (clock != NULL && G_OBJECT_TYPE (clock) == GST_TYPE_SYSTEM_CLOCK) {
-    GstClockType clock_type;
-    g_object_get (clock, "clock-type", &clock_type, NULL);
-    self->uses_monotonic_clock = clock_type == GST_CLOCK_TYPE_MONOTONIC;
-  }
+  self->uses_monotonic_clock = clock != NULL
+      && gst_clock_is_system_monotonic (clock);
 
   return GST_ELEMENT_CLASS (gst_unix_fd_src_parent_class)->set_clock (element,
       clock);
@@ -492,7 +503,7 @@ gst_unix_fd_src_class_init (GstUnixFdSrcClass * klass)
   GST_DEBUG_CATEGORY_INIT (unixfdsrc_debug, "unixfdsrc", 0,
       "Unix file descriptor source");
   gst_element_class_set_static_metadata (gstelement_class,
-      "Unix file descriptor source", "Src", "Unix file descriptor source",
+      "Unix file descriptor source", "Source", "Unix file descriptor source",
       "Xavier Claessens <xavier.claessens@collabora.com>");
   gst_element_class_add_static_pad_template (gstelement_class, &srctemplate);
 

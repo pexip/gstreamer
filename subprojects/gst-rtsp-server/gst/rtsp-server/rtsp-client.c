@@ -173,6 +173,7 @@ enum
   SIGNAL_PRE_RECORD_REQUEST,
   SIGNAL_RECORD_REQUEST,
   SIGNAL_CHECK_REQUIREMENTS,
+  SIGNAL_PRE_CLOSED,
   SIGNAL_LAST
 };
 
@@ -277,6 +278,18 @@ gst_rtsp_client_class_init (GstRTSPClientClass * klass)
           "An extra TCP connection timeout after session timeout", G_MININT,
           G_MAXINT, DEFAULT_POST_SESSION_TIMEOUT,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+
+  /**
+   * GstRTSPClient::pre-closed:
+   *
+   * Provide a way for an application to be notified when a connection is closed,
+   * before the client's sessions are cleaned up.
+   *
+   * Since: 1.28
+   */
+  gst_rtsp_client_signals[SIGNAL_PRE_CLOSED] =
+      g_signal_new_class_handler ("pre-closed", G_TYPE_FROM_CLASS (klass),
+      G_SIGNAL_RUN_LAST, NULL, NULL, NULL, NULL, G_TYPE_NONE, 0);
 
   gst_rtsp_client_signals[SIGNAL_CLOSED] =
       g_signal_new ("closed", G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST,
@@ -632,6 +645,12 @@ filter_session_media (GstRTSPSession * sess, GstRTSPSessionMedia * sessmedia,
   media = gst_rtsp_session_media_get_media (sessmedia);
   n_streams = gst_rtsp_media_n_streams (media);
 
+  /* Lock the media to synchronize with concurrent request handlers (e.g.
+   * handle_play_request) that hold the media lock while operating on session
+   * resources and emitting signals. Without this, a session timeout could
+   * tear down the media while a play request is still in progress. */
+  gst_rtsp_media_lock (media);
+
   for (i = 0; i < n_streams; i++) {
     GstRTSPStreamTransport *transport =
         gst_rtsp_session_media_get_transport (sessmedia, i);
@@ -651,8 +670,10 @@ filter_session_media (GstRTSPSession * sess, GstRTSPSessionMedia * sessmedia,
 
   if (!is_all_udp || gst_rtsp_media_is_stop_on_disconnect (media)) {
     gst_rtsp_session_media_set_state (sessmedia, GST_STATE_NULL);
+    gst_rtsp_media_unlock (media);
     return GST_RTSP_FILTER_REMOVE;
   } else {
+    gst_rtsp_media_unlock (media);
     *closed = FALSE;
     return GST_RTSP_FILTER_KEEP;
   }
@@ -2233,6 +2254,7 @@ not_found:
   {
     GST_ERROR ("client %p: media not found", client);
     send_generic_error_response (client, GST_RTSP_STS_NOT_FOUND, ctx);
+    g_free (path);
     return FALSE;
   }
 no_aggregate:
@@ -2269,6 +2291,7 @@ pipeline_error:
     GST_ERROR ("client %p: failed to configure the pipeline", client);
     send_generic_error_response (client,
         GST_RTSP_STS_METHOD_NOT_VALID_IN_THIS_STATE, ctx);
+    gst_rtsp_media_unblock_if_playing (media);
     gst_rtsp_media_unlock (media);
     g_object_unref (media);
     g_object_unref (sessmedia);
@@ -2278,6 +2301,7 @@ unsuspend_failed:
   {
     GST_ERROR ("client %p: unsuspend failed", client);
     send_generic_error_response (client, GST_RTSP_STS_SERVICE_UNAVAILABLE, ctx);
+    gst_rtsp_media_unblock_if_playing (media);
     gst_rtsp_media_unlock (media);
     g_object_unref (media);
     g_object_unref (sessmedia);
@@ -2287,6 +2311,7 @@ invalid_mode:
   {
     GST_ERROR ("client %p: seek failed", client);
     send_generic_error_response (client, code, ctx);
+    gst_rtsp_media_unblock_if_playing (media);
     gst_rtsp_media_unlock (media);
     g_object_unref (media);
     g_object_unref (sessmedia);
@@ -2306,6 +2331,7 @@ get_rates_error:
     GST_ERROR ("client %p: failed obtaining rate and applied_rate", client);
     send_generic_error_response (client, GST_RTSP_STS_INTERNAL_SERVER_ERROR,
         ctx);
+    gst_rtsp_media_unblock_if_playing (media);
     gst_rtsp_media_unlock (media);
     g_object_unref (media);
     g_object_unref (sessmedia);
@@ -2315,6 +2341,7 @@ adjust_play_response_failed:
   {
     GST_ERROR ("client %p: failed to adjust play response", client);
     send_generic_error_response (client, code, ctx);
+    gst_rtsp_media_unblock_if_playing (media);
     gst_rtsp_media_unlock (media);
     g_object_unref (media);
     g_object_unref (sessmedia);
@@ -2325,6 +2352,7 @@ rtp_info_error:
     GST_ERROR ("client %p: failed to add RTP-Info", client);
     send_generic_error_response (client, GST_RTSP_STS_INTERNAL_SERVER_ERROR,
         ctx);
+    gst_rtsp_media_unblock_if_playing (media);
     gst_rtsp_media_unlock (media);
     g_object_unref (media);
     g_object_unref (sessmedia);
@@ -2806,7 +2834,7 @@ handle_setup_request (GstRTSPClient * client, GstRTSPContext * ctx)
   GstRTSPSession *session;
   GstRTSPStreamTransport *trans;
   gchar *trans_str;
-  GstRTSPSessionMedia *sessmedia;
+  GstRTSPSessionMedia *sessmedia = NULL;
   GstRTSPMedia *media;
   GstRTSPStream *stream;
   GstRTSPState rtspstate;
@@ -2847,7 +2875,7 @@ handle_setup_request (GstRTSPClient * client, GstRTSPContext * ctx)
     g_object_ref (session);
     /* get a handle to the configuration of the media in the session, this can
      * return NULL if this is a new url to manage in this session. */
-    sessmedia = gst_rtsp_session_get_media (session, path, &matched);
+    sessmedia = gst_rtsp_session_dup_media (session, path, &matched);
   } else {
     /* we need a new media configuration in this session */
     sessmedia = NULL;
@@ -2994,6 +3022,7 @@ handle_setup_request (GstRTSPClient * client, GstRTSPContext * ctx)
     /* if we stil have no media, error */
     if (sessmedia == NULL)
       goto sessmedia_unavailable;
+    g_object_ref (sessmedia);
 
     /* don't cache media anymore */
     clean_cached_media (client, FALSE);
@@ -3099,6 +3128,7 @@ handle_setup_request (GstRTSPClient * client, GstRTSPContext * ctx)
   g_signal_emit (client, gst_rtsp_client_signals[SIGNAL_SETUP_REQUEST], 0, ctx);
 
   gst_rtsp_media_unlock (media);
+  g_object_unref (sessmedia);
   g_object_unref (media);
   g_object_unref (session);
   g_free (path);
@@ -3162,7 +3192,7 @@ sig_failed:
     send_generic_error_response (client, sig_result, ctx);
     gst_rtsp_media_unlock (media);
     g_object_unref (media);
-    goto cleanup_path;
+    goto cleanup_session;
   }
 service_unavailable:
   {
@@ -3239,6 +3269,8 @@ keymgmt_error:
     if (session)
       g_object_unref (session);
   cleanup_path:
+    if (sessmedia)
+      g_object_unref (sessmedia);
     g_free (path);
     g_free (control);
     return FALSE;
@@ -3682,7 +3714,7 @@ handle_record_request (GstRTSPClient * client, GstRTSPContext * ctx)
   path = klass->make_path_from_uri (client, uri);
 
   /* get a handle to the configuration of the media in the session */
-  sessmedia = gst_rtsp_session_get_media (session, path, &matched);
+  sessmedia = gst_rtsp_session_dup_media (session, path, &matched);
   if (!sessmedia)
     goto not_found;
 
@@ -3734,6 +3766,7 @@ handle_record_request (GstRTSPClient * client, GstRTSPContext * ctx)
   g_signal_emit (client, gst_rtsp_client_signals[SIGNAL_RECORD_REQUEST], 0,
       ctx);
 
+  g_object_unref (sessmedia);
   return TRUE;
 
   /* ERRORS */
@@ -3753,6 +3786,7 @@ not_found:
   {
     GST_ERROR ("client %p: media not found", client);
     send_generic_error_response (client, GST_RTSP_STS_NOT_FOUND, ctx);
+    g_free (path);
     return FALSE;
   }
 no_aggregate:
@@ -3760,6 +3794,7 @@ no_aggregate:
     GST_ERROR ("client %p: no aggregate path %s", client, path);
     send_generic_error_response (client,
         GST_RTSP_STS_ONLY_AGGREGATE_OPERATION_ALLOWED, ctx);
+    g_object_unref (sessmedia);
     g_free (path);
     return FALSE;
   }
@@ -3768,12 +3803,14 @@ sig_failed:
     GST_ERROR ("client %p: pre signal returned error: %s", client,
         gst_rtsp_status_as_text (sig_result));
     send_generic_error_response (client, sig_result, ctx);
+    g_object_unref (sessmedia);
     return FALSE;
   }
 unsupported_mode:
   {
     GST_ERROR ("client %p: media does not support RECORD", client);
     send_generic_error_response (client, GST_RTSP_STS_METHOD_NOT_ALLOWED, ctx);
+    g_object_unref (sessmedia);
     return FALSE;
   }
 invalid_state:
@@ -3781,6 +3818,7 @@ invalid_state:
     GST_ERROR ("client %p: not PLAYING or READY", client);
     send_generic_error_response (client,
         GST_RTSP_STS_METHOD_NOT_VALID_IN_THIS_STATE, ctx);
+    g_object_unref (sessmedia);
     return FALSE;
   }
 pipeline_error:
@@ -3788,12 +3826,14 @@ pipeline_error:
     GST_ERROR ("client %p: failed to configure the pipeline", client);
     send_generic_error_response (client,
         GST_RTSP_STS_METHOD_NOT_VALID_IN_THIS_STATE, ctx);
+    g_object_unref (sessmedia);
     return FALSE;
   }
 unsuspend_failed:
   {
     GST_ERROR ("client %p: unsuspend failed", client);
     send_generic_error_response (client, GST_RTSP_STS_SERVICE_UNAVAILABLE, ctx);
+    g_object_unref (sessmedia);
     return FALSE;
   }
 }
@@ -5014,6 +5054,7 @@ closed (GstRTSPWatch * watch, gpointer user_data)
 
   GST_INFO ("client %p: connection closed", client);
 
+  g_signal_emit (client, gst_rtsp_client_signals[SIGNAL_PRE_CLOSED], 0, NULL);
   if ((tunnelid = gst_rtsp_connection_get_tunnelid (priv->connection))) {
     g_mutex_lock (&tunnels_lock);
     /* remove from tunnelids */

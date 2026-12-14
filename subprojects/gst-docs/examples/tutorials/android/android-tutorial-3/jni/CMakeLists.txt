@@ -24,13 +24,15 @@ list(APPEND CMAKE_MODULE_PATH "${GSTREAMER_ROOT}/share/cmake")
 
 set(GSTREAMER_NDK_BUILD_PATH  "${GSTREAMER_ROOT}/share/gst-android/ndk-build/")
 include("${GSTREAMER_NDK_BUILD_PATH}/plugins.cmake")
-set(GSTREAMER_PLUGINS         ${GSTREAMER_PLUGINS_CORE} ${GSTREAMER_PLUGINS_SYS} ${GSTREAMER_PLUGINS_EFFECTS})
+set(GSTREAMER_PLUGINS coreelements videoconvertscale videotestsrc autodetect effectv opengl)
+# Uncomment this for more plugins
+#set(GSTREAMER_PLUGINS ${GSTREAMER_PLUGINS_CORE} ${GSTREAMER_PLUGINS_SYS} ${GSTREAMER_PLUGINS_EFFECTS})
 set(GStreamer_EXTRA_DEPS gstreamer-video-1.0 gobject-2.0)
 find_library(ANDROID_LIB android REQUIRED)
 find_library(LOG_LIB log REQUIRED)
-find_package(GStreamerMobile COMPONENTS ${GSTREAMER_PLUGINS} fonts REQUIRED)
+find_package(GStreamerMobile COMPONENTS fonts ${GSTREAMER_PLUGINS} REQUIRED)
 
-add_library(tutorial-3 SHARED tutorial-3.c dummy.cpp)
+add_library(tutorial-3 SHARED tutorial-3.c)
 target_link_libraries(tutorial-3
     PUBLIC
         GStreamer::mobile
@@ -41,4 +43,5 @@ set_target_properties(tutorial-3
     PROPERTIES
         C_VISIBILITY_PRESET hidden
         CXX_VISIBILITY_PRESET hidden
+        LINKER_LANGUAGE CXX
 )

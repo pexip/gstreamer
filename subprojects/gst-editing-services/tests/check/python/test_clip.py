@@ -21,6 +21,7 @@ from . import overrides_hack
 
 import os
 import tempfile
+import warnings
 
 import gi
 gi.require_version("Gst", "1.0")
@@ -103,12 +104,13 @@ class TestTransitionClip(unittest.TestCase):
             vtransition, = clip.children
             self.assertEqual(vtransition.props.invert, True)
 
+
 class TestTitleClip(unittest.TestCase):
 
     def testSetColor(self):
         timeline = GES.Timeline.new_audio_video()
         clip = GES.TitleClip.new()
-        timeline.append_layer().add_clip(clip )
+        timeline.append_layer().add_clip(clip)
         self.assertTrue(clip.set_child_property('color', 1))
         self.assertTrue(clip.set_child_property('color', 4294967295))
 
@@ -193,6 +195,21 @@ class TestTrackElements(common.GESSimpleTimelineTest):
         self.assertEqual(audio_source.props.track, audio_track)
         self.assertEqual(video_source.props.track, video_track)
         self.assertEqual(effect.props.track, video_track)
+
+    def test_children_properties_not_deprecated(self):
+        clip = GES.TestClip()
+        self.assertTrue(self.layer.add_clip(clip))
+        source = clip.find_track_element(None, GES.AudioSource)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            res, _, pspec = source.lookup_child("volume")
+            props = source.list_children_properties()
+
+        self.assertEqual([str(w.message) for w in caught], [])
+        self.assertTrue(res)
+        self.assertEqual(pspec.name, "volume")
+        self.assertIn("volume", [p.name for p in props])
 
     def test_effects_priority(self):
         timeline = GES.Timeline.new_audio_video()
@@ -325,7 +342,7 @@ class TestTrackElements(common.GESSimpleTimelineTest):
         self.assertEqual(clip, clip1)
         clip1_child, = clip1.get_children(True)
         clip2_child, = clip2.get_children(True)
-        self.assertCountEqual (children, [clip1_child, clip2_child])
+        self.assertCountEqual(children, [clip1_child, clip2_child])
 
         # can freely move children between the ungrouped clips
         self.assertTrue(clip1.remove(clip1_child))

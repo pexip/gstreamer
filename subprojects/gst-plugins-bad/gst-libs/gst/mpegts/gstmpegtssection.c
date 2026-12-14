@@ -90,6 +90,9 @@
  * # API
  */
 
+static void gst_mpegts_section_transform_to_string (const GValue * src_value,
+    GValue * dest_value);
+
 static GType _gst_mpegts_section_type = 0;
 #define MPEG_TYPE_TS_SECTION (_gst_mpegts_section_type)
 GST_DEFINE_MINI_OBJECT_TYPE (GstMpegtsSection, gst_mpegts_section);
@@ -1233,11 +1236,11 @@ gst_mpegts_section_new (guint16 pid, guint8 * data, gsize data_size)
   /* section_length (already parsed) : 12 bit */
   res->section_length = section_length + 3;
   if (!res->short_section) {
-    /* A long packet needs to be at least 11 bytes long
+    /* A long packet needs to be at least 12 bytes long
      * _ 3 for the bytes above
      * _ 5 for the bytes below
      * _ 4 for the CRC */
-    if (G_UNLIKELY (data_size < 11))
+    if (G_UNLIKELY (data_size < 12) || G_UNLIKELY (res->section_length < 12))
       goto bad_long_packet;
 
     /* CRC is after section_length (-4 for the size of the CRC) */
@@ -1272,7 +1275,7 @@ short_packet:
 bad_long_packet:
   {
     GST_WARNING ("PID 0x%04x long section is too short (%" G_GSIZE_FORMAT
-        " bytes, need at least 11)", pid, data_size);
+        " bytes, need at least 12)", pid, data_size);
     gst_mpegts_section_unref (res);
     return NULL;
   }
@@ -1318,9 +1321,42 @@ gst_mpegts_section_packetize (GstMpegtsSection * section, gsize * output_size)
   return section->data;
 }
 
+static void
+gst_mpegts_section_transform_to_string (const GValue * src_value,
+    GValue * dest_value)
+{
+  gchar *s;
+  GstMpegtsSection *section;
+
+  g_return_if_fail (G_IS_VALUE (src_value));
+  g_return_if_fail (G_IS_VALUE (dest_value));
+  g_return_if_fail (G_VALUE_HOLDS (src_value, GST_TYPE_MPEGTS_SECTION));
+  g_return_if_fail (G_VALUE_HOLDS (dest_value, G_TYPE_STRING)
+      || G_VALUE_HOLDS (dest_value, G_TYPE_POINTER));
+
+  section = g_value_get_boxed (src_value);
+
+  if (section == NULL) {
+    g_value_set_static_string (dest_value, "");
+    return;
+  }
+
+  s = g_strdup_printf
+      ("type=%d pid=0x%04X table_id=0x%02X subtable_extension=0x%04X version_number=0x%02X section_number=%d last_section_number=%d%s",
+      section->section_type, section->pid, section->table_id,
+      section->subtable_extension, section->version_number,
+      section->section_number, section->last_section_number,
+      section->current_next_indicator ? " current_next_indicator=true" : "");
+
+  g_value_take_string (dest_value, s);
+}
+
 void
 __initialize_sections (void)
 {
   /* FIXME : Temporary hack to initialize section gtype */
   _gst_mpegts_section_type = gst_mpegts_section_get_type ();
+
+  g_value_register_transform_func (_gst_mpegts_section_type,
+      G_TYPE_STRING, gst_mpegts_section_transform_to_string);
 }

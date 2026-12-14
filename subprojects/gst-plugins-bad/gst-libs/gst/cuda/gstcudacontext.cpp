@@ -21,12 +21,9 @@
 #include "config.h"
 #endif
 
-#include "gstcudaloader.h"
-#include "gstcudacontext.h"
-#include "gstcudautils.h"
-#include "gstcudamemory.h"
-#include "gstcuda-private.h"
-#include "gstcudaloader-private.h"
+#include <gst/cuda/gstcuda.h>
+#include <gst/cuda/gstcuda-private.h>
+#include <gst/cuda/gstcudaloader-private.h>
 
 #ifdef G_OS_WIN32
 #include <gst/d3d11/gstd3d11.h>
@@ -55,7 +52,7 @@ enum
   PROP_VIRTUAL_MEMORY,
   PROP_OS_HANDLE,
   PROP_STREAM_ORDERED_ALLOC,
-  PROP_PREFER_STREAM_ORDERED_ALLLOC,
+  PROP_PREFER_STREAM_ORDERED_ALLOC,
   PROP_EXT_INTEROP,
   PROP_DEFAULT_GPU_STACK_SIZE,
 };
@@ -74,6 +71,7 @@ struct _GstCudaContextPrivate
   guint default_gpu_stack_size;
 
   gint tex_align;
+  gsize video_align;
 
   GHashTable *accessible_peer;
   gboolean owns_context;
@@ -135,7 +133,7 @@ gst_cuda_context_class_init (GstCudaContextClass * klass)
    */
   g_object_class_install_property (gobject_class, PROP_VIRTUAL_MEMORY,
       g_param_spec_boolean ("virtual-memory", "Virtual Memory",
-          "Whether virtual memory management is supporte or not", FALSE,
+          "Whether virtual memory management is supported or not", FALSE,
           (GParamFlags) (G_PARAM_READABLE | G_PARAM_STATIC_STRINGS)));
 
   /**
@@ -166,7 +164,7 @@ gst_cuda_context_class_init (GstCudaContextClass * klass)
    * Since: 1.26
    */
   g_object_class_install_property (gobject_class,
-      PROP_PREFER_STREAM_ORDERED_ALLLOC,
+      PROP_PREFER_STREAM_ORDERED_ALLOC,
       g_param_spec_boolean ("prefer-stream-ordered-alloc",
           "Prefer Stream Ordered Alloc", "Prefers stream ordered allocation",
           FALSE, (GParamFlags) (G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
@@ -224,7 +222,7 @@ gst_cuda_context_set_property (GObject * object, guint prop_id,
     case PROP_DEVICE_ID:
       priv->device_id = g_value_get_uint (value);
       break;
-    case PROP_PREFER_STREAM_ORDERED_ALLLOC:
+    case PROP_PREFER_STREAM_ORDERED_ALLOC:
       g_mutex_lock (&priv->lock);
       priv->prefer_stream_ordered_alloc = g_value_get_boolean (value);
       g_mutex_unlock (&priv->lock);
@@ -279,7 +277,7 @@ gst_cuda_context_get_property (GObject * object, guint prop_id,
     case PROP_STREAM_ORDERED_ALLOC:
       g_value_set_boolean (value, priv->stream_ordered_alloc_supported);
       break;
-    case PROP_PREFER_STREAM_ORDERED_ALLLOC:
+    case PROP_PREFER_STREAM_ORDERED_ALLOC:
       g_mutex_lock (&priv->lock);
       g_value_set_boolean (value, priv->prefer_stream_ordered_alloc);
       g_mutex_unlock (&priv->lock);
@@ -296,8 +294,19 @@ gst_cuda_context_get_property (GObject * object, guint prop_id,
   }
 }
 
+/**
+ * gst_cuda_context_find_dxgi_adapter_luid:
+ * @cuda_device: (type gint): a CUDA device index
+ *
+ * Finds the DXGI adapter LUID corresponding to the given CUDA device.
+ * This is useful for matching CUDA devices with Direct3D adapters on Windows.
+ *
+ * Returns: The DXGI adapter LUID or 0 if not found or on non-Windows platforms
+ *
+ * Since: 1.30
+ */
 #ifdef G_OS_WIN32
-static gint64
+gint64
 gst_cuda_context_find_dxgi_adapter_luid (CUdevice cuda_device)
 {
   gint64 ret = 0;
@@ -335,7 +344,14 @@ gst_cuda_context_find_dxgi_adapter_luid (CUdevice cuda_device)
 
   return ret;
 }
+#else
+gint64
+gst_cuda_context_find_dxgi_adapter_luid (CUdevice cuda_device)
+{
+  return 0;
+}
 #endif
+
 static gboolean
 init_cuda_ctx (void)
 {
@@ -356,7 +372,7 @@ init_cuda_ctx (void)
 
 /* *INDENT-OFF* */
 static gboolean
-gst_create_cucontext (guint * device_id, CUcontext * context)
+gst_create_cucontext (guint * device_id, guint flags, CUcontext * context)
 {
   CUcontext cuda_ctx;
   CUdevice cdev = 0, cuda_dev = -1;
@@ -399,7 +415,7 @@ gst_create_cucontext (guint * device_id, CUcontext * context)
     return FALSE;
   }
 
-  if (!gst_cuda_result (CuCtxCreate (&cuda_ctx, 0, cuda_dev))) {
+  if (!gst_cuda_result (CuCtxCreate (&cuda_ctx, flags, cuda_dev))) {
     GST_WARNING ("Failed to create CUDA context for cuda device %d", cuda_dev);
     return FALSE;
   }
@@ -522,11 +538,29 @@ gst_cuda_context_finalize (GObject * object)
 GstCudaContext *
 gst_cuda_context_new (guint device_id)
 {
+  return gst_cuda_context_new_with_flags (device_id,
+      CU_CTX_SCHED_BLOCKING_SYNC);
+}
+
+/**
+ * gst_cuda_context_new_with_flags:
+ * @device_id: device-id for creating #GstCudaContext
+ * @flags: CUDA context creation flags passed to CuCtxCreate
+ *
+ * Creates a #GstCudaContext for @device_id with the given @flags.
+ *
+ * Returns: (transfer full) (nullable): a new #GstCudaContext or %NULL on failure
+ *
+ * Since: 1.30
+ */
+GstCudaContext *
+gst_cuda_context_new_with_flags (guint device_id, guint flags)
+{
   CUcontext old_ctx;
   CUcontext ctx;
   GstCudaContext *self;
 
-  if (!gst_create_cucontext (&device_id, &ctx)) {
+  if (!gst_create_cucontext (&device_id, flags, &ctx)) {
     return nullptr;
   }
 
@@ -571,10 +605,11 @@ gst_cuda_context_push (GstCudaContext * ctx)
 
 /**
  * gst_cuda_context_pop:
+ * @cuda_ctx: (type gpointer) (out) (optional) (transfer none): the popped CUDA context
  *
  * Pops the current CUDA context from CPU thread
  *
- * Returns: %TRUE if @ctx was pushed without error.
+ * Returns: %TRUE if the current context was popped without error.
  *
  * Since: 1.22
  */
@@ -623,6 +658,12 @@ gst_cuda_context_get_texture_alignment (GstCudaContext * ctx)
   return ctx->priv->tex_align;
 }
 
+gsize
+gst_cuda_context_get_video_alignment (GstCudaContext * context)
+{
+  return context->priv->video_align;
+}
+
 /**
  * gst_cuda_context_can_access_peer:
  * @ctx: a #GstCudaContext
@@ -653,10 +694,10 @@ gst_cuda_context_can_access_peer (GstCudaContext * ctx, GstCudaContext * peer)
 
 /**
  * gst_cuda_context_new_wrapped:
- * @handler: A
+ * @handler: (type gpointer): A
  * [CUcontext](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__TYPES.html#group__CUDA__TYPES_1gf9f5bd81658f866613785b3a0bb7d7d9)
  * to wrap
- * @device: A
+ * @device: (type gint): A
  * [CUDevice](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__TYPES.html#group__CUDA__TYPES_1gf9f5bd81658f866613785b3a0bb7d7d9)
  * to wrap
  *
@@ -673,6 +714,7 @@ gst_cuda_context_new_wrapped (CUcontext handler, CUdevice device)
 {
   GList *iter;
   gint tex_align = 0;
+  gint tex_pitch_align = 0;
   GstCudaContext *self;
   size_t default_gpu_stack_size;
 
@@ -689,11 +731,25 @@ gst_cuda_context_new_wrapped (CUcontext handler, CUdevice device)
     return nullptr;
   }
 
+  if (!gst_cuda_result (CuDeviceGetAttribute (&tex_pitch_align,
+              CU_DEVICE_ATTRIBUTE_TEXTURE_PITCH_ALIGNMENT, device)) ||
+      tex_pitch_align <= 0 || tex_align <= 0) {
+    GST_ERROR ("Could not get texture pitch alignment for %d", device);
+
+    return nullptr;
+  }
+
   self = (GstCudaContext *)
       g_object_new (GST_TYPE_CUDA_CONTEXT, "cuda-device-id", device, nullptr);
   self->priv->context = handler;
   self->priv->device = device;
   self->priv->tex_align = tex_align;
+  self->priv->video_align = tex_align;
+  if (tex_align != tex_pitch_align) {
+    self->priv->video_align = (gsize) tex_align /
+        gst_util_greatest_common_divisor (tex_align, tex_pitch_align) *
+        tex_pitch_align;
+  }
 
   gst_cuda_context_push (self);
   if (CuCtxGetLimit (&default_gpu_stack_size,

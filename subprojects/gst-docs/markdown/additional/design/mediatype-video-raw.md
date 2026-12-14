@@ -1753,3 +1753,135 @@
           default rstride: width * 8
           default size:    rstride (image) * height
 ```
+
+- **"RGBA\_F16LE"** RGB with alpha channel last, 16-bit floating point (half)
+  per channel, LE
+
+```
+       +--+--+--+--+ +--+--+--+--+
+       |R0|G0|B0|A0| |R1|G1|B1|A1| ...
+       +--+--+--+--+ +--+--+--+--+
+
+        Component 0: R
+          depth:           16 LE (IEEE 754 half)
+          pstride:         8
+          offset:          0
+
+        Component 1: G
+          depth:           16 LE (IEEE 754 half)
+          pstride:         8
+          offset:          2
+
+        Component 2: B
+          depth:           16 LE (IEEE 754 half)
+          pstride:         8
+          offset:          4
+
+        Component 3: A
+          depth:           16 LE (IEEE 754 half)
+          pstride:         8
+          offset:          6
+
+        Image
+          default rstride: width * 8
+          default size:    rstride (image) * height
+```
+
+- **"RGBA\_F16BE"** RGB with alpha channel last, 16-bit floating point (half)
+  per channel, BE
+
+```
+       +--+--+--+--+ +--+--+--+--+
+       |R0|G0|B0|A0| |R1|G1|B1|A1| ...
+       +--+--+--+--+ +--+--+--+--+
+
+        Component 0: R
+          depth:           16 BE (IEEE 754 half)
+          pstride:         8
+          offset:          0
+
+        Component 1: G
+          depth:           16 BE (IEEE 754 half)
+          pstride:         8
+          offset:          2
+
+        Component 2: B
+          depth:           16 BE (IEEE 754 half)
+          pstride:         8
+          offset:          4
+
+        Component 3: A
+          depth:           16 BE (IEEE 754 half)
+          pstride:         8
+          offset:          6
+
+        Image
+          default rstride: width * 8
+          default size:    rstride (image) * height
+```
+
+- **"RGBA\_F32LE"** RGB with alpha channel last, 32-bit floating point
+  per channel, LE
+
+```
+       +--+--+--+--+ +--+--+--+--+
+       |R0|G0|B0|A0| |R1|G1|B1|A1| ...
+       +--+--+--+--+ +--+--+--+--+
+
+        Component 0: R
+          depth:           32 LE (IEEE 754 single)
+          pstride:         16
+          offset:          0
+
+        Component 1: G
+          depth:           32 LE (IEEE 754 single)
+          pstride:         16
+          offset:          4
+
+        Component 2: B
+          depth:           32 LE (IEEE 754 single)
+          pstride:         16
+          offset:          8
+
+        Component 3: A
+          depth:           32 LE (IEEE 754 single)
+          pstride:         16
+          offset:          12
+
+        Image
+          default rstride: width * 16
+          default size:    rstride (image) * height
+```
+
+- **"RGBA\_F32BE"** RGB with alpha channel last, 32-bit floating point
+  per channel, BE
+
+```
+       +--+--+--+--+ +--+--+--+--+
+       |R0|G0|B0|A0| |R1|G1|B1|A1| ...
+       +--+--+--+--+ +--+--+--+--+
+
+        Component 0: R
+          depth:           32 BE (IEEE 754 single)
+          pstride:         16
+          offset:          0
+
+        Component 1: G
+          depth:           32 BE (IEEE 754 single)
+          pstride:         16
+          offset:          4
+
+        Component 2: B
+          depth:           32 BE (IEEE 754 single)
+          pstride:         16
+          offset:          8
+
+        Component 3: A
+          depth:           32 BE (IEEE 754 single)
+          pstride:         16
+          offset:          12
+
+        Image
+          default rstride: width * 16
+          default size:    rstride (image) * height
+```

@@ -23,6 +23,7 @@
 
 #include <QThread>
 #include <QMutex>
+#include <QColor>
 
 #include <gst/gl/gl.h>
 
@@ -35,6 +36,7 @@ QT_FORWARD_DECLARE_CLASS(QQmlComponent)
 QT_FORWARD_DECLARE_CLASS(QQuickItem)
 QT_FORWARD_DECLARE_CLASS(GstAnimationDriver)
 QT_FORWARD_DECLARE_CLASS(GstBackingSurface)
+QT_FORWARD_DECLARE_CLASS(QRhi)
 
 class GstQt6QuickRenderer : public QObject
 {
@@ -56,6 +58,7 @@ public:
     void setSize(int w, int h);
 
     GstGLMemory *generateOutput(GstClockTime input_ns);
+    bool generateInto(GstClockTime input_ns, GstGLMemory *input_gl_mem);
 
     /* cleanup any resources.  Any use of this object after calling this
      * function may result in undefined behaviour */
@@ -66,14 +69,23 @@ public:
     QQuickItem *rootItem() const;
     bool setRootItem(QQuickItem *root);
 
+    bool needsGenerate();
+    void setNeedsGenerateCallback(GCallback cb, gpointer data, GDestroyNotify destroy);
+
+    void setBackgroundColour(QColor color);
+    QColor backgroundColour();
+
 private slots:
     void initializeQml();
+    void sceneChanged();
+    void renderRequested();
 
 private:
     void init();
     void ensureFbo();
 
     void updateSizes();
+    void generate(GstClockTime input_ns);
 
     static void render_gst_gl_c (GstGLContext * context, GstQt6QuickRenderer * self) { self->renderGstGL (); }
     void renderGstGL ();
@@ -100,14 +112,26 @@ private:
     QQmlComponent *m_qmlComponent;
     QQuickItem *m_rootItem;
     QQuickItem *m_setRootItem;
+    /* Qt Quick's rendering interface, created by us (see initializeGstGL()) */
+    QRhi *m_rhi = nullptr;
 
     GstGLBaseMemoryAllocator *gl_allocator;
     GstGLAllocationParams *gl_params;
     GstVideoInfo v_info;
     GstGLMemory *gl_mem;
+    GstMemory* previous_gl_mem;
 
     QString m_errorString;
     struct SharedRenderData *m_sharedRenderData;
+
+    bool m_needsPolish = true;
+    bool m_needsSync = true;
+    GCallback m_needsGenerateCallback;
+    gpointer m_needsGenerateCallbackData;
+    GDestroyNotify m_needsGenerateCallbackDestroy;
+
+    void callNeedsGenerateCB();
+    QColor m_backgroundColour;
 };
 
 class Qt6CreateSurfaceWorker : public QObject

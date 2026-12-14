@@ -96,6 +96,7 @@ struct _GstH266Parse
   gboolean have_vps_in_frame;
   gboolean have_sps_in_frame;
   gboolean have_pps_in_frame;
+  gboolean have_vcl_in_frame;
 
   gboolean first_frame;
 
@@ -103,6 +104,9 @@ struct _GstH266Parse
   GstBuffer *vps_nals[GST_H266_MAX_VPS_COUNT];
   GstBuffer *sps_nals[GST_H266_MAX_SPS_COUNT];
   GstBuffer *pps_nals[GST_H266_MAX_PPS_COUNT];
+
+  GstH266OPI opi;
+  gboolean have_opi;
 
   /* FFI SEI Info we need to keep track of */
   GstH266FrameFieldInfo sei_frame_field;
@@ -120,13 +124,18 @@ struct _GstH266Parse
   gboolean predicted;
   gboolean bidirectional;
   gboolean header;
-  gboolean framerate_from_caps;
   /* AU state */
   gboolean picture_start;
   guint last_nuh_layer_id;
 
   GstVideoParseUserData user_data;
   GstVideoParseUserDataUnregistered user_data_unregistered;
+  GstH274DigitallySignedContentInitialization dsc_initialization;
+  guint dsc_initialization_state;
+  GstH274DigitallySignedContentSelection dsc_selection;
+  guint dsc_selection_state;
+  GstH274DigitallySignedContentVerification dsc_verification;
+  guint dsc_verification_state;
 
   /* props */
   gint interval;

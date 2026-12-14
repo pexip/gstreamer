@@ -23,6 +23,9 @@
 #endif
 
 #include "gstvkutils.h"
+#include "gstvkformat-private.h"
+#include "gstvkphysicaldevice-private.h"
+#include "gstvkrequestedextensions.h"
 
 /**
  * SECTION:vkutils
@@ -196,8 +199,40 @@ static void
 _vk_display_context_query (GstElement * element,
     GstVulkanDisplay ** display_ptr)
 {
+  GstContext *context;
+  GstVulkanDisplay *display = NULL;
+
   gst_vulkan_global_context_query (element,
       GST_VULKAN_DISPLAY_CONTEXT_TYPE_STR);
+
+  /* in case display_ptr does not alias the element's own field */
+  context = gst_element_get_context (element,
+      GST_VULKAN_DISPLAY_CONTEXT_TYPE_STR);
+  if (context) {
+    if (gst_context_get_vulkan_display (context, &display) && !*display_ptr)
+      *display_ptr = g_steal_pointer (&display);
+    gst_clear_object (&display);
+    gst_context_unref (context);
+  }
+}
+
+static void
+_vk_instance_context_retrieve (GstElement * element,
+    GstVulkanInstance ** instance_ptr)
+{
+  GstContext *context;
+  GstVulkanInstance *instance = NULL;
+
+  context = gst_element_get_context (element,
+      GST_VULKAN_INSTANCE_CONTEXT_TYPE_STR);
+  if (!context)
+    return;
+
+  if (gst_context_get_vulkan_instance (context, &instance) && !*instance_ptr)
+    *instance_ptr = g_steal_pointer (&instance);
+
+  gst_clear_object (&instance);
+  gst_context_unref (context);
 }
 
 /*  4) Create a context by itself and post a GST_MESSAGE_HAVE_CONTEXT
@@ -259,13 +294,55 @@ gst_vulkan_ensure_element_data (GstElement * element,
     gst_vulkan_global_context_query (element,
         GST_VULKAN_INSTANCE_CONTEXT_TYPE_STR);
 
-    /* Neighbour found and it updated the display */
+    _vk_instance_context_retrieve (element, instance_ptr);
+
+    /* Neighbour or application set an instance context */
     if (!*instance_ptr) {
+
       /* If no neighboor, or application not interested, use system default */
       *instance_ptr = gst_vulkan_instance_new ();
 
       context = gst_context_new (GST_VULKAN_INSTANCE_CONTEXT_TYPE_STR, TRUE);
       gst_context_set_vulkan_instance (context, *instance_ptr);
+
+      /* Collect instance extensions requested by neighbour elements (e.g. AMF),
+       * enumerate instance capabilities, enable those names, then open. */
+      {
+        GstContext *merged_req = NULL;
+        gchar **requested_instance_exts = NULL;
+        gchar **p;
+
+        gst_vulkan_requested_extensions_global_context_query (element,
+            GST_VULKAN_REQUESTED_INSTANCE_EXTENSIONS_CONTEXT_TYPE_STR);
+        merged_req =
+            gst_vulkan_element_get_merged_requested_instance_extensions_context
+            (element);
+        if (merged_req) {
+          requested_instance_exts =
+              gst_vulkan_requested_extensions_context_dup_extensions
+              (merged_req);
+          gst_context_unref (merged_req);
+        }
+        if (requested_instance_exts) {
+          if (!gst_vulkan_instance_fill_info (*instance_ptr, &error)) {
+            GST_ELEMENT_ERROR (element, RESOURCE, NOT_FOUND,
+                ("Failed to prepare vulkan instance"), ("%s", error->message));
+            g_strfreev (requested_instance_exts);
+            gst_clear_context (&context);
+            gst_object_unref (*instance_ptr);
+            *instance_ptr = NULL;
+            g_clear_error (&error);
+            return FALSE;
+          }
+          for (p = requested_instance_exts; *p; p++) {
+            if (!gst_vulkan_instance_enable_extension (*instance_ptr, *p)) {
+              GST_INFO_OBJECT (*instance_ptr,
+                  "Could not enable requested instance extension %s", *p);
+            }
+          }
+          g_strfreev (requested_instance_exts);
+        }
+      }
     }
 
     if (!gst_vulkan_instance_open (*instance_ptr, &error)) {
@@ -336,21 +413,68 @@ gst_vulkan_ensure_element_device (GstElement * element,
 
   if (!gst_vulkan_device_run_context_query (element, device_ptr)) {
     GError *error = NULL;
+
     GST_CAT_INFO_OBJECT (GST_CAT_CONTEXT, element,
         "No device retrieved from peer elements");
 
-    /* If no neighboor, or application not interested, use system default by device id */
-    *device_ptr =
-        gst_vulkan_instance_create_device_with_index (instance, device_id,
-        &error);
+    /* Allow an application to override device construction via the
+     * GstVulkanInstance::create-device signal. If no handler claims it,
+     * fall back to the default device construction. We cannot use
+     * gst_vulkan_instance_create_device_with_index() here because that
+     * also opens the device immediately, leaving no window to enable
+     * neighbour-requested extensions. */
+    g_signal_emit_by_name (instance, "create-device", device_id, device_ptr);
+    if (!*device_ptr)
+      *device_ptr = gst_vulkan_device_new_with_index (instance, device_id);
 
     if (!*device_ptr) {
       GST_ELEMENT_ERROR (element, RESOURCE, NOT_FOUND,
-          ("Failed to create vulkan device"),
-          ("%s", error ? error->message : ""));
-      g_clear_error (&error);
+          ("Failed to create vulkan device"), (NULL));
       return FALSE;
     }
+
+    /* Collect device extensions requested by neighbours; enable them on the
+     * new device before gst_vulkan_device_open(). Pipeline-only negotiation
+     * (no NEED_CONTEXT to the application). Application create-device handlers
+     * should do the same if they substitute a device. */
+    {
+      GstQuery *query;
+      GstContext *merged_req = NULL;
+      gchar **requested_device_exts = NULL;
+      gchar **p;
+
+      query =
+          gst_vulkan_requested_extensions_local_context_query (element,
+          GST_VULKAN_REQUESTED_DEVICE_EXTENSIONS_CONTEXT_TYPE_STR, instance);
+      if (query) {
+        gst_query_parse_context (query, &merged_req);
+        if (merged_req) {
+          requested_device_exts =
+              gst_vulkan_requested_extensions_context_dup_extensions
+              (merged_req);
+        }
+        gst_query_unref (query);
+      }
+      if (requested_device_exts) {
+        for (p = requested_device_exts; *p; p++) {
+          if (!gst_vulkan_device_enable_extension (*device_ptr, *p)) {
+            GST_INFO_OBJECT (*device_ptr,
+                "Could not enable requested device extension %s", *p);
+          }
+        }
+        g_strfreev (requested_device_exts);
+      }
+    }
+
+    if (!gst_vulkan_device_open (*device_ptr, &error)) {
+      GST_ELEMENT_ERROR (element, RESOURCE, NOT_FOUND,
+          ("Failed to open vulkan device"),
+          ("%s", error ? error->message : ""));
+      g_clear_error (&error);
+      gst_clear_object (device_ptr);
+      return FALSE;
+    }
+
     GST_CAT_INFO_OBJECT (GST_CAT_CONTEXT, element,
         "Created a new device from %s",
         (*device_ptr)->physical_device->properties.deviceName);
@@ -525,12 +649,64 @@ gst_vulkan_get_or_create_image_view (GstVulkanImageMemory * image)
   return gst_vulkan_get_or_create_image_view_with_info (image, NULL);
 }
 
+/* Returns the part of the image usage that @format supports, e.g. without
+ * VIDEO_DECODE_DST for a plane view of a decoded image, or without STORAGE for
+ * an NV12 view of an EXTENDED_USAGE image. DRM modifier tiling keeps the whole
+ * usage, as the format properties don't cover it. */
+static VkImageUsageFlags
+_get_view_usage (GstVulkanImageMemory * image, VkFormat format)
+{
+  GstVulkanFormatProperties props = { 0, };
+  VkImageTiling tiling = image->create_info.tiling;
+
+  if (tiling != VK_IMAGE_TILING_OPTIMAL && tiling != VK_IMAGE_TILING_LINEAR)
+    return image->create_info.usage;
+
+  gst_vulkan_physical_device_get_format_properties
+      (image->device->physical_device, format, &props);
+
+  return image->create_info.usage & gst_vulkan_format_features_to_usage
+      (tiling == VK_IMAGE_TILING_LINEAR ?
+      props.linear_tiling_feat : props.optimal_tiling_feat);
+}
+
+/* Only a view with a format other than the image's own, or extended usage
+ * case, may not support the image usage */
+static gboolean
+_view_needs_usage_check (GstVulkanImageMemory * image, VkFormat format)
+{
+  return format != image->create_info.format
+      || (image->create_info.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
+}
+
+/* VkImageViewUsageCreateInfo is core since Vulkan 1.1, or comes with
+ * VK_KHR_maintenance2 */
+static gboolean
+_can_restrict_view_usage (GstVulkanDevice * device)
+{
+  if (gst_vulkan_physical_device_check_api_version (device->physical_device,
+          1, 1, 0))
+    return TRUE;
+
+#if defined(VK_KHR_maintenance2)
+  return gst_vulkan_device_is_extension_enabled (device,
+      VK_KHR_MAINTENANCE_2_EXTENSION_NAME);
+#else
+  return FALSE;
+#endif
+}
+
 /**
  * gst_vulkan_get_or_create_image_view_with_info
  * @image: a #GstVulkanImageMemory
  * @create_info: (nullable): a VkImageViewCreateInfo
  *
  * Create a new #GstVulkanImageView with a specific @create_info.
+ *
+ * A new view gets only the part of @image's usage its format supports,
+ * unless @create_info already chains a VkImageViewUsageCreateInfo (requires
+ * Vulkan 1.1 or VK_KHR_maintenance2). Existing views are reused regardless of
+ * the pNext chain.
  *
  * Returns: (transfer full): a #GstVulkanImageView for @image matching the
  *                           original layout and format of @image
@@ -542,6 +718,8 @@ gst_vulkan_get_or_create_image_view_with_info (GstVulkanImageMemory * image,
     const VkImageViewCreateInfo * create_info)
 {
   VkImageViewCreateInfo _create_info;
+  VkImageViewUsageCreateInfo usage_info;
+  VkImageUsageFlags view_usage;
   GstVulkanImageView *ret;
 
   if (!create_info) {
@@ -549,20 +727,212 @@ gst_vulkan_get_or_create_image_view_with_info (GstVulkanImageMemory * image,
         &_create_info);
     create_info = &_create_info;
   } else {
-    g_return_val_if_fail (create_info->format == image->create_info.format,
-        NULL);
     g_return_val_if_fail (create_info->image == image->image, NULL);
+    /* Differing format allowed only for a single-plane view (exactly one
+     * VK_IMAGE_ASPECT_PLANE_n_BIT, nothing else) of a mutable-format
+     * composite multi-plane image -- the one legitimate case this relaxes
+     * for (see gst_vulkan_get_or_create_image_view_for_plane()). Any other
+     * aspect mask combination still requires an exact format match. */
+    g_return_val_if_fail (create_info->format == image->create_info.format
+        || ((image->create_info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)
+            && (create_info->subresourceRange.aspectMask ==
+                VK_IMAGE_ASPECT_PLANE_0_BIT
+                || create_info->subresourceRange.aspectMask ==
+                VK_IMAGE_ASPECT_PLANE_1_BIT
+                || create_info->subresourceRange.aspectMask ==
+                VK_IMAGE_ASPECT_PLANE_2_BIT)), NULL);
   }
 
   ret = gst_vulkan_image_memory_find_view (image,
       (GstVulkanImageMemoryFindViewFunc) find_compatible_view,
       (gpointer) create_info);
-  if (!ret) {
-    ret = gst_vulkan_image_view_new (image, create_info);
-    gst_vulkan_image_memory_add_view (image, ret);
+  if (ret)
+    return ret;
+
+  if (_view_needs_usage_check (image, create_info->format)
+      && !vk_find_struct (create_info->pNext,
+          VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO)) {
+    view_usage = _get_view_usage (image, create_info->format);
+
+    if (view_usage == 0) {
+      GST_WARNING_OBJECT (image->device, "Format %i supports none of the "
+          "image usage 0x%x, not restricting the view usage",
+          create_info->format, image->create_info.usage);
+    } else if (view_usage != image->create_info.usage) {
+      if (!_can_restrict_view_usage (image->device)) {
+        GST_WARNING_OBJECT (image->device, "Restricting the view usage to "
+            "0x%x requires Vulkan 1.1 or VK_KHR_maintenance2", view_usage);
+      } else {
+        /* *INDENT-OFF* */
+        usage_info = (VkImageViewUsageCreateInfo) {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+            .pNext = create_info->pNext,
+            .usage = view_usage,
+        };
+        /* *INDENT-ON* */
+        if (create_info != &_create_info)
+          _create_info = *create_info;
+        _create_info.pNext = &usage_info;
+        create_info = &_create_info;
+      }
+    }
   }
 
+  ret = gst_vulkan_image_view_new (image, create_info);
+  gst_vulkan_image_memory_add_view (image, ret);
+
   return ret;
+}
+
+/**
+ * gst_vulkan_get_or_create_image_view_for_plane:
+ * @buffer: a #GstBuffer holding Vulkan image memories
+ * @info: the #GstVideoInfo describing @buffer's video format
+ * @plane: the video plane index to get a view for
+ * @error: (out) (optional): a #GError to fill on failure
+ *
+ * Like gst_vulkan_get_or_create_image_view(), but also handles @plane being
+ * packed into a single composite #GstVulkanImageMemory (@buffer has one
+ * memory), by deriving a single-plane view via the plane's own format and
+ * VK_IMAGE_ASPECT_PLANE_0_BIT << @plane. That requires the image to be
+ * created with VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; if it is missing, @error is
+ * set and %NULL is returned, as well as if the plane's format supports none
+ * of the image usage. The view's usage is restricted as described in
+ * gst_vulkan_get_or_create_image_view_with_info().
+ *
+ * Any other combination (more than one but fewer memories than planes) fails,
+ * as do formats without planes (e.g. %GST_VIDEO_FORMAT_DMA_DRM).
+ *
+ * Returns: (transfer full) (nullable): a #GstVulkanImageView for @plane, or
+ *          %NULL on failure
+ *
+ * Since: 1.30
+ */
+GstVulkanImageView *
+gst_vulkan_get_or_create_image_view_for_plane (GstBuffer * buffer,
+    const GstVideoInfo * info, guint plane, GError ** error)
+{
+  const GstVulkanFormatInfo *img_finfo;
+  guint n_planes, n_mems;
+  GstMemory *mem;
+  GstVulkanImageMemory *img_mem;
+  GstVulkanImageView *view;
+  VkFormat plane_format;
+
+  g_return_val_if_fail (GST_IS_BUFFER (buffer), NULL);
+  g_return_val_if_fail (info != NULL, NULL);
+
+  n_mems = gst_buffer_n_memory (buffer);
+  n_planes = GST_VIDEO_INFO_N_PLANES (info);
+  if (n_planes == 0) {
+    g_set_error (error, GST_VULKAN_ERROR, GST_VULKAN_FAILED,
+        "Per-plane views are not supported for opaque format %s",
+        gst_video_format_to_string (GST_VIDEO_INFO_FORMAT (info)));
+    return NULL;
+  }
+  g_return_val_if_fail (plane < n_planes, NULL);
+
+  if (n_mems == n_planes) {
+    mem = gst_buffer_peek_memory (buffer, plane);
+    if (!gst_is_vulkan_image_memory (mem)) {
+      g_set_error_literal (error, GST_VULKAN_ERROR, GST_VULKAN_FAILED,
+          "Buffer memory must be a GstVulkanImageMemory");
+      return NULL;
+    }
+    view = gst_vulkan_get_or_create_image_view ((GstVulkanImageMemory *) mem);
+    if (!view) {
+      g_set_error_literal (error, GST_VULKAN_ERROR, GST_VULKAN_FAILED,
+          "Failed to create image view");
+    }
+    return view;
+  }
+
+  if (n_mems != 1) {
+    g_set_error_literal (error, GST_VULKAN_ERROR, GST_VULKAN_FAILED,
+        "Buffers with more than one but fewer memories than video planes "
+        "are not supported");
+    return NULL;
+  }
+
+  mem = gst_buffer_peek_memory (buffer, 0);
+  if (!gst_is_vulkan_image_memory (mem)) {
+    g_set_error_literal (error, GST_VULKAN_ERROR, GST_VULKAN_FAILED,
+        "Buffer memory must be a GstVulkanImageMemory");
+    return NULL;
+  }
+  img_mem = (GstVulkanImageMemory *) mem;
+
+  img_finfo = gst_vulkan_format_get_info (img_mem->create_info.format);
+  if (!img_finfo || !(img_finfo->aspect & (VK_IMAGE_ASPECT_PLANE_0_BIT <<
+              plane))) {
+    g_set_error (error, GST_VULKAN_ERROR, GST_VULKAN_FAILED,
+        "Image of format %i has no plane %u", img_mem->create_info.format,
+        plane);
+    return NULL;
+  }
+
+  /* info is only read, the function just isn't const-correct */
+  plane_format = gst_vulkan_format_from_video_info ((GstVideoInfo *) info,
+      plane);
+  if (plane_format == VK_FORMAT_UNDEFINED) {
+    g_set_error (error, GST_VULKAN_ERROR, GST_VULKAN_FAILED,
+        "No Vulkan format for plane %u of %s", plane,
+        gst_video_format_to_string (GST_VIDEO_INFO_FORMAT (info)));
+    return NULL;
+  }
+
+  /* A view with a format other than the image's own requires a mutable-format
+   * image, e.g. images allocated for video decoding by drivers that don't
+   * allow it for the video profile. */
+  if (plane_format != img_mem->create_info.format
+      && !(img_mem->create_info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
+    g_set_error (error, GST_VULKAN_ERROR, GST_VULKAN_FAILED,
+        "Cannot create a view for plane %u of a composite multi-plane image "
+        "created without VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT", plane);
+    return NULL;
+  }
+
+  /* gst_vulkan_get_or_create_image_view_with_info() restricts the view usage
+   * to what the plane's format supports, but if none of the image usage is
+   * supported, it only warns and creates an invalid view with the whole image
+   * usage. Fail with an error instead. */
+  if (_view_needs_usage_check (img_mem, plane_format)
+      && _get_view_usage (img_mem, plane_format) == 0) {
+    g_set_error (error, GST_VULKAN_ERROR, GST_VULKAN_FAILED,
+        "Format %i of plane %u supports none of the image usage 0x%x",
+        plane_format, plane, img_mem->create_info.usage);
+    return NULL;
+  }
+
+  /* Create plane view with VK_IMAGE_ASPECT_PLANE_X_BIT */
+
+  /* *INDENT-OFF* */
+  VkImageViewCreateInfo view_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .pNext = NULL,
+      .image = img_mem->image,
+      .format = plane_format,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .flags = 0,
+      .components = (VkComponentMapping) {
+          VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+          VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A
+      },
+      .subresourceRange = (VkImageSubresourceRange) {
+          .aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT << plane,
+          .baseMipLevel = 0,
+          .levelCount = 1,
+          .baseArrayLayer = 0,
+          .layerCount = 1,
+      }
+  };
+  /* *INDENT-ON* */
+  view = gst_vulkan_get_or_create_image_view_with_info (img_mem, &view_info);
+  if (!view) {
+    g_set_error_literal (error, GST_VULKAN_ERROR, GST_VULKAN_FAILED,
+        "Failed to create image view with info");
+  }
+  return view;
 }
 
 #define SPIRV_MAGIC_NUMBER_NE 0x07230203

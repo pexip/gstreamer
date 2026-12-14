@@ -18,12 +18,13 @@ if static_build
     subdir_done()
 endif
 
-if not build_gir
+if not gstcheck_dep.found()
     if get_option('doc').enabled()
-        error('Documentation enabled but introspection not built.')
+        error('Documentation enabled but not supported when gstcheck is disabled')
     endif
 
-    message('Introspection not built, won\'t build documentation requiring it')
+    message('gstcheck is disabled, can\'t build the documentation')
+    subdir_done()
 endif
 
 if gst_dep.type_name() == 'internal'
@@ -48,6 +49,15 @@ elif plugins_cache_generator.found()
     )
 else
     warning('GStreamer plugin inspector for documentation not found, can\'t update the cache')
+endif
+
+if not build_gir
+    if get_option('doc').enabled()
+        error('Documentation enabled but introspection not built.')
+    endif
+
+    message('Introspection not built, won\'t build documentation requiring it')
+    subdir_done()
 endif
 
 if get_option('doc').disabled()
@@ -118,9 +128,9 @@ if build_gir
       'webrtc': webrtc_gir[0].full_path(),
       'audio': audio_gir[0].full_path(),
       'transcoder': transcoder_gir[0].full_path(),
+      'codecparsers': codecparsers_gir[0].full_path(),
       'codecs': codecs_gir[0].full_path(),
       'dxva': dxva_gir[0].full_path(),
-      'mse': mse_gir[0].full_path(),
       'analytics': analytics_gir[0].full_path(),
     }
 
@@ -133,11 +143,16 @@ if build_gir
       webrtc_gir[0],
       audio_gir[0],
       transcoder_gir[0],
+      codecparsers_gir[0],
       codecs_gir[0],
       dxva_gir[0],
-      mse_gir[0],
       analytics_gir[0],
     ]
+
+    if gstmse_private_test_dep.found()
+      libs_doc_gi_conf += {'mse': mse_gir[0].full_path()}
+      libs_doc_depends += [mse_gir[0]]
+    endif
 
     if get_variable('gst_cuda_gir', []).length() > 0
         libs_doc_gi_conf += {'cuda': gst_cuda_gir[0].full_path()}

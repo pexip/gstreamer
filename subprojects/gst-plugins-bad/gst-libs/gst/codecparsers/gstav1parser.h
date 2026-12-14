@@ -83,12 +83,31 @@ G_BEGIN_DECLS
 #define GST_AV1_DIV_LUT_BITS                   8
 #define GST_AV1_DIV_LUT_NUM                    (1 << GST_AV1_DIV_LUT_BITS)
 
+/**
+ * GST_AV1_LEB128_MAX_SIZE:
+ *
+ * Maximum number of bytes in an AV1 leb128-encoded value.
+ *
+ * Since: 1.30
+ */
+#define GST_AV1_LEB128_MAX_SIZE                8
+
+/**
+ * GST_AV1_LEB128_MAX_VALUE:
+ *
+ * Maximum value represented by an AV1 leb128-encoded value.
+ *
+ * Since: 1.30
+ */
+#define GST_AV1_LEB128_MAX_VALUE               0xffffffffU
+
 
 typedef struct _GstAV1Parser GstAV1Parser;
 typedef struct _GstAV1ParserState GstAV1ParserState;
 
 typedef struct _GstAV1OBUHeader GstAV1OBUHeader;
 typedef struct _GstAV1OBU GstAV1OBU;
+typedef struct _GstAV1DecoderConfigRecord GstAV1DecoderConfigRecord;
 
 typedef struct _GstAV1SequenceHeaderOBU GstAV1SequenceHeaderOBU;
 typedef struct _GstAV1MetadataOBU GstAV1MetadataOBU;
@@ -595,6 +614,48 @@ struct _GstAV1OBU {
 };
 
 /**
+ * GstAV1DecoderConfigRecord:
+ * @version: configurationVersion, must be 1.
+ * @seq_profile: AV1 sequence profile.
+ * @seq_level_idx_0: AV1 sequence level index.
+ * @seq_tier_0: AV1 sequence tier.
+ * @high_bitdepth: %TRUE if the stream uses high bit depth.
+ * @twelve_bit: %TRUE if the stream uses 12-bit depth.
+ * @monochrome: %TRUE if the stream is monochrome.
+ * @chroma_subsampling_x: Chroma subsampling in the horizontal direction.
+ * @chroma_subsampling_y: Chroma subsampling in the vertical direction.
+ * @chroma_sample_position: Chroma sample position.
+ * @initial_presentation_delay_present: %TRUE if
+ *   @initial_presentation_delay_minus_one is present.
+ * @initial_presentation_delay_minus_one: Initial presentation delay minus one.
+ * @config_obus: Array of identified #GstAV1OBU from the configOBUs field.
+ *
+ * Contains AV1CodecConfigurationRecord data as defined in the AV1 ISOBMFF
+ * mapping specification (see https://aomediacodec.github.io/av1-isobmff/).
+ *
+ * Since: 1.30
+ */
+struct _GstAV1DecoderConfigRecord
+{
+  guint8 version;
+  guint8 seq_profile;
+  guint8 seq_level_idx_0;
+  gboolean seq_tier_0;
+  gboolean high_bitdepth;
+  gboolean twelve_bit;
+  gboolean monochrome;
+  gboolean chroma_subsampling_x;
+  gboolean chroma_subsampling_y;
+  guint8 chroma_sample_position;
+  gboolean initial_presentation_delay_present;
+  guint8 initial_presentation_delay_minus_one;
+  GArray *config_obus;
+
+  /*< private >*/
+  gpointer _gst_reserved[GST_PADDING];
+};
+
+/**
  * GstAV1OperatingPoint:
  * @seq_level_idx: specifies the level that the coded video sequence conforms to.
  * @seq_tier: specifies the tier that the coded video sequence conforms to.
@@ -631,8 +692,8 @@ struct _GstAV1OperatingPoint {
   guint8 seq_tier;
   guint16 idc;
   gboolean decoder_model_present_for_this_op;
-  guint8 decoder_buffer_delay;
-  guint8 encoder_buffer_delay;
+  guint32 decoder_buffer_delay;
+  guint32 encoder_buffer_delay;
   gboolean low_delay_mode_flag;
   gboolean initial_display_delay_present_for_this_op;
   guint8 initial_display_delay_minus_1;
@@ -873,12 +934,22 @@ struct _GstAV1SequenceHeaderOBU {
  *   country code by Annex B of Recommendation ITU-T T.35.
  * @itu_t_t35_payload_bytes: shall be bytes containing data registered as specified in
  *   Recommendation ITU-T T.35.
+ * @itu_t_t35_payload_size: the size of @itu_t_t35_payload_bytes. (Since: 1.30)
  */
 struct _GstAV1MetadataITUT_T35 {
   guint8 itu_t_t35_country_code;
   guint8 itu_t_t35_country_code_extention_byte;
   /* itu_t_t35_payload_bytes - not specified at this spec */
   guint8 *itu_t_t35_payload_bytes;
+
+  /**
+   * GstAV1MetadataITUT_T35.itu_t_t35_payload_size:
+   *
+   * Contains the byte size of @itu_t_t35_payload_bytes.
+   *
+   * Since: 1.30
+   */
+  guint itu_t_t35_payload_size;
 };
 
 /**
@@ -1047,7 +1118,7 @@ struct _GstAV1MetadataTimecode {
   gboolean full_timestamp_flag;
   gboolean discontinuity_flag;
   gboolean cnt_dropped_flag;
-  guint8 n_frames;
+  guint16 n_frames;
   gboolean seconds_flag;
   guint8 seconds_value;
   gboolean minutes_flag;
@@ -1222,7 +1293,7 @@ struct _GstAV1TileInfo {
   gint width_in_sbs_minus_1[GST_AV1_MAX_TILE_COLS];
   gint height_in_sbs_minus_1[GST_AV1_MAX_TILE_ROWS];
   gint tile_size_bytes_minus_1;
-  guint8 context_update_tile_id;
+  guint16 context_update_tile_id;
 
   guint32 mi_col_starts[GST_AV1_MAX_TILE_COLS + 1]; /* MiColStarts */
   guint32 mi_row_starts[GST_AV1_MAX_TILE_ROWS + 1]; /* MiRowStarts */
@@ -1753,8 +1824,8 @@ struct _GstAV1TileGroupOBUEntry {
  */
 struct _GstAV1TileGroupOBU {
   gboolean tile_start_and_end_present_flag;
-  guint8 tg_start;
-  guint8 tg_end;
+  guint16 tg_start;
+  guint16 tg_end;
   GstAV1TileGroupOBUEntry entry[GST_AV1_MAX_TILE_COUNT];
 
   guint32 num_tiles; /* NumTiles */
@@ -1889,6 +1960,26 @@ GstAV1Parser * gst_av1_parser_new (void);
 
 GST_CODEC_PARSERS_API
 void gst_av1_parser_free (GstAV1Parser * parser);
+
+GST_CODEC_PARSERS_API
+GstBuffer * gst_av1_build_obu_buffer (GstAV1OBU * obu, gboolean write_size_field);
+
+GST_CODEC_PARSERS_API
+GstAV1ParserResult
+gst_av1_parser_parse_decoder_config_record (GstAV1Parser * parser,
+    const guint8 * data, gsize size, GstAV1DecoderConfigRecord ** config);
+
+GST_CODEC_PARSERS_API
+GstBuffer * gst_av1_create_decoder_config_record_buffer
+    (const GstAV1DecoderConfigRecord * config);
+
+GST_CODEC_PARSERS_API
+void gst_av1_decoder_config_record_free (GstAV1DecoderConfigRecord * config);
+
+GST_CODEC_PARSERS_API
+gboolean gst_av1_parser_create_decoder_config_record_from_sequence_header
+    (GstAV1Parser * parser, const guint8 * seq_hdr_data,
+     gsize seq_hdr_data_size, GstAV1DecoderConfigRecord ** config);
 
 G_END_DECLS
 

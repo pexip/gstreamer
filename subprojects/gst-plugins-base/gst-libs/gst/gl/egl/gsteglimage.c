@@ -50,59 +50,10 @@
 #include "gst/gl/egl/gstglcontext_egl_private.h"
 #include "gst/gl/egl/gstgldisplay_egl.h"
 
+#include "ext/drm_fourcc.h"
+
 #if GST_GL_HAVE_DMABUF
 #include <gst/allocators/gstdmabuf.h>
-#ifdef HAVE_LIBDRM
-#include <drm_fourcc.h>
-#endif
-
-#ifndef DRM_FORMAT_R8
-#define DRM_FORMAT_R8 fourcc_code('R', '8', ' ', ' ')
-#endif
-
-#ifndef DRM_FORMAT_RG88
-#define DRM_FORMAT_RG88 fourcc_code('R', 'G', '8', '8')
-#endif
-
-#ifndef DRM_FORMAT_GR88
-#define DRM_FORMAT_GR88 fourcc_code('G', 'R', '8', '8')
-#endif
-
-#ifndef DRM_FORMAT_NV24
-#define DRM_FORMAT_NV24 fourcc_code('N', 'V', '2', '4')
-#endif
-#endif
-
-#ifndef DRM_FORMAT_BGRA1010102
-#define DRM_FORMAT_BGRA1010102  fourcc_code('B', 'A', '3', '0')
-#endif
-
-#ifndef DRM_FORMAT_RGBA1010102
-#define DRM_FORMAT_RGBA1010102  fourcc_code('R', 'A', '3', '0')
-#endif
-
-#ifndef DRM_FORMAT_R16
-#define DRM_FORMAT_R16          fourcc_code('R', '1', '6', ' ')
-#endif
-
-#ifndef DRM_FORMAT_GR1616
-#define DRM_FORMAT_GR1616       fourcc_code('G', 'R', '3', '2')
-#endif
-
-#ifndef DRM_FORMAT_RG1616
-#define DRM_FORMAT_RG1616       fourcc_code('R', 'G', '3', '2')
-#endif
-
-#ifndef DRM_FORMAT_ABGR2101010
-#define DRM_FORMAT_ABGR2101010    fourcc_code('A', 'B', '3', '0')
-#endif
-
-#ifndef DRM_FORMAT_RGBA1010102
-#define DRM_FORMAT_RGBA1010102    fourcc_code('R', 'A', '3', '0')
-#endif
-
-#ifndef DRM_FORMAT_ABGR16161616
-#define DRM_FORMAT_ABGR16161616   fourcc_code('A', 'B', '4', '8')
 #endif
 
 #ifndef EGL_LINUX_DMA_BUF_EXT
@@ -147,10 +98,6 @@
 
 #ifndef EGL_DMA_BUF_PLANE2_PITCH_EXT
 #define EGL_DMA_BUF_PLANE2_PITCH_EXT 0x327A
-#endif
-
-#ifndef DRM_FORMAT_MOD_LINEAR
-#define DRM_FORMAT_MOD_LINEAR 0ULL
 #endif
 
 #ifndef EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT
@@ -314,7 +261,7 @@ _gst_egl_image_create (GstGLContext * context, guint target,
   EGLImageKHR img = EGL_NO_IMAGE_KHR;
   GstGLDisplayEGL *display_egl;
   guint attrib_len = 0;
-
+  gboolean needs_context = TRUE;
 
   display_egl = gst_gl_display_egl_from_gl_display (context->display);
   if (!display_egl) {
@@ -326,7 +273,17 @@ _gst_egl_image_create (GstGLContext * context, guint target,
       (EGLDisplay) gst_gl_display_get_handle (GST_GL_DISPLAY (display_egl));
   gst_object_unref (display_egl);
 
-  if (target != EGL_LINUX_DMA_BUF_EXT)
+#ifdef EGL_LINUX_DMA_BUF_EXT
+  if (target == EGL_LINUX_DMA_BUF_EXT)
+    needs_context = FALSE;
+#endif
+
+#ifdef EGL_NATIVE_BUFFER_ANDROID
+  if (target == EGL_NATIVE_BUFFER_ANDROID)
+    needs_context = FALSE;
+#endif
+
+  if (needs_context)
     egl_context = (EGLContext) gst_gl_context_get_gl_context (context);
 
   if (attribs)
@@ -446,6 +403,59 @@ static void
 _destroy_egl_image (GstEGLImage * image, gpointer user_data)
 {
   _gst_egl_image_destroy (image->context, image->image);
+}
+
+typedef struct
+{
+  gpointer user_data;
+  GDestroyNotify destroy_notify;
+} CreateImageWrappedUserData;
+
+static void
+_destroy_wrapped_user_data (GstEGLImage * image, gpointer user_data)
+{
+  _gst_egl_image_destroy (image->context, image->image);
+
+  CreateImageWrappedUserData *wrapped_user_data = user_data;
+  if (wrapped_user_data->destroy_notify)
+    wrapped_user_data->destroy_notify (wrapped_user_data->user_data);
+  g_free (wrapped_user_data);
+}
+
+/**
+ * gst_egl_image_create:
+ * @context: a #GstGLContext (must be an EGL context)
+ * @target: a #GstGLTextureTarget
+ * @format: a #GstGLFormat
+ * @client_buffer: an EGLClientBuffer
+ * @attribs: additional attributes to add to the `eglCreateImage`() call.
+ * @user_data: user data
+ * @destroy_notify: (destroy user_data) (scope async): called when @user_data is no longer needed
+ *
+ * Returns: (transfer full) (nullable): a #GstEGLImage wrapping @client_buffer or %NULL on failure
+ *
+ * Since: 1.30
+ */
+GstEGLImage *
+gst_egl_image_create (GstGLContext * context, guint target, GstGLFormat format,
+    gpointer client_buffer, guintptr * attribs, gpointer user_data,
+    GDestroyNotify destroy_notify)
+{
+  EGLImageKHR image =
+      _gst_egl_image_create (context, target, client_buffer, attribs);
+  if (image == EGL_NO_IMAGE_KHR) {
+    if (destroy_notify)
+      destroy_notify (user_data);
+    return NULL;
+  }
+
+  CreateImageWrappedUserData *wrapped_user_data =
+      g_new (CreateImageWrappedUserData, 1);
+  wrapped_user_data->user_data = user_data;
+  wrapped_user_data->destroy_notify = destroy_notify;
+
+  return gst_egl_image_new_wrapped (context, image,
+      format, wrapped_user_data, _destroy_wrapped_user_data);
 }
 
 /**
@@ -595,7 +605,12 @@ _drm_rgba_fourcc_from_format (GstVideoFormat format, int plane,
       return DRM_FORMAT_R16;
 
     case GST_VIDEO_FORMAT_AV12:
-      *out_format = plane == 1 ? GST_GL_RED : GST_GL_RG;
+      /*
+       * - Plane 0 is Luma (R8/RED)
+       * - Plane 1 is CbCr (RG)
+       * - Plane 2 is Alpha (R8/RED)
+       */
+      *out_format = plane == 1 ? GST_GL_RG : GST_GL_RED;
       return plane == 1 ? rg_fourcc : DRM_FORMAT_R8;
 
     case GST_VIDEO_FORMAT_Y210:
@@ -734,7 +749,7 @@ gst_egl_image_check_dmabuf_direct (GstGLContext * context,
   GstVideoInfoDmaDrm in_info_dma;
 
   if (!gst_video_info_dma_drm_from_video_info (&in_info_dma, in_info,
-          DRM_FORMAT_MOD_LINEAR))
+          DRM_FORMAT_MOD_INVALID))
     return FALSE;
 
   return gst_egl_image_check_dmabuf_direct_with_dma_drm (context, &in_info_dma,
@@ -835,7 +850,7 @@ gst_egl_image_from_dmabuf_direct_target (GstGLContext * context,
   GstVideoInfoDmaDrm in_info_dma;
 
   if (!gst_video_info_dma_drm_from_video_info (&in_info_dma, in_info,
-          DRM_FORMAT_MOD_LINEAR))
+          DRM_FORMAT_MOD_INVALID))
     return NULL;
 
   return gst_egl_image_from_dmabuf_direct_target_with_dma_drm (context,
@@ -1153,6 +1168,8 @@ gst_egl_image_can_emulate (GstGLContext * context, GstVideoFormat format)
     } else if (GST_VIDEO_FORMAT_INFO_IS_RGB (info)) {
       /* For RGB formats any DMA format that is not external-only will do. */
       const GArray *dma_modifiers;
+      GstGLDmaModifier *mods, linear_modifier = { 0, FALSE };
+      guint len;
       guint j;
 
       if (!gst_gl_context_egl_get_format_modifiers (context, fourcc,
@@ -1160,16 +1177,23 @@ gst_egl_image_can_emulate (GstGLContext * context, GstVideoFormat format)
         return FALSE;
       }
 
-      for (j = 0; j < dma_modifiers->len; ++j) {
-        GstGLDmaModifier *mod =
-            &g_array_index (dma_modifiers, GstGLDmaModifier, j);
+      if (dma_modifiers) {
+        mods = (GstGLDmaModifier *) dma_modifiers->data;
+        len = dma_modifiers->len;
+      } else {
+        mods = &linear_modifier;
+        len = 1;
+      }
+
+      for (j = 0; j < len; ++j) {
+        GstGLDmaModifier *mod = &mods[j];
 
         if (!mod->external_only) {
           break;
         }
       }
 
-      if (j == dma_modifiers->len) {
+      if (j == len) {
         return FALSE;
       }
     } else {

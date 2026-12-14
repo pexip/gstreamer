@@ -26,9 +26,10 @@
  * <refsect2>
  * <title>Example launch line</title>
  * |[
- * gst-launch -v rtmp2src ! decodebin ! fakesink
+ * gst-launch -v rtmp2src location=rtmp://somehost/someurl ! decodebin ! fakesink
  * ]|
- * FIXME Describe what the pipeline does.
+ * Open an RTMP location and pass its content to fakesink. Note that stream
+ * keys are configured via the the location URL.
  * </refsect2>
  */
 
@@ -95,6 +96,29 @@ typedef struct
   GstPushSrcClass parent_class;
 } GstRtmp2SrcClass;
 
+/* Wrapper subclass for legacy rtmpsrc with its own GType, needed for hotdoc */
+typedef struct
+{
+  GstRtmp2Src parent;
+} GstRTMPSrc;
+
+typedef struct
+{
+  GstRtmp2SrcClass parent_class;
+} GstRTMPSrcClass;
+
+G_DEFINE_TYPE (GstRTMPSrc, gst_rtmp_src, GST_TYPE_RTMP2_SRC);
+
+static void
+gst_rtmp_src_init (GstRTMPSrc * src)
+{
+}
+
+static void
+gst_rtmp_src_class_init (GstRTMPSrcClass * klass)
+{
+}
+
 /* GObject virtual functions */
 static void gst_rtmp2_src_set_property (GObject * object,
     guint property_id, const GValue * value, GParamSpec * pspec);
@@ -130,6 +154,7 @@ enum
   PROP_SCHEME,
   PROP_HOST,
   PROP_PORT,
+  PROP_LOCAL_ADDRESS,
   PROP_APPLICATION,
   PROP_STREAM,
   PROP_SECURE_TOKEN,
@@ -165,6 +190,8 @@ G_DEFINE_TYPE_WITH_CODE (GstRtmp2Src, gst_rtmp2_src, GST_TYPE_PUSH_SRC,
     G_IMPLEMENT_INTERFACE (GST_TYPE_RTMP_LOCATION_HANDLER, NULL));
 GST_ELEMENT_REGISTER_DEFINE_WITH_CODE (rtmp2src, "rtmp2src",
     GST_RANK_PRIMARY + 1, GST_TYPE_RTMP2_SRC, rtmp2_element_init (plugin));
+GST_ELEMENT_REGISTER_DEFINE (rtmpsrc, "rtmpsrc", GST_RANK_NONE,
+    gst_rtmp_src_get_type ());
 
 static void
 gst_rtmp2_src_class_init (GstRtmp2SrcClass * klass)
@@ -193,6 +220,8 @@ gst_rtmp2_src_class_init (GstRtmp2SrcClass * klass)
   g_object_class_override_property (gobject_class, PROP_SCHEME, "scheme");
   g_object_class_override_property (gobject_class, PROP_HOST, "host");
   g_object_class_override_property (gobject_class, PROP_PORT, "port");
+  g_object_class_override_property (gobject_class, PROP_LOCAL_ADDRESS,
+      "local-address");
   g_object_class_override_property (gobject_class, PROP_APPLICATION,
       "application");
   g_object_class_override_property (gobject_class, PROP_STREAM, "stream");
@@ -311,6 +340,12 @@ gst_rtmp2_src_set_property (GObject * object, guint property_id,
       self->location.port = g_value_get_int (value);
       GST_OBJECT_UNLOCK (self);
       break;
+    case PROP_LOCAL_ADDRESS:
+      GST_OBJECT_LOCK (self);
+      g_free (self->location.local_address);
+      self->location.local_address = g_value_dup_string (value);
+      GST_OBJECT_UNLOCK (self);
+      break;
     case PROP_APPLICATION:
       GST_OBJECT_LOCK (self);
       g_free (self->location.application);
@@ -415,6 +450,11 @@ gst_rtmp2_src_get_property (GObject * object, guint property_id,
     case PROP_PORT:
       GST_OBJECT_LOCK (self);
       g_value_set_int (value, self->location.port);
+      GST_OBJECT_UNLOCK (self);
+      break;
+    case PROP_LOCAL_ADDRESS:
+      GST_OBJECT_LOCK (self);
+      g_value_set_string (value, self->location.local_address);
       GST_OBJECT_UNLOCK (self);
       break;
     case PROP_APPLICATION:

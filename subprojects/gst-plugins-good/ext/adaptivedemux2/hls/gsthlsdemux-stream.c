@@ -527,12 +527,21 @@ gst_hlsdemux_stream_handle_internal_time (GstHLSDemuxStream * hls_stream,
           "Got data from a new discont sequence on a rendition stream, can't validate stream time");
       return GST_HLS_PARSER_RESULT_DONE;
     }
-    GST_DEBUG_OBJECT (hls_stream,
+
+    /* The stream time for a mapping should always be positive ! */
+    gboolean stream_time_valid = current_stream_time >= 0;
+
+    GST_CAT_LEVEL_LOG (GST_CAT_DEFAULT,
+        stream_time_valid ? GST_LEVEL_DEBUG : GST_LEVEL_ERROR, hls_stream,
         "Updating time map dsn:%" G_GINT64_FORMAT " stream_time:%"
         GST_STIME_FORMAT " internal_time:%" GST_TIME_FORMAT, map->dsn,
         GST_STIME_ARGS (current_stream_time), GST_TIME_ARGS (internal_time));
-    /* The stream time for a mapping should always be positive ! */
-    g_assert (current_stream_time >= 0);
+
+    if (!stream_time_valid) {
+      GST_ELEMENT_ERROR (demux, STREAM, DEMUX,
+          (NULL), ("Negative stream time, please file a bug"));
+      return GST_HLS_PARSER_RESULT_ERROR;
+    }
 
     if (hls_stream->parser_type == GST_HLS_PARSER_ISOBMFF)
       hls_stream->presentation_offset = internal_time - current_stream_time;
@@ -888,16 +897,29 @@ gst_hls_demux_stream_finish_fragment (GstAdaptiveDemux2Stream * stream)
     if (hls_stream->pending_decrypted_buffer) {
       if (hls_stream->current_key) {
         GstMapInfo info;
-        gssize unpadded_size;
+        guint pad;
 
         /* Handle pkcs7 unpadding here */
         gst_buffer_map (hls_stream->pending_decrypted_buffer, &info,
             GST_MAP_READ);
-        unpadded_size = info.size - info.data[info.size - 1];
-        gst_buffer_unmap (hls_stream->pending_decrypted_buffer, &info);
 
+        /* The padding byte comes from the (attacker-controlled) ciphertext, so
+         * it must be validated before use: a value of 0, or one larger than
+         * the AES block size or the buffer itself, would make the unpadded
+         * size computation below wrap around and corrupt the heap in the
+         * gst_buffer_resize() call. */
+        pad = info.size > 0 ? info.data[info.size - 1] : 0;
+        if (pad == 0 || pad > 16 || pad > info.size) {
+          GST_WARNING_OBJECT (hls_stream,
+              "Invalid PKCS7 padding, rejecting fragment");
+          gst_buffer_unmap (hls_stream->pending_decrypted_buffer, &info);
+          gst_buffer_replace (&hls_stream->pending_decrypted_buffer, NULL);
+          return GST_FLOW_ERROR;
+        }
+
+        gst_buffer_unmap (hls_stream->pending_decrypted_buffer, &info);
         gst_buffer_resize (hls_stream->pending_decrypted_buffer, 0,
-            unpadded_size);
+            info.size - pad);
       }
 
       ret =
@@ -1457,7 +1479,10 @@ lost_sync:
     stream->playlist_fetched = TRUE;
     stream->pending_discont = TRUE;
 
-    gst_hls_demux_reset_for_lost_sync (demux);
+    if (!gst_hls_demux_reset_for_lost_sync (demux)) {
+      GST_ELEMENT_ERROR (demux, STREAM, DEMUX,
+          ("Failed to resynchronise streams after a discontinuity"), (NULL));
+    }
   }
 }
 
@@ -1564,7 +1589,8 @@ gst_hls_demux_stream_update_fragment_info (GstAdaptiveDemux2Stream * stream)
   gboolean discont;
 
   /* Return BUSY if no playlist is loaded yet. Even if
-   * we switched an another playlist is loading, we'll keep*/
+   * we switched and another playlist is loading,
+   * we'll keep trying to load one */
   if (!hlsdemux_stream->playlist_fetched) {
     gst_hls_demux_stream_start_playlist_loading (hlsdemux_stream);
     return GST_ADAPTIVE_DEMUX_FLOW_BUSY;

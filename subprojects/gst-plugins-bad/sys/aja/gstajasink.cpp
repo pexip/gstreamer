@@ -17,6 +17,7 @@
  * Boston, MA 02110-1335, USA.
  */
 
+// clang-format off
 /**
  * SECTION:element-ajasrc
  *
@@ -44,6 +45,7 @@
  * Since: 1.24
  *
  */
+// clang-format on
 
 #ifdef HAVE_CONFIG_H
 #include "config.h"
@@ -53,6 +55,12 @@
 #include <ajaanc/includes/ancillarydata_cea708.h>
 #include <ajaanc/includes/ancillarylist.h>
 #include <ajantv2/includes/ntv2rp188.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 #include "gstajacommon.h"
 #include "gstajasink.h"
@@ -65,6 +73,7 @@ GST_DEBUG_CATEGORY_STATIC(gst_aja_sink_debug);
 #define DEFAULT_AUDIO_SYSTEM (GST_AJA_AUDIO_SYSTEM_AUTO)
 #define DEFAULT_OUTPUT_DESTINATION (GST_AJA_OUTPUT_DESTINATION_AUTO)
 #define DEFAULT_SDI_MODE (GST_AJA_SDI_MODE_SINGLE_LINK)
+#define DEFAULT_FRAME_BUFFER_FORMAT (GST_AJA_FRAME_BUFFER_FORMAT_10BIT_YUV)
 #define DEFAULT_TIMECODE_INDEX (GST_AJA_TIMECODE_INDEX_VITC)
 #define DEFAULT_RP188 (TRUE)
 #define DEFAULT_REFERENCE_SOURCE (GST_AJA_REFERENCE_SOURCE_AUTO)
@@ -83,6 +92,7 @@ enum {
   PROP_AUDIO_SYSTEM,
   PROP_OUTPUT_DESTINATION,
   PROP_SDI_MODE,
+  PROP_FRAME_BUFFER_FORMAT,
   PROP_TIMECODE_INDEX,
   PROP_RP188,
   PROP_REFERENCE_SOURCE,
@@ -91,7 +101,9 @@ enum {
   PROP_QUEUE_SIZE,
   PROP_START_FRAME,
   PROP_END_FRAME,
+#if !defined(__APPLE__)
   PROP_OUTPUT_CPU_CORE,
+#endif
   PROP_HANDLE_ANCILLARY_META,
 };
 
@@ -103,48 +115,48 @@ typedef struct {
   QueueItemType type;
 
   // For FRAME
-  GstBuffer *video_buffer;
+  GstBuffer* video_buffer;
   GstMapInfo video_map;
-  GstBuffer *audio_buffer;
+  GstBuffer* audio_buffer;
   GstMapInfo audio_map;
   NTV2_RP188 tc;
-  GstBuffer *anc_buffer;
+  GstBuffer* anc_buffer;
   GstMapInfo anc_map;
-  GstBuffer *anc_buffer2;
+  GstBuffer* anc_buffer2;
   GstMapInfo anc_map2;
 } QueueItem;
 
-static void gst_aja_sink_set_property(GObject *object, guint property_id,
-                                      const GValue *value, GParamSpec *pspec);
-static void gst_aja_sink_get_property(GObject *object, guint property_id,
-                                      GValue *value, GParamSpec *pspec);
-static void gst_aja_sink_finalize(GObject *object);
+static void gst_aja_sink_set_property(GObject* object, guint property_id,
+                                      const GValue* value, GParamSpec* pspec);
+static void gst_aja_sink_get_property(GObject* object, guint property_id,
+                                      GValue* value, GParamSpec* pspec);
+static void gst_aja_sink_finalize(GObject* object);
 
-static gboolean gst_aja_sink_set_caps(GstBaseSink *bsink, GstCaps *caps);
-static GstCaps *gst_aja_sink_get_caps(GstBaseSink *bsink, GstCaps *filter);
-static gboolean gst_aja_sink_event(GstBaseSink *bsink, GstEvent *event);
-static gboolean gst_aja_sink_propose_allocation(GstBaseSink *bsink,
-                                                GstQuery *query);
-static GstFlowReturn gst_aja_sink_render(GstBaseSink *bsink, GstBuffer *buffer);
+static gboolean gst_aja_sink_set_caps(GstBaseSink* bsink, GstCaps* caps);
+static GstCaps* gst_aja_sink_get_caps(GstBaseSink* bsink, GstCaps* filter);
+static gboolean gst_aja_sink_event(GstBaseSink* bsink, GstEvent* event);
+static gboolean gst_aja_sink_propose_allocation(GstBaseSink* bsink,
+                                                GstQuery* query);
+static GstFlowReturn gst_aja_sink_render(GstBaseSink* bsink, GstBuffer* buffer);
 
-static gboolean gst_aja_sink_open(GstAjaSink *sink);
-static gboolean gst_aja_sink_close(GstAjaSink *sink);
-static gboolean gst_aja_sink_start(GstAjaSink *sink);
-static gboolean gst_aja_sink_stop(GstAjaSink *sink);
+static gboolean gst_aja_sink_open(GstAjaSink* sink);
+static gboolean gst_aja_sink_close(GstAjaSink* sink);
+static gboolean gst_aja_sink_start(GstAjaSink* sink);
+static gboolean gst_aja_sink_stop(GstAjaSink* sink);
 
 static GstStateChangeReturn gst_aja_sink_change_state(
-    GstElement *element, GstStateChange transition);
+    GstElement* element, GstStateChange transition);
 
-static void output_thread_func(AJAThread *thread, void *data);
+static void output_thread_func(AJAThread* thread, void* data);
 
 #define parent_class gst_aja_sink_parent_class
 G_DEFINE_TYPE(GstAjaSink, gst_aja_sink, GST_TYPE_BASE_SINK);
 
-static void gst_aja_sink_class_init(GstAjaSinkClass *klass) {
-  GObjectClass *gobject_class = G_OBJECT_CLASS(klass);
-  GstElementClass *element_class = GST_ELEMENT_CLASS(klass);
-  GstBaseSinkClass *basesink_class = GST_BASE_SINK_CLASS(klass);
-  GstCaps *templ_caps;
+static void gst_aja_sink_class_init(GstAjaSinkClass* klass) {
+  GObjectClass* gobject_class = G_OBJECT_CLASS(klass);
+  GstElementClass* element_class = GST_ELEMENT_CLASS(klass);
+  GstBaseSinkClass* basesink_class = GST_BASE_SINK_CLASS(klass);
+  GstCaps* templ_caps;
 
   gobject_class->set_property = gst_aja_sink_set_property;
   gobject_class->get_property = gst_aja_sink_get_property;
@@ -180,8 +192,8 @@ static void gst_aja_sink_class_init(GstAjaSinkClass *klass) {
       gobject_class, PROP_START_FRAME,
       g_param_spec_uint(
           "start-frame", "Start Frame",
-          "Start frame buffer to be used for output (auto if same number as "
-          "end-frame).",
+          "Start frame buffer to be used for output (automatically assign "
+          "that many frames if same number as end-frame).",
           0, G_MAXINT, DEFAULT_START_FRAME,
           (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
 
@@ -189,8 +201,8 @@ static void gst_aja_sink_class_init(GstAjaSinkClass *klass) {
       gobject_class, PROP_END_FRAME,
       g_param_spec_uint(
           "end-frame", "End Frame",
-          "End frame buffer to be used for output (auto if same number as "
-          "start-frame).",
+          "End frame buffer to be used for output (automatically assign "
+          "that many frames if same number as start-frame).",
           0, G_MAXINT, DEFAULT_END_FRAME,
           (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS)));
 
@@ -218,6 +230,25 @@ static void gst_aja_sink_class_init(GstAjaSinkClass *klass) {
           DEFAULT_SDI_MODE,
           (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
                         G_PARAM_CONSTRUCT)));
+
+  /**
+   * GstAjaSink:frame-buffer-format:
+   *
+   * Frame buffer format to output. The hardware does not convert between
+   * frame buffer formats, so the format of the input caps must match the
+   * selected frame buffer format.
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property(
+      gobject_class, PROP_FRAME_BUFFER_FORMAT,
+      g_param_spec_enum(
+          "frame-buffer-format", "Frame Buffer Format",
+          "Frame buffer format to output, must match the input caps format, "
+          "can only be changed up to the READY state",
+          GST_TYPE_AJA_FRAME_BUFFER_FORMAT, DEFAULT_FRAME_BUFFER_FORMAT,
+          (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
+                        G_PARAM_CONSTRUCT | GST_PARAM_MUTABLE_READY)));
 
   g_object_class_install_property(
       gobject_class, PROP_TIMECODE_INDEX,
@@ -263,6 +294,7 @@ static void gst_aja_sink_class_init(GstAjaSinkClass *klass) {
           (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
                         G_PARAM_CONSTRUCT)));
 
+#if !defined(__APPLE__)
   g_object_class_install_property(
       gobject_class, PROP_OUTPUT_CPU_CORE,
       g_param_spec_uint(
@@ -272,6 +304,7 @@ static void gst_aja_sink_class_init(GstAjaSinkClass *klass) {
           0, G_MAXUINT, DEFAULT_OUTPUT_CPU_CORE,
           (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
                         G_PARAM_CONSTRUCT)));
+#endif
 
   /**
    * GstAjaSink:handle-ancillary-meta:
@@ -298,7 +331,7 @@ static void gst_aja_sink_class_init(GstAjaSinkClass *klass) {
       GST_DEBUG_FUNCPTR(gst_aja_sink_propose_allocation);
   basesink_class->render = GST_DEBUG_FUNCPTR(gst_aja_sink_render);
 
-  templ_caps = gst_ntv2_supported_caps(DEVICE_ID_INVALID);
+  templ_caps = gst_ntv2_supported_caps_any_fbf(DEVICE_ID_INVALID);
   gst_element_class_add_pad_template(
       element_class,
       gst_pad_template_new("sink", GST_PAD_SINK, GST_PAD_ALWAYS, templ_caps));
@@ -312,7 +345,7 @@ static void gst_aja_sink_class_init(GstAjaSinkClass *klass) {
   GST_DEBUG_CATEGORY_INIT(gst_aja_sink_debug, "ajasink", 0, "AJA sink");
 }
 
-static void gst_aja_sink_init(GstAjaSink *self) {
+static void gst_aja_sink_init(GstAjaSink* self) {
   g_mutex_init(&self->queue_lock);
   g_cond_init(&self->queue_cond);
   g_cond_init(&self->drain_cond);
@@ -324,18 +357,21 @@ static void gst_aja_sink_init(GstAjaSink *self) {
   self->end_frame = DEFAULT_END_FRAME;
   self->audio_system_setting = DEFAULT_AUDIO_SYSTEM;
   self->output_destination = DEFAULT_OUTPUT_DESTINATION;
+  self->frame_buffer_format = DEFAULT_FRAME_BUFFER_FORMAT;
   self->timecode_index = DEFAULT_TIMECODE_INDEX;
   self->reference_source = DEFAULT_REFERENCE_SOURCE;
+#if !defined(__APPLE__)
   self->output_cpu_core = DEFAULT_OUTPUT_CPU_CORE;
+#endif
   self->handle_ancillary_meta = DEFAULT_HANDLE_ANCILLARY_META;
 
   self->queue =
       gst_vec_deque_new_for_struct(sizeof(QueueItem), self->queue_size);
 }
 
-void gst_aja_sink_set_property(GObject *object, guint property_id,
-                               const GValue *value, GParamSpec *pspec) {
-  GstAjaSink *self = GST_AJA_SINK(object);
+void gst_aja_sink_set_property(GObject* object, guint property_id,
+                               const GValue* value, GParamSpec* pspec) {
+  GstAjaSink* self = GST_AJA_SINK(object);
 
   switch (property_id) {
     case PROP_DEVICE_IDENTIFIER:
@@ -364,6 +400,10 @@ void gst_aja_sink_set_property(GObject *object, guint property_id,
     case PROP_SDI_MODE:
       self->sdi_mode = (GstAjaSdiMode)g_value_get_enum(value);
       break;
+    case PROP_FRAME_BUFFER_FORMAT:
+      self->frame_buffer_format =
+          (GstAjaFrameBufferFormat)g_value_get_enum(value);
+      break;
     case PROP_TIMECODE_INDEX:
       self->timecode_index = (GstAjaTimecodeIndex)g_value_get_enum(value);
       break;
@@ -379,9 +419,11 @@ void gst_aja_sink_set_property(GObject *object, guint property_id,
     case PROP_CEA708_LINE_NUMBER:
       self->cea708_line_number = g_value_get_uint(value);
       break;
+#if !defined(__APPLE__)
     case PROP_OUTPUT_CPU_CORE:
       self->output_cpu_core = g_value_get_uint(value);
       break;
+#endif
     case PROP_HANDLE_ANCILLARY_META:
       self->handle_ancillary_meta = g_value_get_boolean(value);
       break;
@@ -391,9 +433,9 @@ void gst_aja_sink_set_property(GObject *object, guint property_id,
   }
 }
 
-void gst_aja_sink_get_property(GObject *object, guint property_id,
-                               GValue *value, GParamSpec *pspec) {
-  GstAjaSink *self = GST_AJA_SINK(object);
+void gst_aja_sink_get_property(GObject* object, guint property_id,
+                               GValue* value, GParamSpec* pspec) {
+  GstAjaSink* self = GST_AJA_SINK(object);
 
   switch (property_id) {
     case PROP_DEVICE_IDENTIFIER:
@@ -420,6 +462,9 @@ void gst_aja_sink_get_property(GObject *object, guint property_id,
     case PROP_SDI_MODE:
       g_value_set_enum(value, self->sdi_mode);
       break;
+    case PROP_FRAME_BUFFER_FORMAT:
+      g_value_set_enum(value, self->frame_buffer_format);
+      break;
     case PROP_TIMECODE_INDEX:
       g_value_set_enum(value, self->timecode_index);
       break;
@@ -435,9 +480,11 @@ void gst_aja_sink_get_property(GObject *object, guint property_id,
     case PROP_CEA708_LINE_NUMBER:
       g_value_set_uint(value, self->cea708_line_number);
       break;
+#if !defined(__APPLE__)
     case PROP_OUTPUT_CPU_CORE:
       g_value_set_uint(value, self->output_cpu_core);
       break;
+#endif
     case PROP_HANDLE_ANCILLARY_META:
       g_value_set_boolean(value, self->handle_ancillary_meta);
       break;
@@ -447,8 +494,8 @@ void gst_aja_sink_get_property(GObject *object, guint property_id,
   }
 }
 
-void gst_aja_sink_finalize(GObject *object) {
-  GstAjaSink *self = GST_AJA_SINK(object);
+void gst_aja_sink_finalize(GObject* object) {
+  GstAjaSink* self = GST_AJA_SINK(object);
 
   g_assert(self->device == NULL);
   g_assert(gst_vec_deque_get_length(self->queue) == 0);
@@ -462,7 +509,7 @@ void gst_aja_sink_finalize(GObject *object) {
   G_OBJECT_CLASS(parent_class)->finalize(object);
 }
 
-static gboolean gst_aja_sink_open(GstAjaSink *self) {
+static gboolean gst_aja_sink_open(GstAjaSink* self) {
   GST_DEBUG_OBJECT(self, "Opening device");
 
   g_assert(self->device == NULL);
@@ -510,7 +557,7 @@ static gboolean gst_aja_sink_open(GstAjaSink *self) {
   return TRUE;
 }
 
-static gboolean gst_aja_sink_close(GstAjaSink *self) {
+static gboolean gst_aja_sink_close(GstAjaSink* self) {
   gst_clear_object(&self->allocator);
   g_clear_pointer(&self->device, gst_aja_ntv2_device_unref);
   self->device_id = DEVICE_ID_INVALID;
@@ -520,7 +567,7 @@ static gboolean gst_aja_sink_close(GstAjaSink *self) {
   return TRUE;
 }
 
-static gboolean gst_aja_sink_start(GstAjaSink *self) {
+static gboolean gst_aja_sink_start(GstAjaSink* self) {
   GST_DEBUG_OBJECT(self, "Starting");
   self->output_thread = new AJAThread();
   self->output_thread->Attach(output_thread_func, self);
@@ -536,8 +583,8 @@ static gboolean gst_aja_sink_start(GstAjaSink *self) {
   return TRUE;
 }
 
-static gboolean gst_aja_sink_stop(GstAjaSink *self) {
-  QueueItem *item;
+static gboolean gst_aja_sink_stop(GstAjaSink* self) {
+  QueueItem* item;
 
   GST_DEBUG_OBJECT(self, "Stopping");
 
@@ -558,7 +605,7 @@ static gboolean gst_aja_sink_stop(GstAjaSink *self) {
   self->configured_audio_channels = 0;
   GST_OBJECT_UNLOCK(self);
 
-  while ((item = (QueueItem *)gst_vec_deque_pop_head_struct(self->queue))) {
+  while ((item = (QueueItem*)gst_vec_deque_pop_head_struct(self->queue))) {
     if (item->type == QUEUE_ITEM_TYPE_FRAME) {
       gst_buffer_unmap(item->video_buffer, &item->video_map);
       gst_buffer_unref(item->video_buffer);
@@ -604,8 +651,8 @@ static gboolean gst_aja_sink_stop(GstAjaSink *self) {
 }
 
 static GstStateChangeReturn gst_aja_sink_change_state(
-    GstElement *element, GstStateChange transition) {
-  GstAjaSink *self = GST_AJA_SINK(element);
+    GstElement* element, GstStateChange transition) {
+  GstAjaSink* self = GST_AJA_SINK(element);
   GstStateChangeReturn ret;
 
   switch (transition) {
@@ -650,9 +697,9 @@ static GstStateChangeReturn gst_aja_sink_change_state(
   return ret;
 }
 
-static gboolean gst_aja_sink_set_caps(GstBaseSink *bsink, GstCaps *caps) {
-  GstAjaSink *self = GST_AJA_SINK(bsink);
-  const GstStructure *s;
+static gboolean gst_aja_sink_set_caps(GstBaseSink* bsink, GstCaps* caps) {
+  GstAjaSink* self = GST_AJA_SINK(bsink);
+  const GstStructure* s;
   NTV2VideoFormat video_format = ::NTV2_FORMAT_UNKNOWN;
 
   GST_DEBUG_OBJECT(self, "Configuring caps %" GST_PTR_FORMAT, caps);
@@ -698,9 +745,17 @@ static gboolean gst_aja_sink_set_caps(GstBaseSink *bsink, GstCaps *caps) {
   GST_OBJECT_UNLOCK(self);
 
   bool quad_mode = (self->sdi_mode != GST_AJA_SDI_MODE_SINGLE_LINK);
-  video_format = gst_ntv2_video_format_from_caps(caps, quad_mode);
+  video_format = gst_ntv2_video_format_from_caps(caps, quad_mode,
+                                                 self->frame_buffer_format);
   if (video_format == NTV2_FORMAT_UNKNOWN) {
-    GST_ERROR_OBJECT(self, "Unsupported caps %" GST_PTR_FORMAT, caps);
+    GST_ERROR_OBJECT(
+        self,
+        "Unsupported caps %" GST_PTR_FORMAT
+        ", input format must match frame-buffer-format (%s)",
+        caps,
+        self->frame_buffer_format == GST_AJA_FRAME_BUFFER_FORMAT_8BIT_YUV
+            ? "8bit-yuv"
+            : "10bit-yuv");
     return FALSE;
   }
 
@@ -733,6 +788,29 @@ static gboolean gst_aja_sink_set_caps(GstBaseSink *bsink, GstCaps *caps) {
     return FALSE;
   }
 
+  const NTV2Channel quad_channel =
+      self->channel < ::NTV2_CHANNEL5 ? ::NTV2_CHANNEL1 : ::NTV2_CHANNEL5;
+  bool had_quad_enabled = false, had_quad_quad_enabled = false;
+
+  had_quad_enabled = gst_aja_ntv2_device_has_quad_link_enabled(
+      self->device, self->channel, &had_quad_quad_enabled);
+
+  // Tear down a previous quad-link mode on the quad channels before using one
+  // of them on its own.
+  //
+  // This must not be done unconditionally: on devices with 12G routing the
+  // quad frame flag of the first channel is also what makes a single-link
+  // 6G/12G UHD/4K mode on that channel UHD/4K, and clearing it would turn an
+  // unrelated, running channel (or this one) into HD. It also has to happen
+  // before the video format is configured below, as that is what sets the flag
+  // for this channel.
+  if (!self->quad_mode && (had_quad_enabled || had_quad_quad_enabled)) {
+    self->device->device->Set4kSquaresEnable(false, quad_channel);
+    self->device->device->SetTsiFrameEnable(false, quad_channel);
+    self->device->device->SetQuadQuadFrameEnable(false, quad_channel);
+    self->device->device->SetQuadQuadSquaresEnable(false, quad_channel);
+  }
+
   self->device->device->SetMode(self->channel, NTV2_MODE_DISPLAY, false);
   if (self->quad_mode) {
     for (int i = 1; i < 4; i++)
@@ -750,18 +828,22 @@ static gboolean gst_aja_sink_set_caps(GstBaseSink *bsink, GstCaps *caps) {
                                            (NTV2Channel)(self->channel + i));
   }
 
-  if (!::NTV2DeviceCanDoFrameBufferFormat(self->device_id,
-                                          ::NTV2_FBF_10BIT_YCBCR)) {
-    GST_ERROR_OBJECT(self, "Device does not support frame buffer format %d",
-                     (int)::NTV2_FBF_10BIT_YCBCR);
+  if (!::NTV2DeviceCanDoFrameBufferFormat(
+          self->device_id,
+          gst_aja_frame_buffer_format_to_fbf(self->frame_buffer_format))) {
+    GST_ERROR_OBJECT(
+        self, "Device does not support frame buffer format %d",
+        (int)gst_aja_frame_buffer_format_to_fbf(self->frame_buffer_format));
     return FALSE;
   }
-  self->device->device->SetFrameBufferFormat(self->channel,
-                                             ::NTV2_FBF_10BIT_YCBCR);
+  self->device->device->SetFrameBufferFormat(
+      self->channel,
+      gst_aja_frame_buffer_format_to_fbf(self->frame_buffer_format));
   if (self->quad_mode) {
     for (int i = 1; i < 4; i++)
       self->device->device->SetFrameBufferFormat(
-          (NTV2Channel)(self->channel + i), ::NTV2_FBF_10BIT_YCBCR);
+          (NTV2Channel)(self->channel + i),
+          gst_aja_frame_buffer_format_to_fbf(self->frame_buffer_format));
   }
 
   NTV2ReferenceSource reference_source;
@@ -803,7 +885,7 @@ static gboolean gst_aja_sink_set_caps(GstBaseSink *bsink, GstCaps *caps) {
   }
   GST_DEBUG_OBJECT(self, "Configuring reference source %d",
                    (int)reference_source);
-  self->device->device->SetFramePulseReference(reference_source);
+  self->device->device->SetReference(reference_source);
 
   self->device->device->DMABufferAutoLock(false, true, 0);
 
@@ -1031,18 +1113,6 @@ static gboolean gst_aja_sink_set_caps(GstBaseSink *bsink, GstCaps *caps) {
     }
   }
 
-  bool had_quad_enabled = false, had_quad_quad_enabled = false;
-
-  if (self->channel < ::NTV2_CHANNEL5) {
-    self->device->device->GetQuadFrameEnable(had_quad_enabled, ::NTV2_CHANNEL1);
-    self->device->device->GetQuadQuadFrameEnable(had_quad_quad_enabled,
-                                                 ::NTV2_CHANNEL1);
-  } else {
-    self->device->device->GetQuadFrameEnable(had_quad_enabled, ::NTV2_CHANNEL5);
-    self->device->device->GetQuadQuadFrameEnable(had_quad_quad_enabled,
-                                                 ::NTV2_CHANNEL5);
-  }
-
   if (self->quad_mode) {
     switch (self->sdi_mode) {
       case GST_AJA_SDI_MODE_SINGLE_LINK:
@@ -1075,18 +1145,6 @@ static gboolean gst_aja_sink_set_caps(GstBaseSink *bsink, GstCaps *caps) {
         }
         break;
     }
-  } else {
-    NTV2Channel quad_channel;
-
-    if (self->channel < ::NTV2_CHANNEL5)
-      quad_channel = ::NTV2_CHANNEL1;
-    else
-      quad_channel = ::NTV2_CHANNEL5;
-
-    self->device->device->Set4kSquaresEnable(false, quad_channel);
-    self->device->device->SetTsiFrameEnable(false, quad_channel);
-    self->device->device->SetQuadQuadFrameEnable(false, quad_channel);
-    self->device->device->SetQuadQuadSquaresEnable(false, quad_channel);
   }
 
   NTV2SmpteLineNumber smpte_line_num_info = ::GetSmpteLineNumber(standard);
@@ -1371,18 +1429,19 @@ static gboolean gst_aja_sink_set_caps(GstBaseSink *bsink, GstCaps *caps) {
   return TRUE;
 }
 
-static GstCaps *gst_aja_sink_get_caps(GstBaseSink *bsink, GstCaps *filter) {
-  GstAjaSink *self = GST_AJA_SINK(bsink);
-  GstCaps *caps;
+static GstCaps* gst_aja_sink_get_caps(GstBaseSink* bsink, GstCaps* filter) {
+  GstAjaSink* self = GST_AJA_SINK(bsink);
+  GstCaps* caps;
 
   if (self->device) {
-    caps = gst_ntv2_supported_caps(self->device_id);
+    caps = gst_ntv2_supported_caps(self->device_id, self->frame_buffer_format);
   } else {
-    caps = gst_pad_get_pad_template_caps(GST_BASE_SINK_PAD(self));
+    caps =
+        gst_ntv2_supported_caps(DEVICE_ID_INVALID, self->frame_buffer_format);
   }
 
   if (filter) {
-    GstCaps *tmp =
+    GstCaps* tmp =
         gst_caps_intersect_full(filter, caps, GST_CAPS_INTERSECT_FIRST);
     gst_caps_unref(caps);
     caps = tmp;
@@ -1391,8 +1450,8 @@ static GstCaps *gst_aja_sink_get_caps(GstBaseSink *bsink, GstCaps *filter) {
   return caps;
 }
 
-static gboolean gst_aja_sink_event(GstBaseSink *bsink, GstEvent *event) {
-  GstAjaSink *self = GST_AJA_SINK(bsink);
+static gboolean gst_aja_sink_event(GstBaseSink* bsink, GstEvent* event) {
+  GstAjaSink* self = GST_AJA_SINK(bsink);
 
   switch (GST_EVENT_TYPE(event)) {
     case GST_EVENT_EOS: {
@@ -1414,11 +1473,10 @@ static gboolean gst_aja_sink_event(GstBaseSink *bsink, GstEvent *event) {
       break;
     }
     case GST_EVENT_FLUSH_STOP: {
-      QueueItem *item;
+      QueueItem* item;
 
       g_mutex_lock(&self->queue_lock);
-      while (
-          (item = (QueueItem *)gst_vec_deque_pop_head_struct(self->queue))) {
+      while ((item = (QueueItem*)gst_vec_deque_pop_head_struct(self->queue))) {
         if (item->type == QUEUE_ITEM_TYPE_FRAME) {
           gst_buffer_unmap(item->video_buffer, &item->video_map);
           gst_buffer_unref(item->video_buffer);
@@ -1452,9 +1510,9 @@ static gboolean gst_aja_sink_event(GstBaseSink *bsink, GstEvent *event) {
   return GST_BASE_SINK_CLASS(parent_class)->event(bsink, event);
 }
 
-static gboolean gst_aja_sink_propose_allocation(GstBaseSink *bsink,
-                                                GstQuery *query) {
-  GstAjaSink *self = GST_AJA_SINK(bsink);
+static gboolean gst_aja_sink_propose_allocation(GstBaseSink* bsink,
+                                                GstQuery* query) {
+  GstAjaSink* self = GST_AJA_SINK(bsink);
 
   if (self->allocator && self->vanc_mode == ::NTV2_VANCMODE_OFF) {
     GstAllocationParams params;
@@ -1470,37 +1528,29 @@ static gboolean gst_aja_sink_propose_allocation(GstBaseSink *bsink,
   return TRUE;
 }
 
-static GstFlowReturn gst_aja_sink_render(GstBaseSink *bsink,
-                                         GstBuffer *buffer) {
-  GstAjaSink *self = GST_AJA_SINK(bsink);
+static GstFlowReturn gst_aja_sink_render(GstBaseSink* bsink,
+                                         GstBuffer* buffer) {
+  GstAjaSink* self = GST_AJA_SINK(bsink);
   GstFlowReturn flow_ret = GST_FLOW_OK;
-  GstAjaAudioMeta *meta;
+  GstAjaAudioMeta* meta = NULL;
   GstBuffer *item_buffer = NULL, *item_audio_buffer = NULL;
-  GstVideoTimeCodeMeta *tc_meta;
+  GstVideoTimeCodeMeta* tc_meta = NULL;
   QueueItem item = {
-      .type = QUEUE_ITEM_TYPE_FRAME,
-      .video_buffer = NULL,
-      .video_map = GST_MAP_INFO_INIT,
-      .audio_buffer = NULL,
-      .audio_map = GST_MAP_INFO_INIT,
-      .tc = NTV2_RP188(),
-      .anc_buffer = NULL,
-      .anc_map = GST_MAP_INFO_INIT,
-      .anc_buffer2 = NULL,
-      .anc_map2 = GST_MAP_INFO_INIT,
-  };
+      QUEUE_ITEM_TYPE_FRAME, NULL, GST_MAP_INFO_INIT, NULL, GST_MAP_INFO_INIT,
+      NTV2_RP188(),          NULL, GST_MAP_INFO_INIT, NULL, GST_MAP_INFO_INIT};
 
-  guint video_buffer_size = ::GetVideoActiveSize(
-      self->video_format, ::NTV2_FBF_10BIT_YCBCR, self->vanc_mode);
-  NTV2FormatDescriptor format_desc(self->video_format, ::NTV2_FBF_10BIT_YCBCR,
-                                   self->vanc_mode);
+  const NTV2FrameBufferFormat fbf =
+      gst_aja_frame_buffer_format_to_fbf(self->frame_buffer_format);
+  guint video_buffer_size =
+      ::GetVideoActiveSize(self->video_format, fbf, self->vanc_mode);
+  NTV2FormatDescriptor format_desc(self->video_format, fbf, self->vanc_mode);
 
   meta = gst_buffer_get_aja_audio_meta(buffer);
   tc_meta = gst_buffer_get_video_time_code_meta(buffer);
 
   if (self->vanc_mode == ::NTV2_VANCMODE_OFF &&
       gst_buffer_n_memory(buffer) == 1) {
-    GstMemory *mem = gst_buffer_peek_memory(buffer, 0);
+    GstMemory* mem = gst_buffer_peek_memory(buffer, 0);
     gsize offset;
 
     if (gst_memory_get_sizes(mem, &offset, NULL) == video_buffer_size &&
@@ -1519,7 +1569,7 @@ static GstFlowReturn gst_aja_sink_render(GstBaseSink *bsink,
 
     if (!self->buffer_pool) {
       self->buffer_pool = gst_buffer_pool_new();
-      GstStructure *config = gst_buffer_pool_get_config(self->buffer_pool);
+      GstStructure* config = gst_buffer_pool_get_config(self->buffer_pool);
       gst_buffer_pool_config_set_params(config, NULL, video_buffer_size,
                                         self->queue_size, 0);
       gst_buffer_pool_config_set_allocator(config, self->allocator, NULL);
@@ -1550,7 +1600,7 @@ static GstFlowReturn gst_aja_sink_render(GstBaseSink *bsink,
     guint size = format_desc.GetVisibleRasterBytes();
 
     if (offset != 0)
-      ::SetRasterLinesBlack(::NTV2_FBF_10BIT_YCBCR, item.video_map.data,
+      ::SetRasterLinesBlack(fbf, item.video_map.data,
                             format_desc.GetBytesPerRow(),
                             format_desc.GetFirstActiveLine());
     memcpy(item.video_map.data + offset,
@@ -1566,7 +1616,7 @@ static GstFlowReturn gst_aja_sink_render(GstBaseSink *bsink,
 
   if (meta) {
     if (gst_buffer_n_memory(meta->buffer) == 1) {
-      GstMemory *mem = gst_buffer_peek_memory(meta->buffer, 0);
+      GstMemory* mem = gst_buffer_peek_memory(meta->buffer, 0);
 
       if (strcmp(mem->allocator->mem_type, GST_AJA_ALLOCATOR_MEMTYPE) == 0 &&
           GST_AJA_ALLOCATOR(mem->allocator)->device->device->GetIndexNumber() ==
@@ -1584,7 +1634,7 @@ static GstFlowReturn gst_aja_sink_render(GstBaseSink *bsink,
         guint audio_buffer_size = 1UL * 1024UL * 1024UL;
 
         self->audio_buffer_pool = gst_buffer_pool_new();
-        GstStructure *config =
+        GstStructure* config =
             gst_buffer_pool_get_config(self->audio_buffer_pool);
         gst_buffer_pool_config_set_params(config, NULL, audio_buffer_size,
                                           self->queue_size, 0);
@@ -1679,11 +1729,10 @@ static GstFlowReturn gst_aja_sink_render(GstBaseSink *bsink,
     }
 #endif
 
-  GstVideoCaptionMeta *caption_meta;
+  GstVideoCaptionMeta* caption_meta;
   gpointer iter = NULL;
-  while (
-      (caption_meta = (GstVideoCaptionMeta *)gst_buffer_iterate_meta_filtered(
-           buffer, &iter, GST_VIDEO_CAPTION_META_API_TYPE))) {
+  while ((caption_meta = (GstVideoCaptionMeta*)gst_buffer_iterate_meta_filtered(
+              buffer, &iter, GST_VIDEO_CAPTION_META_API_TYPE))) {
     if (caption_meta->caption_type == GST_VIDEO_CAPTION_TYPE_CEA708_CDP) {
       if (self->cea708_line_number != -1) {
         const AJAAncillaryDataLocation kCEA708LocF1(
@@ -1736,9 +1785,9 @@ static GstFlowReturn gst_aja_sink_render(GstBaseSink *bsink,
   }
 
   if (self->handle_ancillary_meta) {
-    GstAncillaryMeta *anc_meta;
+    GstAncillaryMeta* anc_meta;
     iter = NULL;
-    while ((anc_meta = (GstAncillaryMeta *)gst_buffer_iterate_meta_filtered(
+    while ((anc_meta = (GstAncillaryMeta*)gst_buffer_iterate_meta_filtered(
                 buffer, &iter, GST_ANCILLARY_META_API_TYPE))) {
       const AJAAncillaryDataLocation loc(
           AJAAncillaryDataLink_A,
@@ -1749,8 +1798,8 @@ static GstFlowReturn gst_aja_sink_render(GstBaseSink *bsink,
       AJAAncillaryData pkt;
       guint8 data[256];
 
-      pkt.SetDID(anc_meta->DID);
-      pkt.SetSID(anc_meta->SDID_block_number);
+      pkt.SetDID(anc_meta->DID & 0xff);
+      pkt.SetSID(anc_meta->SDID_block_number & 0xff);
       pkt.SetDataLocation(loc);
       pkt.SetDataCoding(AJAAncillaryDataCoding_Digital);
 
@@ -1772,11 +1821,30 @@ static GstFlowReturn gst_aja_sink_render(GstBaseSink *bsink,
     if (self->vanc_mode == ::NTV2_VANCMODE_OFF &&
         ::NTV2DeviceCanDoCustomAnc(self->device_id)) {
       if (!self->anc_buffer_pool) {
+        // The ANC region can be larger than 8 KiB (e.g. 16 KiB per field on
+        // IoIP cards), so size the buffers from the device like ntv2capture
+        // does.
+        ULWord anc_offset = 0, field1_size = 0, field2_size = 0;
+        if (!self->device->device->GetAncRegionOffsetAndSize(
+                anc_offset, field1_size, ::NTV2_AncRgn_Field1))
+          field1_size = 0;
+        if (!self->device->device->GetAncRegionOffsetAndSize(
+                anc_offset, field2_size, ::NTV2_AncRgn_Field2))
+          field2_size = 0;
+
+        guint anc_buffer_size = MAX(field1_size, field2_size);
+        if (anc_buffer_size == 0) {
+          GST_WARNING_OBJECT(
+              self, "Failed to query the device ANC region sizes, using 8 KiB");
+          anc_buffer_size = 8 * 1024;
+        }
+        GST_DEBUG_OBJECT(self, "Using %u byte ANC buffers", anc_buffer_size);
+
         self->anc_buffer_pool = gst_buffer_pool_new();
-        GstStructure *config =
+        GstStructure* config =
             gst_buffer_pool_get_config(self->anc_buffer_pool);
         gst_buffer_pool_config_set_params(
-            config, NULL, 8 * 1024,
+            config, NULL, anc_buffer_size,
             (self->configured_info.interlace_mode ==
                      GST_VIDEO_INTERLACE_MODE_PROGRESSIVE
                  ? 1
@@ -1844,12 +1912,12 @@ static GstFlowReturn gst_aja_sink_render(GstBaseSink *bsink,
 
   g_mutex_lock(&self->queue_lock);
   while (gst_vec_deque_get_length(self->queue) >= self->queue_size) {
-    QueueItem *tmp = (QueueItem *)gst_vec_deque_pop_head_struct(self->queue);
+    QueueItem* tmp = (QueueItem*)gst_vec_deque_pop_head_struct(self->queue);
 
     if (tmp->type == QUEUE_ITEM_TYPE_FRAME) {
       GST_WARNING_OBJECT(self, "Element queue overrun, dropping old frame");
 
-      GstMessage *msg = gst_message_new_qos(
+      GstMessage* msg = gst_message_new_qos(
           GST_OBJECT_CAST(self), TRUE, GST_CLOCK_TIME_NONE, GST_CLOCK_TIME_NONE,
           GST_BUFFER_PTS(tmp->video_buffer),
           gst_util_uint64_scale(GST_SECOND, self->configured_info.fps_d,
@@ -1884,15 +1952,34 @@ static GstFlowReturn gst_aja_sink_render(GstBaseSink *bsink,
   return flow_ret;
 }
 
-static void output_thread_func(AJAThread *thread, void *data) {
-  GstAjaSink *self = GST_AJA_SINK(data);
-  GstClock *clock = NULL;
+static void output_thread_func(AJAThread* thread, void* data) {
+  GstAjaSink* self = GST_AJA_SINK(data);
+  GstClock* clock = NULL;
   guint64 frames_rendered_start = G_MAXUINT64;
   GstClockTime frames_rendered_start_time = GST_CLOCK_TIME_NONE;
   guint64 frames_dropped_last = G_MAXUINT64;
   AUTOCIRCULATE_TRANSFER transfer;
 
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#else
   if (self->output_cpu_core != G_MAXUINT) {
+#ifdef _WIN32
+    if (self->output_cpu_core < 64) {
+      const DWORD_PTR mask = 1ULL << self->output_cpu_core;
+      HANDLE current_thread = GetCurrentThread();
+
+      if (SetThreadAffinityMask(current_thread, mask) == 0) {
+        GST_ERROR_OBJECT(self,
+                         "Failed to set affinity for current thread to core %u",
+                         self->output_cpu_core);
+      }
+    } else {
+      // SetThreadAffinityMask can only handle up to 64 processors
+      GST_ERROR_OBJECT(self, "Invalid or out of range core %u",
+                       self->output_cpu_core);
+    }
+#else
     cpu_set_t mask;
     pthread_t current_thread = pthread_self();
 
@@ -1904,7 +1991,9 @@ static void output_thread_func(AJAThread *thread, void *data) {
                        "Failed to set affinity for current thread to core %u",
                        self->output_cpu_core);
     }
+#endif
   }
+#endif  // defined(__APPLE__)
 
   g_mutex_lock(&self->queue_lock);
 restart:
@@ -1962,10 +2051,12 @@ restart:
     guint16 start_frame = self->start_frame;
     guint16 end_frame = self->end_frame;
 
-    // If both are the same, try to find queue_size/2 unallocated frames and
-    // use those.
+    // If both are the same, try to find that many unallocated frames and use
+    // those, like ajasrc does. With the 0/0 default, fall back to
+    // queue_size/2 frames.
     if (start_frame == end_frame) {
-      guint16 num_frames = self->queue_size / 2;
+      guint16 num_frames =
+          start_frame != 0 ? start_frame : self->queue_size / 2;
 
       gint assigned_start_frame = gst_aja_ntv2_device_find_unallocated_frames(
           self->device, self->channel, num_frames);
@@ -2051,7 +2142,7 @@ restart:
           status.acFramesProcessed + status.acFramesDropped,
           self->configured_info.fps_n,
           self->configured_info.fps_d * GST_SECOND);
-      GstMessage *msg = gst_message_new_qos(
+      GstMessage* msg = gst_message_new_qos(
           GST_OBJECT_CAST(self), TRUE, GST_CLOCK_TIME_NONE, GST_CLOCK_TIME_NONE,
           timestamp, timestamp_end - timestamp);
       gst_element_post_message(GST_ELEMENT_CAST(self), msg);
@@ -2062,7 +2153,7 @@ restart:
     if (status.GetNumAvailableOutputFrames() > 1) {
       QueueItem item, *item_p;
 
-      while ((item_p = (QueueItem *)gst_vec_deque_pop_head_struct(
+      while ((item_p = (QueueItem*)gst_vec_deque_pop_head_struct(
                   self->queue)) == NULL &&
              self->playing && !self->shutdown && !self->draining) {
         GST_DEBUG_OBJECT(
@@ -2116,18 +2207,18 @@ restart:
       if (item.tc.IsValid() && item.tc.fDBB != 0xffffffff && self->tc_indexes) {
         NTV2TimeCodes timecodes;
 
-        for (const auto &tc_index : *self->tc_indexes) {
+        for (const auto& tc_index : *self->tc_indexes) {
           timecodes[tc_index] = item.tc;
         }
         transfer.SetOutputTimeCodes(timecodes);
       }
 
-      transfer.SetVideoBuffer((ULWord *)item.video_map.data,
+      transfer.SetVideoBuffer((ULWord*)item.video_map.data,
                               item.video_map.size);
-      transfer.SetAudioBuffer((ULWord *)item.audio_map.data,
+      transfer.SetAudioBuffer((ULWord*)item.audio_map.data,
                               item.audio_map.size);
-      transfer.SetAncBuffers((ULWord *)item.anc_map.data, item.anc_map.size,
-                             (ULWord *)item.anc_map2.data, item.anc_map2.size);
+      transfer.SetAncBuffers((ULWord*)item.anc_map.data, item.anc_map.size,
+                             (ULWord*)item.anc_map2.data, item.anc_map2.size);
 
       if (!self->device->device->AutoCirculateTransfer(self->channel,
                                                        transfer)) {
@@ -2152,9 +2243,9 @@ restart:
         gst_buffer_unref(item.anc_buffer2);
       }
 
-      const AUTOCIRCULATE_TRANSFER_STATUS &transfer_status =
+      const AUTOCIRCULATE_TRANSFER_STATUS& transfer_status =
           transfer.GetTransferStatus();
-      const FRAME_STAMP &frame_stamp = transfer_status.GetFrameStamp();
+      const FRAME_STAMP& frame_stamp = transfer_status.GetFrameStamp();
 
       GST_TRACE_OBJECT(self,
                        "State %d "
@@ -2241,22 +2332,23 @@ restart:
     }
   }
 
-out: {
-  // Make sure to globally lock here as the routing settings and others are
-  // global shared state
-  GstAjaNtv2DeviceLocker locker(self->device);
+out:
+  {
+    // Make sure to globally lock here as the routing settings and others are
+    // global shared state
+    GstAjaNtv2DeviceLocker locker(self->device);
 
-  self->device->device->AutoCirculateStop(self->channel);
-  self->device->device->UnsubscribeOutputVerticalEvent(self->channel);
-  self->device->device->DisableOutputInterrupt(self->channel);
+    self->device->device->AutoCirculateStop(self->channel);
+    self->device->device->UnsubscribeOutputVerticalEvent(self->channel);
+    self->device->device->DisableOutputInterrupt(self->channel);
 
-  self->device->device->DisableChannel(self->channel);
-  if (self->quad_mode) {
-    for (int i = 1; i < 4; i++) {
-      self->device->device->DisableChannel((NTV2Channel)(self->channel + i));
+    self->device->device->DisableChannel(self->channel);
+    if (self->quad_mode) {
+      for (int i = 1; i < 4; i++) {
+        self->device->device->DisableChannel((NTV2Channel)(self->channel + i));
+      }
     }
   }
-}
 
   if ((!self->playing || self->draining) && !self->shutdown) goto restart;
   g_mutex_unlock(&self->queue_lock);

@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include "cuviddec.h"
 #include <gst/gst.h>
 #include <gst/video/video.h>
 
@@ -221,6 +222,8 @@ typedef struct
   GstNvEncoderDeviceMode device_mode;
   GstNvEncoderDeviceCaps device_caps;
 
+  cudaVideoCodec codec;
+
   GList *formats;
   GList *profiles;
 
@@ -231,7 +234,7 @@ typedef struct
   guint cuda_device_id_size;
   guint cuda_device_id_list[8];
 
-  gint ref_count;
+  gatomicrefcount ref_count;
 } GstNvEncoderClassData;
 
 typedef struct

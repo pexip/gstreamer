@@ -122,6 +122,12 @@ enum
 
 #define _PAD_PROBE_TYPE_ALL_BOTH_AND_FLUSH (GST_PAD_PROBE_TYPE_ALL_BOTH | GST_PAD_PROBE_TYPE_EVENT_FLUSH)
 
+/* Some internal aliasing on flow return values to ease reading */
+#define GST_FLOW_PROBE_DROPPED GST_FLOW_CUSTOM_SUCCESS
+#define GST_FLOW_PROBE_HANDLED GST_FLOW_CUSTOM_SUCCESS_1
+#define GST_FLOW_PROBE_UNSENT GST_FLOW_CUSTOM_SUCCESS_2
+#define GST_FLOW_PROBE_INTERRUPTED (GST_FLOW_CUSTOM_SUCCESS_2 + 1)
+
 /* we have a pending and an active event on the pad. On source pads only the
  * active event is used. On sinkpads, events are copied to the pending entry and
  * moved to the active event when the eventfunc returned %TRUE. */
@@ -136,10 +142,13 @@ struct _GstPadPrivate
 {
   guint events_cookie;
   GArray *events;
-  guint last_cookie;
+  guint last_events_cookie;
 
   gint using;
   guint probe_list_cookie;
+
+  /* Incremented when the peer changes */
+  guint peer_cookie;
 
   /* counter of how many idle probes are running directly from the add_probe
    * call. Used to block any data flowing in the pad while the idle callback
@@ -200,11 +209,6 @@ static gboolean activate_mode_internal (GstPad * pad, GstObject * parent,
 static guint gst_pad_signals[LAST_SIGNAL] = { 0 };
 
 static GParamSpec *pspec_caps = NULL;
-
-/* quarks for probe signals */
-static GQuark buffer_quark;
-static GQuark buffer_list_quark;
-static GQuark event_quark;
 
 typedef struct
 {
@@ -340,10 +344,6 @@ gst_pad_link_get_name (GstPadLinkReturn ret)
 { \
   gint i; \
   \
-  buffer_quark = g_quark_from_static_string ("buffer"); \
-  buffer_list_quark = g_quark_from_static_string ("bufferlist"); \
-  event_quark = g_quark_from_static_string ("event"); \
-  \
   for (i = 0; i < G_N_ELEMENTS (flow_quarks); i++) {			\
     flow_quarks[i].quark = g_quark_from_static_string (flow_quarks[i].name); \
   } \
@@ -452,7 +452,8 @@ gst_pad_init (GstPad * pad)
 
   pad->priv->events = g_array_sized_new (FALSE, TRUE, sizeof (PadEvent), 16);
   pad->priv->events_cookie = 0;
-  pad->priv->last_cookie = -1;
+  pad->priv->last_events_cookie = -1;
+  pad->priv->peer_cookie = 0;
   pad->priv->warned_unlinked = FALSE;
   g_cond_init (&pad->priv->activation_cond);
 
@@ -555,6 +556,16 @@ found:
 
 /* should be called with OBJECT lock */
 static void
+mark_stored_event_received (GstPad * pad, GstEvent * event)
+{
+  PadEvent *ev = find_event (pad, event);
+
+  if (ev)
+    ev->received = TRUE;
+}
+
+/* should be called with OBJECT lock */
+static void
 remove_event_by_type (GstPad * pad, GstEventType type)
 {
   guint i, len;
@@ -584,6 +595,28 @@ remove_event_by_type (GstPad * pad, GstEventType type)
     continue;
 
   next:
+    i++;
+  }
+}
+
+/* Remove the sticky events that don't survive a flush */
+static void
+remove_flushed_events (GstPad * pad)
+{
+  GArray *events = pad->priv->events;
+  PadEvent *ev;
+  guint i = 0;
+
+  while (i < events->len) {
+    ev = &g_array_index (events, PadEvent, i);
+
+    if (ev->event && GST_EVENT_IS_STICKY_FLUSHED (ev->event)) {
+      gst_event_unref (ev->event);
+      g_array_remove_index (events, i);
+      pad->priv->events_cookie++;
+      continue;
+    }
+
     i++;
   }
 }
@@ -2610,6 +2643,10 @@ gst_pad_link_full (GstPad * srcpad, GstPad * sinkpad, GstPadLinkCheck flags)
   GST_PAD_PEER (srcpad) = sinkpad;
   GST_PAD_PEER (sinkpad) = srcpad;
 
+  /* Increment the srcpad's link cookie that peer might have changed
+   * to abort in-progress sticky event replay */
+  srcpad->priv->peer_cookie++;
+
   /* check events, when something is different, mark pending */
   schedule_events (srcpad, sinkpad);
 
@@ -2976,7 +3013,9 @@ gst_pad_get_single_internal_link (GstPad * pad)
         break;
       case GST_ITERATOR_ERROR:
         GST_ERROR_OBJECT (pad, "Could not iterate over internally linked pads");
-        return NULL;
+        gst_clear_object (&ret);
+        done = TRUE;
+        break;
       case GST_ITERATOR_DONE:
         if (ret == NULL) {
           GST_DEBUG_OBJECT (pad,
@@ -4003,7 +4042,7 @@ dropped:
     GST_DEBUG_OBJECT (pad, "data is dropped");
     if (data.called_probes_size > N_STACK_ALLOCATE_PROBES)
       g_free (data.called_probes);
-    return GST_FLOW_CUSTOM_SUCCESS;
+    return GST_FLOW_PROBE_DROPPED;
   }
 passed:
   {
@@ -4018,7 +4057,7 @@ handled:
     GST_DEBUG_OBJECT (pad, "data was handled");
     if (data.called_probes_size > N_STACK_ALLOCATE_PROBES)
       g_free (data.called_probes);
-    return GST_FLOW_CUSTOM_SUCCESS_1;
+    return GST_FLOW_PROBE_HANDLED;
   }
 }
 
@@ -4108,6 +4147,11 @@ typedef struct
    * next. Don't forward sticky events
    * that would come after that */
   GstEvent *event;
+
+  /* The peer cookie when this push_sticky cycle
+   * started, to detect the case where the pad
+   * gets re-linked mid-way */
+  guint peer_cookie;
 } PushStickyData;
 
 /* should be called with pad LOCK */
@@ -4134,12 +4178,13 @@ push_sticky (GstPad * pad, PadEvent * ev, gpointer user_data)
   if (data->event && GST_EVENT_IS_STICKY (data->event) &&
       data_sticky_order <= _to_sticky_order (GST_EVENT_SEGMENT) &&
       data_sticky_order < ev->sticky_order) {
-    data->ret = GST_FLOW_CUSTOM_SUCCESS_1;
+    data->ret = GST_FLOW_PROBE_UNSENT;
   } else {
     data->ret = gst_pad_push_event_unchecked (pad, gst_event_ref (event),
         GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM);
-    if (data->ret == GST_FLOW_CUSTOM_SUCCESS_1)
+    if (data->ret == GST_FLOW_PROBE_HANDLED)
       data->ret = GST_FLOW_OK;
+
   }
 
   switch (data->ret) {
@@ -4148,14 +4193,14 @@ push_sticky (GstPad * pad, PadEvent * ev, gpointer user_data)
       GST_DEBUG_OBJECT (pad, "event %s marked received",
           GST_EVENT_TYPE_NAME (event));
       break;
-    case GST_FLOW_CUSTOM_SUCCESS:
+    case GST_FLOW_PROBE_DROPPED:
       /* we can't assume the event is received when it was dropped */
       GST_DEBUG_OBJECT (pad, "event %s was dropped, mark pending",
           GST_EVENT_TYPE_NAME (event));
       GST_OBJECT_FLAG_SET (pad, GST_PAD_FLAG_PENDING_EVENTS);
       data->ret = GST_FLOW_OK;
       break;
-    case GST_FLOW_CUSTOM_SUCCESS_1:
+    case GST_FLOW_PROBE_UNSENT:
       /* event was ignored and should be sent later */
       GST_DEBUG_OBJECT (pad, "event %s was ignored, mark pending",
           GST_EVENT_TYPE_NAME (event));
@@ -4164,7 +4209,8 @@ push_sticky (GstPad * pad, PadEvent * ev, gpointer user_data)
       break;
     case GST_FLOW_NOT_LINKED:
       /* not linked is not a problem, we are sticky so the event will be
-       * rescheduled to be sent later on re-link, but only for non-EOS events */
+       * rescheduled to be sent later on re-link, except for EOS events
+       * which must be received */
       GST_DEBUG_OBJECT (pad, "pad was not linked, mark pending");
       if (GST_EVENT_TYPE (event) != GST_EVENT_EOS) {
         data->ret = GST_FLOW_OK;
@@ -4181,17 +4227,32 @@ push_sticky (GstPad * pad, PadEvent * ev, gpointer user_data)
   if (data->ret != GST_FLOW_OK && GST_EVENT_TYPE (event) == GST_EVENT_EOS)
     data->was_eos = TRUE;
 
+  /* We unlocked above an in pushing the event, so the pad might have been
+   * relinked. In that case, we abort and start sending sticky events again */
+  if (data->peer_cookie != pad->priv->peer_cookie
+      && GST_OBJECT_FLAG_IS_SET (pad, GST_PAD_FLAG_PENDING_EVENTS)) {
+    GST_DEBUG_OBJECT (pad, "Pad peer changed during sticky event pushing");
+    data->ret = GST_FLOW_PROBE_INTERRUPTED;
+  }
+
   return data->ret == GST_FLOW_OK;
 }
 
-/* check sticky events and push them when needed. should be called
- * with pad LOCK */
+/* Check the sticky event list of the pad and push all sticky events that
+ * have not been yet received by downstream and that aren't priority-ordered
+ * after the optional @event passed as argument.
+ *
+ * Must be called with pad LOCK, but can drop the lock while it pushes events */
 static inline GstFlowReturn
 check_sticky (GstPad * pad, GstEvent * event)
 {
-  PushStickyData data = { GST_FLOW_OK, FALSE, event };
+  do {
+    PushStickyData data = { GST_FLOW_OK, FALSE, event, pad->priv->peer_cookie };
 
-  if (G_UNLIKELY (GST_PAD_HAS_PENDING_EVENTS (pad))) {
+    if (G_LIKELY (!GST_PAD_HAS_PENDING_EVENTS (pad))) {
+      return GST_FLOW_OK;
+    }
+
     GST_OBJECT_FLAG_UNSET (pad, GST_PAD_FLAG_PENDING_EVENTS);
 
     GST_DEBUG_OBJECT (pad, "pushing all sticky events");
@@ -4212,12 +4273,24 @@ check_sticky (GstPad * pad, GstEvent * event)
             GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM);
         /* the event could have been dropped. Because this can only
          * happen if the user asked for it, it's not an error */
-        if (data.ret == GST_FLOW_CUSTOM_SUCCESS)
+        if (data.ret == GST_FLOW_PROBE_DROPPED)
           data.ret = GST_FLOW_OK;
       }
     }
-  }
-  return data.ret;
+
+    if (data.ret == GST_FLOW_PROBE_INTERRUPTED) {
+      GST_DEBUG_OBJECT (pad,
+          "Pad was re-linked during sticky event sending. Restarting");
+
+      GstPad *sinkpad = GST_PAD_PEER (pad);
+      if (sinkpad != NULL) {
+        schedule_events (pad, sinkpad);
+      }
+      /* Fall through and loop */
+    } else {
+      return data.ret;
+    }
+  } while (TRUE);
 }
 
 
@@ -4350,7 +4423,7 @@ probe_stopped:
 
     /* if a probe dropped without handling, we don't sent it further but assume
      * that the probe did not answer the query and return FALSE */
-    if (ret != GST_FLOW_CUSTOM_SUCCESS_1)
+    if (ret != GST_FLOW_PROBE_HANDLED)
       res = FALSE;
     else
       res = TRUE;
@@ -4467,7 +4540,7 @@ probe_stopped:
 
     /* if a probe dropped without handling, we don't sent it further but
      * assume that the probe did not answer the query and return FALSE */
-    if (ret != GST_FLOW_CUSTOM_SUCCESS_1)
+    if (ret != GST_FLOW_PROBE_HANDLED)
       res = FALSE;
     else
       res = TRUE;
@@ -4509,7 +4582,7 @@ gst_pad_chain_data_unchecked (GstPad * pad, GstPadProbeType type, void *data)
     goto wrong_mode;
 
 #ifdef GST_ENABLE_EXTRA_CHECKS
-  if (G_UNLIKELY (pad->priv->last_cookie != pad->priv->events_cookie)) {
+  if (G_UNLIKELY (pad->priv->last_events_cookie != pad->priv->events_cookie)) {
     if (!find_event_by_type (pad, GST_EVENT_STREAM_START, 0)) {
       g_warning (G_STRLOC
           ":%s:<%s:%s> Got data flow before stream-start event",
@@ -4520,7 +4593,7 @@ gst_pad_chain_data_unchecked (GstPad * pad, GstPadProbeType type, void *data)
           ":%s:<%s:%s> Got data flow before segment event",
           G_STRFUNC, GST_DEBUG_PAD_NAME (pad));
     }
-    pad->priv->last_cookie = pad->priv->events_cookie;
+    pad->priv->last_events_cookie = pad->priv->events_cookie;
   }
 #endif
 
@@ -4622,13 +4695,13 @@ probe_handled:
   /* PASSTHROUGH */
 probe_stopped:
   {
-    /* We unref the buffer, except if the probe handled it (CUSTOM_SUCCESS_1) */
+    /* We unref the buffer, except if the probe handled it (GST_FLOW_PROBE_HANDLED) */
     if (data && !handled)
       gst_mini_object_unref (GST_MINI_OBJECT_CAST (data));
 
     switch (ret) {
-      case GST_FLOW_CUSTOM_SUCCESS:
-      case GST_FLOW_CUSTOM_SUCCESS_1:
+      case GST_FLOW_PROBE_DROPPED:
+      case GST_FLOW_PROBE_HANDLED:
         GST_DEBUG_OBJECT (pad, "dropped or handled buffer");
         ret = GST_FLOW_OK;
         break;
@@ -4783,7 +4856,7 @@ gst_pad_push_data (GstPad * pad, GstPadProbeType type, void *data)
     goto wrong_mode;
 
 #ifdef GST_ENABLE_EXTRA_CHECKS
-  if (G_UNLIKELY (pad->priv->last_cookie != pad->priv->events_cookie)) {
+  if (G_UNLIKELY (pad->priv->last_events_cookie != pad->priv->events_cookie)) {
     if (!find_event_by_type (pad, GST_EVENT_STREAM_START, 0)) {
       g_warning (G_STRLOC
           ":%s:<%s:%s> Got data flow before stream-start event",
@@ -4794,12 +4867,16 @@ gst_pad_push_data (GstPad * pad, GstPadProbeType type, void *data)
           ":%s:<%s:%s> Got data flow before segment event",
           G_STRFUNC, GST_DEBUG_PAD_NAME (pad));
     }
-    pad->priv->last_cookie = pad->priv->events_cookie;
+    pad->priv->last_events_cookie = pad->priv->events_cookie;
   }
 #endif
 
   if (G_UNLIKELY ((ret = check_sticky (pad, NULL))) != GST_FLOW_OK)
     goto events_error;
+
+  /* Sticky event handling and probes can release the pad lock. */
+  if (G_UNLIKELY (GST_PAD_IS_FLUSHING (pad)))
+    goto flushing;
 
   /* do block probes */
   PROBE_HANDLE (pad, type | GST_PAD_PROBE_TYPE_BLOCK, data, probe_stopped,
@@ -4809,12 +4886,18 @@ gst_pad_push_data (GstPad * pad, GstPadProbeType type, void *data)
   if (G_UNLIKELY ((ret = check_sticky (pad, NULL))) != GST_FLOW_OK)
     goto events_error;
 
+  if (G_UNLIKELY (GST_PAD_IS_FLUSHING (pad)))
+    goto flushing;
+
   /* do post-blocking probes */
   PROBE_HANDLE (pad, type, data, probe_stopped, probe_handled);
 
   /* recheck sticky events because the probe might have cause a relink */
   if (G_UNLIKELY ((ret = check_sticky (pad, NULL))) != GST_FLOW_OK)
     goto events_error;
+
+  if (G_UNLIKELY (GST_PAD_IS_FLUSHING (pad)))
+    goto flushing;
 
   if (G_UNLIKELY ((peer = GST_PAD_PEER (pad)) == NULL))
     goto not_linked;
@@ -4889,8 +4972,8 @@ probe_stopped:
       gst_mini_object_unref (GST_MINI_OBJECT_CAST (data));
 
     switch (ret) {
-      case GST_FLOW_CUSTOM_SUCCESS:
-      case GST_FLOW_CUSTOM_SUCCESS_1:
+      case GST_FLOW_PROBE_DROPPED:
+      case GST_FLOW_PROBE_HANDLED:
         GST_DEBUG_OBJECT (pad, "dropped or handled buffer");
         ret = GST_FLOW_OK;
         break;
@@ -5108,7 +5191,7 @@ probe_stopped:
   {
     GST_CAT_LOG_OBJECT (GST_CAT_SCHEDULING, pad,
         "probe returned %s", gst_flow_get_name (ret));
-    if (ret == GST_FLOW_CUSTOM_SUCCESS) {
+    if (ret == GST_FLOW_PROBE_DROPPED) {
       if (res_buf) {
         /* the probe filled the buffer and asks us to not call the getrange
          * anymore, we continue with the post probes then. */
@@ -5132,7 +5215,7 @@ probe_stopped_unref:
     GST_CAT_LOG_OBJECT (GST_CAT_SCHEDULING, pad,
         "probe returned %s", gst_flow_get_name (ret));
     /* if we drop here, it signals EOS */
-    if (ret == GST_FLOW_CUSTOM_SUCCESS)
+    if (ret == GST_FLOW_PROBE_DROPPED)
       ret = GST_FLOW_EOS;
     GST_OBJECT_UNLOCK (pad);
     GST_PAD_STREAM_UNLOCK (pad);
@@ -5149,6 +5232,8 @@ get_range_failed:
     GST_CAT_LEVEL_LOG (GST_CAT_SCHEDULING,
         (ret >= GST_FLOW_EOS) ? GST_LEVEL_INFO : GST_LEVEL_WARNING,
         pad, "getrange failed, flow: %s", gst_flow_get_name (ret));
+    if (*buffer == NULL)
+      gst_clear_buffer (&res_buf);
     return ret;
   }
 }
@@ -5332,7 +5417,7 @@ probe_stopped:
   {
     GST_CAT_LOG_OBJECT (GST_CAT_SCHEDULING, pad, "pre probe returned %s",
         gst_flow_get_name (ret));
-    if (ret == GST_FLOW_CUSTOM_SUCCESS) {
+    if (ret == GST_FLOW_PROBE_DROPPED) {
       if (res_buf) {
         /* the probe filled the buffer and asks us to not forward to the peer
          * anymore, we continue with the post probes then */
@@ -5374,7 +5459,7 @@ probe_stopped_unref:
         "post probe returned %s", gst_flow_get_name (ret));
 
     /* if we drop here, it signals EOS */
-    if (ret == GST_FLOW_CUSTOM_SUCCESS)
+    if (ret == GST_FLOW_PROBE_DROPPED)
       ret = GST_FLOW_EOS;
 
     gst_pad_set_last_flowret (pad, ret);
@@ -5546,10 +5631,32 @@ sticky_changed (GstPad * pad, PadEvent * ev, gpointer user_data)
 
   /* Forward all sticky events before our current one that are pending */
   if (ev->event != data->event
-      && ev->sticky_order < _to_sticky_order (GST_EVENT_TYPE (data->event)))
+      && ev->sticky_order < _to_sticky_order (GST_EVENT_TYPE (data->event))) {
     return push_sticky (pad, ev, data);
+  }
 
-  return TRUE;
+  return FALSE;
+}
+
+/* Helper to push all changed sticky events that precede the passed event
+ * in sticky-order. Called with the OBJECT_LOCK held, but may release it
+ * while pushing an event. Loops in the case that the pad is re-linked
+ * during the event pushing */
+static void
+push_changed_sticky_events_before (GstPad * pad, GstEvent * event)
+{
+  /* Push all sticky events before our current one
+   * that have changed, looping and trying again if interrupted */
+  do {
+    PushStickyData data = { GST_FLOW_OK, FALSE, event, pad->priv->peer_cookie };
+    GST_OBJECT_FLAG_UNSET (pad, GST_PAD_FLAG_PENDING_EVENTS);
+
+    events_foreach (pad, sticky_changed, &data);
+
+    if (data.ret != GST_FLOW_PROBE_INTERRUPTED) {
+      break;
+    }
+  } while (TRUE);
 }
 
 /* should be called with pad LOCK */
@@ -5583,11 +5690,8 @@ gst_pad_push_event_unchecked (GstPad * pad, GstEvent * event,
 
       GST_PAD_UNSET_FLUSHING (pad);
 
-      /* Remove sticky EOS events */
-      GST_LOG_OBJECT (pad, "Removing pending EOS events");
-      remove_event_by_type (pad, GST_EVENT_EOS);
-      remove_event_by_type (pad, GST_EVENT_STREAM_GROUP_DONE);
-      remove_event_by_type (pad, GST_EVENT_SEGMENT);
+      GST_LOG_OBJECT (pad, "Removing pending EOS and SEGMENT related events");
+      remove_flushed_events (pad);
       GST_OBJECT_FLAG_UNSET (pad, GST_PAD_FLAG_EOS);
       gst_pad_set_last_flowret (pad, GST_FLOW_OK);
 
@@ -5616,12 +5720,7 @@ gst_pad_push_event_unchecked (GstPad * pad, GstEvent * event,
       /* recheck sticky events because the probe might have cause a relink */
       if (GST_PAD_HAS_PENDING_EVENTS (pad) && GST_PAD_IS_SRC (pad)
           && (GST_EVENT_IS_SERIALIZED (event))) {
-        PushStickyData data = { GST_FLOW_OK, FALSE, event };
-        GST_OBJECT_FLAG_UNSET (pad, GST_PAD_FLAG_PENDING_EVENTS);
-
-        /* Push all sticky events before our current one
-         * that have changed */
-        events_foreach (pad, sticky_changed, &data);
+        push_changed_sticky_events_before (pad, event);
       }
       break;
     }
@@ -5633,12 +5732,7 @@ gst_pad_push_event_unchecked (GstPad * pad, GstEvent * event,
   /* recheck sticky events because the probe might have cause a relink */
   if (GST_PAD_HAS_PENDING_EVENTS (pad) && GST_PAD_IS_SRC (pad)
       && (GST_EVENT_IS_SERIALIZED (event))) {
-    PushStickyData data = { GST_FLOW_OK, FALSE, event };
-    GST_OBJECT_FLAG_UNSET (pad, GST_PAD_FLAG_PENDING_EVENTS);
-
-    /* Push all sticky events before our current one
-     * that have changed */
-    events_foreach (pad, sticky_changed, &data);
+    push_changed_sticky_events_before (pad, event);
   }
 
   /* the pad offset might've been changed by any of the probes above. It
@@ -5698,14 +5792,14 @@ inactive:
 probe_stopped:
   {
     GST_OBJECT_FLAG_SET (pad, GST_PAD_FLAG_PENDING_EVENTS);
-    if (event && ret != GST_FLOW_CUSTOM_SUCCESS_1)
+    if (event && ret != GST_FLOW_PROBE_HANDLED)
       gst_event_unref (event);
 
     switch (ret) {
-      case GST_FLOW_CUSTOM_SUCCESS_1:
+      case GST_FLOW_PROBE_HANDLED:
         GST_DEBUG_OBJECT (pad, "handled event");
         break;
-      case GST_FLOW_CUSTOM_SUCCESS:
+      case GST_FLOW_PROBE_DROPPED:
         GST_DEBUG_OBJECT (pad, "dropped event");
         break;
       default:
@@ -5799,13 +5893,20 @@ gst_pad_push_event (GstPad * pad, GstEvent * event)
     res = (check_sticky (pad, event) == GST_FLOW_OK);
   }
   if (!serialized || !sticky) {
+    GstEvent *stored = sticky ? gst_event_ref (event) : NULL;
     GstFlowReturn ret;
 
     /* non-serialized and non-sticky events are pushed right away. */
     ret = gst_pad_push_event_unchecked (pad, event, type);
     /* dropped events by a probe are not an error */
-    res = (ret == GST_FLOW_OK || ret == GST_FLOW_CUSTOM_SUCCESS
-        || ret == GST_FLOW_CUSTOM_SUCCESS_1);
+    res = (ret == GST_FLOW_OK || ret == GST_FLOW_PROBE_DROPPED
+        || ret == GST_FLOW_PROBE_HANDLED);
+
+    if (stored) {
+      if (ret == GST_FLOW_OK || ret == GST_FLOW_PROBE_HANDLED)
+        mark_stored_event_received (pad, stored);
+      gst_event_unref (stored);
+    }
   } else {
     /* Errors in sticky event pushing are no problem and ignored here
      * as they will cause more meaningful errors during data flow.
@@ -5931,11 +6032,8 @@ gst_pad_send_event_unchecked (GstPad * pad, GstEvent * event,
 
       GST_PAD_UNSET_FLUSHING (pad);
       GST_CAT_DEBUG_OBJECT (GST_CAT_EVENT, pad, "cleared flush flag");
-      /* Remove pending EOS events */
-      GST_LOG_OBJECT (pad, "Removing pending EOS and SEGMENT events");
-      remove_event_by_type (pad, GST_EVENT_EOS);
-      remove_event_by_type (pad, GST_EVENT_STREAM_GROUP_DONE);
-      remove_event_by_type (pad, GST_EVENT_SEGMENT);
+      GST_LOG_OBJECT (pad, "Removing pending EOS and SEGMENT related events");
+      remove_flushed_events (pad);
       GST_OBJECT_FLAG_UNSET (pad, GST_PAD_FLAG_EOS);
       gst_pad_set_last_flowret (pad, GST_FLOW_OK);
 
@@ -6107,12 +6205,12 @@ probe_stopped:
     if (need_unlock)
       GST_PAD_STREAM_UNLOCK (pad);
     /* Only unref if unhandled */
-    if (event && ret != GST_FLOW_CUSTOM_SUCCESS_1)
+    if (event && ret != GST_FLOW_PROBE_HANDLED)
       gst_event_unref (event);
 
     switch (ret) {
-      case GST_FLOW_CUSTOM_SUCCESS_1:
-      case GST_FLOW_CUSTOM_SUCCESS:
+      case GST_FLOW_PROBE_HANDLED:
+      case GST_FLOW_PROBE_DROPPED:
         GST_DEBUG_OBJECT (pad, "dropped or handled event");
         ret = GST_FLOW_OK;
         break;

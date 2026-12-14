@@ -115,13 +115,13 @@ typedef struct
   GstAppSrcCallbacks callbacks;
   gpointer user_data;
   GDestroyNotify destroy_notify;
-  gint ref_count;
+  gatomicrefcount ref_count;
 } Callbacks;
 
 static Callbacks *
 callbacks_ref (Callbacks * callbacks)
 {
-  g_atomic_int_inc (&callbacks->ref_count);
+  g_atomic_ref_count_inc (&callbacks->ref_count);
 
   return callbacks;
 }
@@ -129,7 +129,7 @@ callbacks_ref (Callbacks * callbacks)
 static void
 callbacks_unref (Callbacks * callbacks)
 {
-  if (!g_atomic_int_dec_and_test (&callbacks->ref_count))
+  if (!g_atomic_ref_count_dec (&callbacks->ref_count))
     return;
 
   if (callbacks->destroy_notify)
@@ -138,6 +138,26 @@ callbacks_unref (Callbacks * callbacks)
   g_free (callbacks);
 }
 
+G_DEFINE_BOXED_TYPE (GstAppSrcSimpleCallbacks, gst_app_src_simple_callbacks,
+    gst_app_src_simple_callbacks_ref, gst_app_src_simple_callbacks_unref);
+
+struct _GstAppSrcSimpleCallbacks
+{
+  gatomicrefcount ref_count;
+  gboolean attached;
+
+  GstAppSrcNeedDataCallback need_data_cb;
+  gpointer need_data_user_data;
+  GDestroyNotify need_data_destroy_notify;
+
+  GstAppSrcEnoughDataCallback enough_data_cb;
+  gpointer enough_data_user_data;
+  GDestroyNotify enough_data_destroy_notify;
+
+  GstAppSrcSeekDataCallback seek_data_cb;
+  gpointer seek_data_user_data;
+  GDestroyNotify seek_data_destroy_notify;
+};
 
 struct _GstAppSrcPrivate
 {
@@ -195,6 +215,7 @@ struct _GstAppSrcPrivate
   GstAppLeakyType leaky_type;
 
   Callbacks *callbacks;
+  GstAppSrcSimpleCallbacks *simple_callbacks;
 
   guint64 in, out, dropped;
   gboolean silent;
@@ -820,17 +841,41 @@ gst_app_src_init (GstAppSrc * appsrc)
   gst_base_src_set_live (GST_BASE_SRC (appsrc), DEFAULT_PROP_IS_LIVE);
 }
 
+/* Not stream-start and caps, as the segment would go out before them */
+static gboolean
+gst_app_src_keep_on_flush (GstMiniObject * obj)
+{
+  return GST_IS_EVENT (obj) && GST_EVENT_IS_STICKY (obj)
+      && !GST_EVENT_IS_STICKY_FLUSHED (obj)
+      && GST_EVENT_TYPE (obj) != GST_EVENT_STREAM_START
+      && GST_EVENT_TYPE (obj) != GST_EVENT_CAPS;
+}
+
 /* Must be called with priv->mutex */
 static void
-gst_app_src_flush_queued (GstAppSrc * src, gboolean retain_last_caps)
+gst_app_src_flush_queued (GstAppSrc * src, gboolean retain_last_caps,
+    gboolean keep_sticky_events)
 {
   GstMiniObject *obj;
   GstAppSrcPrivate *priv = src->priv;
   GstCaps *requeue_caps = NULL;
+  GQueue sticky_events = G_QUEUE_INIT;
+
+  /* Nothing sends the queued sticky events again, keep them */
+  while ((obj = gst_vec_deque_pop_head (priv->delayed_events))) {
+    if (keep_sticky_events && gst_app_src_keep_on_flush (obj))
+      g_queue_push_tail (&sticky_events, obj);
+    else
+      gst_mini_object_unref (obj);
+  }
 
   while (!gst_vec_deque_is_empty (priv->queue)) {
     obj = gst_vec_deque_pop_head (priv->queue);
     if (obj) {
+      if (keep_sticky_events && gst_app_src_keep_on_flush (obj)) {
+        g_queue_push_tail (&sticky_events, obj);
+        continue;
+      }
       if (GST_IS_CAPS (obj) && retain_last_caps) {
         gst_caps_replace (&requeue_caps, GST_CAPS_CAST (obj));
       }
@@ -841,8 +886,9 @@ gst_app_src_flush_queued (GstAppSrc * src, gboolean retain_last_caps)
   if (requeue_caps) {
     gst_vec_deque_push_tail (priv->queue, requeue_caps);
   }
+  while ((obj = g_queue_pop_head (&sticky_events)))
+    gst_vec_deque_push_tail (priv->queue, obj);
 
-  gst_vec_deque_clear (priv->delayed_events);
   priv->pushed_buffer = FALSE;
 
   gst_queue_status_info_reset (&priv->queue_status_info);
@@ -857,6 +903,7 @@ gst_app_src_dispose (GObject * obj)
   GstAppSrc *appsrc = GST_APP_SRC_CAST (obj);
   GstAppSrcPrivate *priv = appsrc->priv;
   Callbacks *callbacks = NULL;
+  GstAppSrcSimpleCallbacks *simple_callbacks = NULL;
 
   GST_OBJECT_LOCK (appsrc);
   if (priv->current_caps) {
@@ -872,10 +919,13 @@ gst_app_src_dispose (GObject * obj)
   g_mutex_lock (&priv->mutex);
   if (priv->callbacks)
     callbacks = g_steal_pointer (&priv->callbacks);
-  gst_app_src_flush_queued (appsrc, FALSE);
+  if (priv->simple_callbacks)
+    simple_callbacks = g_steal_pointer (&priv->simple_callbacks);
+  gst_app_src_flush_queued (appsrc, FALSE, FALSE);
   g_mutex_unlock (&priv->mutex);
 
   g_clear_pointer (&callbacks, callbacks_unref);
+  g_clear_pointer (&simple_callbacks, gst_app_src_simple_callbacks_unref);
 
   G_OBJECT_CLASS (parent_class)->dispose (obj);
 }
@@ -1099,7 +1149,7 @@ gst_app_src_send_event (GstElement * element, GstEvent * event)
   switch (GST_EVENT_TYPE (event)) {
     case GST_EVENT_FLUSH_STOP:
       g_mutex_lock (&priv->mutex);
-      gst_app_src_flush_queued (appsrc, TRUE);
+      gst_app_src_flush_queued (appsrc, TRUE, TRUE);
       priv->is_eos = FALSE;
       g_mutex_unlock (&priv->mutex);
 
@@ -1107,6 +1157,11 @@ gst_app_src_send_event (GstElement * element, GstEvent * event)
         g_object_notify (G_OBJECT (appsrc), "dropped");
       }
       break;
+    case GST_EVENT_EOS:
+      gst_app_src_end_of_stream (appsrc);
+      /* Don't pass the event through */
+      gst_event_unref (event);
+      return TRUE;
     default:
       if (GST_EVENT_IS_SERIALIZED (event)) {
         GST_DEBUG_OBJECT (appsrc, "queue event: %" GST_PTR_FORMAT, event);
@@ -1193,7 +1248,7 @@ gst_app_src_stop (GstBaseSrc * bsrc)
   priv->flushing = TRUE;
   priv->started = FALSE;
   priv->posted_latency_msg = FALSE;
-  gst_app_src_flush_queued (appsrc, TRUE);
+  gst_app_src_flush_queued (appsrc, TRUE, FALSE);
   g_cond_broadcast (&priv->cond);
   priv->in = priv->out = priv->dropped = 0;
   g_mutex_unlock (&priv->mutex);
@@ -1313,6 +1368,7 @@ gst_app_src_do_seek (GstBaseSrc * src, GstSegment * segment)
   gboolean res = FALSE;
   gboolean emit;
   Callbacks *callbacks = NULL;
+  GstAppSrcSimpleCallbacks *simple_callbacks = NULL;
 
   desired_position = segment->position;
 
@@ -1327,23 +1383,31 @@ gst_app_src_do_seek (GstBaseSrc * src, GstSegment * segment)
   emit = priv->emit_signals;
   if (priv->callbacks)
     callbacks = callbacks_ref (priv->callbacks);
+  else if (priv->simple_callbacks)
+    simple_callbacks =
+        gst_app_src_simple_callbacks_ref (priv->simple_callbacks);
   g_mutex_unlock (&priv->mutex);
 
   if (callbacks && callbacks->callbacks.seek_data) {
     res =
         callbacks->callbacks.seek_data (appsrc, desired_position,
         callbacks->user_data);
+  } else if (simple_callbacks && simple_callbacks->seek_data_cb) {
+    res =
+        simple_callbacks->seek_data_cb (appsrc, desired_position,
+        simple_callbacks->seek_data_user_data);
   } else if (emit) {
     g_signal_emit (appsrc, gst_app_src_signals[SIGNAL_SEEK_DATA], 0,
         desired_position, &res);
   }
 
   g_clear_pointer (&callbacks, callbacks_unref);
+  g_clear_pointer (&simple_callbacks, gst_app_src_simple_callbacks_unref);
 
   if (res) {
     GST_DEBUG_OBJECT (appsrc, "flushing queue");
     g_mutex_lock (&priv->mutex);
-    gst_app_src_flush_queued (appsrc, TRUE);
+    gst_app_src_flush_queued (appsrc, TRUE, TRUE);
     gst_segment_copy_into (segment, &priv->last_segment);
     gst_segment_copy_into (segment, &priv->current_segment);
     priv->pending_custom_segment = FALSE;
@@ -1368,10 +1432,14 @@ gst_app_src_emit_seek (GstAppSrc * appsrc, guint64 offset)
   gboolean emit;
   GstAppSrcPrivate *priv = appsrc->priv;
   Callbacks *callbacks = NULL;
+  GstAppSrcSimpleCallbacks *simple_callbacks = NULL;
 
   emit = priv->emit_signals;
   if (priv->callbacks)
     callbacks = callbacks_ref (priv->callbacks);
+  else if (priv->simple_callbacks)
+    simple_callbacks =
+        gst_app_src_simple_callbacks_ref (priv->simple_callbacks);
   g_mutex_unlock (&priv->mutex);
 
   GST_DEBUG_OBJECT (appsrc,
@@ -1380,11 +1448,16 @@ gst_app_src_emit_seek (GstAppSrc * appsrc, guint64 offset)
 
   if (callbacks && callbacks->callbacks.seek_data)
     res = callbacks->callbacks.seek_data (appsrc, offset, callbacks->user_data);
+  else if (simple_callbacks && simple_callbacks->seek_data_cb)
+    res =
+        simple_callbacks->seek_data_cb (appsrc,
+        offset, simple_callbacks->seek_data_user_data);
   else if (emit)
     g_signal_emit (appsrc, gst_app_src_signals[SIGNAL_SEEK_DATA], 0,
         offset, &res);
 
   g_clear_pointer (&callbacks, callbacks_unref);
+  g_clear_pointer (&simple_callbacks, gst_app_src_simple_callbacks_unref);
 
   g_mutex_lock (&priv->mutex);
 
@@ -1399,20 +1472,28 @@ gst_app_src_emit_need_data (GstAppSrc * appsrc, guint size)
   gboolean emit;
   GstAppSrcPrivate *priv = appsrc->priv;
   Callbacks *callbacks = NULL;
+  GstAppSrcSimpleCallbacks *simple_callbacks = NULL;
 
   emit = priv->emit_signals;
   if (priv->callbacks)
     callbacks = callbacks_ref (priv->callbacks);
+  else if (priv->simple_callbacks)
+    simple_callbacks =
+        gst_app_src_simple_callbacks_ref (priv->simple_callbacks);
   g_mutex_unlock (&priv->mutex);
 
   /* we have no data, we need some. We fire the signal with the size hint. */
   if (callbacks && callbacks->callbacks.need_data)
     callbacks->callbacks.need_data (appsrc, size, callbacks->user_data);
+  else if (simple_callbacks && simple_callbacks->need_data_cb)
+    simple_callbacks->need_data_cb (appsrc,
+        size, simple_callbacks->need_data_user_data);
   else if (emit)
     g_signal_emit (appsrc, gst_app_src_signals[SIGNAL_NEED_DATA], 0, size,
         NULL);
 
   g_clear_pointer (&callbacks, callbacks_unref);
+  g_clear_pointer (&simple_callbacks, gst_app_src_simple_callbacks_unref);
 
   g_mutex_lock (&priv->mutex);
   /* we can be flushing now because we released the lock */
@@ -2534,21 +2615,29 @@ gst_app_src_push_internal (GstAppSrc * appsrc, GstBuffer * buffer,
 
       if (first) {
         Callbacks *callbacks = NULL;
+        GstAppSrcSimpleCallbacks *simple_callbacks = NULL;
         gboolean emit;
 
         emit = priv->emit_signals;
         if (priv->callbacks)
           callbacks = callbacks_ref (priv->callbacks);
+        else if (priv->simple_callbacks)
+          simple_callbacks =
+              gst_app_src_simple_callbacks_ref (priv->simple_callbacks);
         /* only signal on the first push */
         g_mutex_unlock (&priv->mutex);
 
         if (callbacks && callbacks->callbacks.enough_data)
           callbacks->callbacks.enough_data (appsrc, callbacks->user_data);
+        else if (simple_callbacks && simple_callbacks->enough_data_cb)
+          simple_callbacks->enough_data_cb (appsrc,
+              simple_callbacks->enough_data_user_data);
         else if (emit)
           g_signal_emit (appsrc, gst_app_src_signals[SIGNAL_ENOUGH_DATA], 0,
               NULL);
 
         g_clear_pointer (&callbacks, callbacks_unref);
+        g_clear_pointer (&simple_callbacks, gst_app_src_simple_callbacks_unref);
 
         g_mutex_lock (&priv->mutex);
       }
@@ -2586,7 +2675,7 @@ gst_app_src_push_internal (GstAppSrc * appsrc, GstBuffer * buffer,
         gst_app_src_update_queued_pop (appsrc, item, FALSE);
 
         if (GST_IS_BUFFER_LIST (item))
-          priv->dropped += gst_buffer_list_length (buflist);
+          priv->dropped += gst_buffer_list_length ((GstBufferList *) item);
         else
           priv->dropped += 1;
         gst_mini_object_unref (item);
@@ -2942,7 +3031,7 @@ flushing:
 /**
  * gst_app_src_set_callbacks: (skip)
  * @appsrc: a #GstAppSrc
- * @callbacks: the callbacks
+ * @callbacks: (nullable): the callbacks
  * @user_data: a user_data argument for the callbacks
  * @notify: a destroy notify function
  *
@@ -2956,16 +3045,22 @@ flushing:
  *
  * Before 1.16.3 it was not possible to change the callbacks in a thread-safe
  * way.
+ *
+ * Since 1.28.3 it is allowed to set the @callbacks to %NULL to unset them.
+ *
+ * Note that gst_app_src_set_callbacks() and
+ * gst_app_src_set_simple_callbacks() are mutually exclusive and setting one
+ * will unset the other.
  */
 void
 gst_app_src_set_callbacks (GstAppSrc * appsrc,
     GstAppSrcCallbacks * callbacks, gpointer user_data, GDestroyNotify notify)
 {
   Callbacks *old_callbacks, *new_callbacks = NULL;
+  GstAppSrcSimpleCallbacks *simple_callbacks = NULL;
   GstAppSrcPrivate *priv;
 
   g_return_if_fail (GST_IS_APP_SRC (appsrc));
-  g_return_if_fail (callbacks != NULL);
 
   priv = appsrc->priv;
 
@@ -2974,15 +3069,17 @@ gst_app_src_set_callbacks (GstAppSrc * appsrc,
     new_callbacks->callbacks = *callbacks;
     new_callbacks->user_data = user_data;
     new_callbacks->destroy_notify = notify;
-    new_callbacks->ref_count = 1;
+    g_atomic_ref_count_init (&new_callbacks->ref_count);
   }
 
   g_mutex_lock (&priv->mutex);
   old_callbacks = g_steal_pointer (&priv->callbacks);
+  simple_callbacks = g_steal_pointer (&priv->simple_callbacks);
   priv->callbacks = g_steal_pointer (&new_callbacks);
   g_mutex_unlock (&priv->mutex);
 
   g_clear_pointer (&old_callbacks, callbacks_unref);
+  g_clear_pointer (&simple_callbacks, gst_app_src_simple_callbacks_unref);
 }
 
 /*** GSTURIHANDLER INTERFACE *************************************************/
@@ -3049,4 +3146,208 @@ gst_app_src_event (GstBaseSrc * src, GstEvent * event)
   }
 
   return GST_BASE_SRC_CLASS (parent_class)->event (src, event);
+}
+
+/**
+ * gst_app_src_set_simple_callbacks:
+ * @appsrc: a #GstAppSrc
+ * @cb: (transfer full) (nullable): the callbacks
+ *
+ * Set callbacks which will be executed when data is needed, enough data has
+ * been collected or when a seek should be performed.
+ * This is an alternative to using the signals, it has lower overhead and is thus
+ * less expensive, but also less flexible.
+ *
+ * If callbacks are installed, no signals will be emitted for performance
+ * reasons.
+ *
+ * Once @cb is set on an #GstAppSrc it is not possible anymore to change any of
+ * the callbacks inside it.
+ *
+ * Note that gst_app_src_set_callbacks() and
+ * gst_app_src_set_simple_callbacks() are mutually exclusive and setting one
+ * will unset the other.
+ *
+ * Since: 1.28
+ */
+void
+gst_app_src_set_simple_callbacks (GstAppSrc * appsrc,
+    GstAppSrcSimpleCallbacks * cb)
+{
+  Callbacks *callbacks = NULL;
+  GstAppSrcSimpleCallbacks *old_callbacks = NULL;
+  GstAppSrcPrivate *priv;
+
+  g_return_if_fail (GST_IS_APP_SRC (appsrc));
+
+  if (cb)
+    g_atomic_int_set (&cb->attached, TRUE);
+
+  priv = appsrc->priv;
+
+  g_mutex_lock (&priv->mutex);
+  old_callbacks = g_steal_pointer (&priv->simple_callbacks);
+  callbacks = g_steal_pointer (&priv->callbacks);
+  priv->simple_callbacks = g_steal_pointer (&cb);
+  g_mutex_unlock (&priv->mutex);
+
+  g_clear_pointer (&callbacks, callbacks_unref);
+  g_clear_pointer (&old_callbacks, gst_app_src_simple_callbacks_unref);
+}
+
+/**
+ * gst_app_src_simple_callbacks_new:
+ *
+ * Creates a new instance of callbacks.
+ *
+ * Returns: (transfer full): New empty GstAppSrcSimpleCallbacks
+ *
+ * Since: 1.28
+ */
+GstAppSrcSimpleCallbacks *
+gst_app_src_simple_callbacks_new (void)
+{
+  GstAppSrcSimpleCallbacks *cb = g_new0 (GstAppSrcSimpleCallbacks, 1);
+
+  g_atomic_ref_count_init (&cb->ref_count);
+  cb->attached = FALSE;
+
+  return cb;
+}
+
+/**
+ * gst_app_src_simple_callbacks_ref:
+ * @cb: the callbacks
+ *
+ * Increases the reference count of @cb.
+ *
+ * Returns: (transfer full): the callbacks
+ *
+ * Since: 1.28
+ */
+GstAppSrcSimpleCallbacks *
+gst_app_src_simple_callbacks_ref (GstAppSrcSimpleCallbacks * cb)
+{
+  g_return_val_if_fail (cb != NULL, NULL);
+
+  g_atomic_ref_count_inc (&cb->ref_count);
+
+  return cb;
+}
+
+/**
+ * gst_app_src_simple_callbacks_unref:
+ * @cb: the callbacks
+ *
+ * Decreases the reference count of @cb and frees it after the
+ * last reference is dropped.
+ *
+ * Since: 1.28
+ */
+void
+gst_app_src_simple_callbacks_unref (GstAppSrcSimpleCallbacks * cb)
+{
+  g_return_if_fail (cb != NULL);
+
+  if (!g_atomic_ref_count_dec (&cb->ref_count))
+    return;
+
+  if (cb->need_data_destroy_notify)
+    cb->need_data_destroy_notify (cb->need_data_user_data);
+  if (cb->enough_data_destroy_notify)
+    cb->enough_data_destroy_notify (cb->enough_data_user_data);
+  if (cb->seek_data_destroy_notify)
+    cb->seek_data_destroy_notify (cb->seek_data_user_data);
+
+  g_free (cb);
+}
+
+/**
+ * gst_app_src_simple_callbacks_set_need_data:
+ * @cb: the callbacks
+ * @need_data_cb: (scope notified) (closure user_data): EOS callback
+ * @user_data: the user data
+ * @destroy_notify: #GDestroyNotify to free the user data
+ *
+ * Sets the need data callback on @cb.
+ *
+ * Once @cb is set on an #GstAppSrc it is not possible anymore to change any of
+ * the callbacks inside it.
+ *
+ * Since: 1.28
+ */
+void
+gst_app_src_simple_callbacks_set_need_data (GstAppSrcSimpleCallbacks * cb,
+    GstAppSrcNeedDataCallback need_data_cb, gpointer user_data,
+    GDestroyNotify destroy_notify)
+{
+  g_return_if_fail (cb != NULL);
+  g_return_if_fail (!g_atomic_int_get (&cb->attached));
+
+  if (cb->need_data_destroy_notify)
+    cb->need_data_destroy_notify (cb->need_data_user_data);
+
+  cb->need_data_cb = need_data_cb;
+  cb->need_data_user_data = user_data;
+  cb->need_data_destroy_notify = destroy_notify;
+}
+
+/**
+ * gst_app_src_simple_callbacks_set_enough_data:
+ * @cb: the callbacks
+ * @enough_data_cb: (scope notified) (closure user_data): EOS callback
+ * @user_data: the user data
+ * @destroy_notify: #GDestroyNotify to free the user data
+ *
+ * Sets the enough data callback on @cb.
+ *
+ * Once @cb is set on an #GstAppSrc it is not possible anymore to change any of
+ * the callbacks inside it.
+ *
+ * Since: 1.28
+ */
+void
+gst_app_src_simple_callbacks_set_enough_data (GstAppSrcSimpleCallbacks * cb,
+    GstAppSrcEnoughDataCallback enough_data_cb, gpointer user_data,
+    GDestroyNotify destroy_notify)
+{
+  g_return_if_fail (cb != NULL);
+  g_return_if_fail (!g_atomic_int_get (&cb->attached));
+
+  if (cb->enough_data_destroy_notify)
+    cb->enough_data_destroy_notify (cb->enough_data_user_data);
+
+  cb->enough_data_cb = enough_data_cb;
+  cb->enough_data_user_data = user_data;
+  cb->enough_data_destroy_notify = destroy_notify;
+}
+
+/**
+ * gst_app_src_simple_callbacks_set_seek_data:
+ * @cb: the callbacks
+ * @seek_data_cb: (scope notified) (closure user_data): EOS callback
+ * @user_data: the user data
+ * @destroy_notify: #GDestroyNotify to free the user data
+ *
+ * Sets the seek data callback on @cb.
+ *
+ * Once @cb is set on an #GstAppSrc it is not possible anymore to change any of
+ * the callbacks inside it.
+ *
+ * Since: 1.28
+ */
+void
+gst_app_src_simple_callbacks_set_seek_data (GstAppSrcSimpleCallbacks * cb,
+    GstAppSrcSeekDataCallback seek_data_cb, gpointer user_data,
+    GDestroyNotify destroy_notify)
+{
+  g_return_if_fail (cb != NULL);
+  g_return_if_fail (!g_atomic_int_get (&cb->attached));
+
+  if (cb->seek_data_destroy_notify)
+    cb->seek_data_destroy_notify (cb->seek_data_user_data);
+
+  cb->seek_data_cb = seek_data_cb;
+  cb->seek_data_user_data = user_data;
+  cb->seek_data_destroy_notify = destroy_notify;
 }

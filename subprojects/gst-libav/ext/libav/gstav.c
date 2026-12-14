@@ -31,6 +31,7 @@
 #include "gstav.h"
 #include "gstavutils.h"
 #include "gstavcfg.h"
+#include "gstavvidalphadecodebin.h"
 
 #ifdef GST_LIBAV_ENABLE_GPL
 #define LICENSE "GPL"
@@ -89,7 +90,7 @@ static void
 gst_ffmpeg_log_callback (void *ptr, int level, const char *fmt, va_list vl)
 {
   GstDebugLevel gst_level;
-  gint len = strlen (fmt);
+  gint len;
   gchar *fmt2 = NULL;
 
   switch (level) {
@@ -110,7 +111,12 @@ gst_ffmpeg_log_callback (void *ptr, int level, const char *fmt, va_list vl)
       break;
   }
 
+  /* Don't create lines which won't be needed */
+  if (ffmpeg_debug->threshold < gst_level)
+    return;
+
   /* remove trailing newline as it gets already appended by the logger */
+  len = strlen (fmt);
   if (fmt[len - 1] == '\n') {
     fmt2 = g_strdup (fmt);
     fmt2[len - 1] = '\0';
@@ -126,6 +132,10 @@ gst_ffmpeg_log_callback (void *ptr, int level, const char *fmt, va_list vl)
 static gboolean
 plugin_init (GstPlugin * plugin)
 {
+#ifdef GST_LIBAV_STATIC_FEATURES
+  gst_plugin_set_static_features_flag (plugin);
+#endif
+
   GST_DEBUG_CATEGORY_INIT (ffmpeg_debug, "libav", 0, "libav elements");
 
   /* Bail if not FFmpeg. We can no longer ensure operation with Libav */
@@ -147,6 +157,8 @@ plugin_init (GstPlugin * plugin)
   gst_ffmpegvidenc_register (plugin);
   gst_ffmpegauddec_register (plugin);
   gst_ffmpegviddec_register (plugin);
+  GST_ELEMENT_REGISTER (avdec_vp8_alpha_decode_bin, plugin);
+  GST_ELEMENT_REGISTER (avdec_vp9_alpha_decode_bin, plugin);
   gst_ffmpegdemux_register (plugin);
   gst_ffmpegmux_register (plugin);
   gst_ffmpegdeinterlace_register (plugin);

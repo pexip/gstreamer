@@ -24,6 +24,7 @@
 #include <string.h>
 #include <stdlib.h>
 
+#include <gst/net/gstnetcontrolmessagemeta.h>
 #include <gst/rtp/gstrtpbuffer.h>
 #include <gst/rtp/gstrtcpbuffer.h>
 
@@ -89,7 +90,11 @@ enum
 #define DEFAULT_TWCC_FEEDBACK_INTERVAL GST_CLOCK_TIME_NONE
 #define DEFAULT_UPDATE_NTP64_HEADER_EXT TRUE
 #define DEFAULT_TIMEOUT_INACTIVE_SOURCES TRUE
+#define DEFAULT_RTX_PERCENTAGE       -1
+#define DEFAULT_MAX_CSRCS            15
+#define DEFAULT_MAX_SOURCES          150
 #define DEFAULT_STATS_NOTIFY_MIN_INTERVAL   0
+#define DEFAULT_CCFB_FEEDBACK_INTERVAL (100 * GST_MSECOND)
 
 enum
 {
@@ -122,7 +127,11 @@ enum
   PROP_TWCC_FEEDBACK_INTERVAL,
   PROP_UPDATE_NTP64_HEADER_EXT,
   PROP_TIMEOUT_INACTIVE_SOURCES,
+  PROP_RTX_PERCENTAGE,
+  PROP_MAX_CSRCS,
+  PROP_MAX_SOURCES,
   PROP_TWCC_BASE_SEQNUM,
+  PROP_CCFB_FEEDBACK_INTERVAL,
   PROP_LAST,
 };
 
@@ -182,6 +191,8 @@ static GstFlowReturn rtp_session_schedule_bye_locked (RTPSession * sess,
     GstClockTime current_time);
 static GstClockTime calculate_rtcp_interval (RTPSession * sess,
     gboolean deterministic, gboolean first);
+static void remove_source_from_lru_queue (RTPSession * sess,
+    RTPSource * source);
 
 static gboolean
 accumulate_trues (GSignalInvocationHint * ihint, GValue * return_accu,
@@ -793,7 +804,8 @@ rtp_session_class_init (RTPSessionClass * klass)
       g_param_spec_uint64 ("twcc-feedback-interval",
       "TWCC Feedback Interval",
       "The interval to send TWCC reports on",
-      0, G_MAXUINT64, DEFAULT_TWCC_FEEDBACK_INTERVAL,
+      RTP_TWCC_MIN_FEEDBACK_INTERVAL, G_MAXUINT64,
+      DEFAULT_TWCC_FEEDBACK_INTERVAL,
       G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
 
   /**
@@ -827,6 +839,56 @@ rtp_session_class_init (RTPSessionClass * klass)
       G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
 
   /**
+   * RTPSession:rtx-percentage:
+   *
+   * The maximum amount of RTX as a percentage of the overall
+   * bitrate (-1 = no throttling)
+   *
+   * Since: 1.30
+   */
+  properties[PROP_RTX_PERCENTAGE] =
+      g_param_spec_int ("rtx-percentage", "RTX percentage",
+      "The maximum amount of RTX as a percentage of the overall bitrate (-1 = no throttling)",
+      -1, G_MAXINT, DEFAULT_RTX_PERCENTAGE,
+      G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+
+  /**
+   * RTPSession:max-csrcs:
+   *
+   * How many contributing sources to track per SSRC. After the
+   * limit is reached the oldest CSRC is timed out. Only applies
+   * to receiver sources.
+   *
+   * Since: 1.28.7
+   */
+  properties[PROP_MAX_CSRCS] =
+      g_param_spec_uint ("max-csrcs",
+      "Max Contributing Sources",
+      "How many contributing sources to track per SSRC. After the "
+      "limit is reached the oldest CSRC is timed out. Only applies "
+      "to receiver sources.",
+      0, G_MAXUINT, DEFAULT_MAX_CSRCS,
+      G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_READY);
+
+  /**
+   * RTPSession:max-sources:
+   *
+   * How many sources to track. After the limit is reached the oldest
+   * CSRC / SSRC is timed out. Only applies to receiver sources.
+   *
+   * Since: 1.28.7
+   */
+  properties[PROP_MAX_SOURCES] =
+      g_param_spec_uint ("max-sources",
+      "Max Sources",
+      "How many sources to track. After the "
+      "limit is reached the oldest SSRC / CSRC is timed out. Only applies "
+      "to receiver sources, and acts as a global limit to the number of "
+      "tracked sources.",
+      0, G_MAXUINT, DEFAULT_MAX_SOURCES,
+      G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_MUTABLE_READY);
+
+  /**
    * RTPSession::set_twcc_base_seqnum:
    * 
    * Set initial twcc sequence number for  outgoing packets.
@@ -838,6 +900,22 @@ rtp_session_class_init (RTPSessionClass * klass)
       "Set initial twcc sequence number for outgoing packets",
       0, G_MAXUINT16, 0, G_PARAM_WRITABLE | G_PARAM_STATIC_STRINGS);
 
+  /**
+   * RTPSession:ccfb-feedback-interval:
+   *
+   * The interval to send CCFB reports on.
+   * In addition, the reports are sent on marker-bits, or when the report size
+   * would exceed the MTU of a RTCP packet.
+   *
+   * Since: 1.30
+   */
+  properties[PROP_CCFB_FEEDBACK_INTERVAL] =
+      g_param_spec_uint64 ("ccfb-feedback-interval",
+      "CCFB Feedback Interval",
+      "The interval to send CCFB reports on",
+      RTP_CCFB_MIN_FEEDBACK_INTERVAL, G_MAXUINT64,
+      DEFAULT_CCFB_FEEDBACK_INTERVAL,
+      G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | G_PARAM_CONSTRUCT);
 
   g_object_class_install_properties (gobject_class, PROP_LAST, properties);
 
@@ -871,6 +949,8 @@ rtp_session_init (RTPSession * sess)
         g_hash_table_new_full (NULL, NULL, NULL,
         (GDestroyNotify) g_object_unref);
   }
+
+  g_queue_init (&sess->ssrc_queue);
 
   rtp_stats_init_defaults (&sess->stats);
   INIT_AVG (sess->stats.avg_rtcp_packet_size, 100);
@@ -940,6 +1020,15 @@ rtp_session_init (RTPSession * sess)
 
   sess->twcc = rtp_twcc_manager_new (sess->mtu);
   sess->timedout_ssrcs = g_hash_table_new (NULL, NULL);
+
+  sess->rtx_percentage = DEFAULT_RTX_PERCENTAGE;
+  sess->rtx_bitrate = 0;
+  sess->rtx_bytes_sent = 0;
+  sess->prev_rtx_time = GST_CLOCK_TIME_NONE;
+  sess->max_csrcs = DEFAULT_MAX_CSRCS;
+  sess->max_sources = DEFAULT_MAX_SOURCES;
+
+  sess->ccfb = rtp_ccfb_manager_new (sess->mtu);
 }
 
 static void
@@ -961,8 +1050,12 @@ rtp_session_finalize (GObject * object)
   for (i = 0; i < 1; i++)
     g_hash_table_destroy (sess->ssrcs[i]);
 
+  g_queue_clear (&sess->ssrc_queue);
+
   g_object_unref (sess->twcc);
   g_hash_table_destroy (sess->timedout_ssrcs);
+
+  g_clear_object (&sess->ccfb);
 
   g_mutex_clear (&sess->lock);
 
@@ -1102,6 +1195,7 @@ rtp_session_set_property (GObject * object, guint prop_id,
     case PROP_RTCP_MTU:
       sess->mtu = g_value_get_uint (value);
       rtp_twcc_manager_set_mtu (sess->twcc, sess->mtu);
+      rtp_ccfb_manager_set_mtu (sess->ccfb, sess->mtu);
       break;
     case PROP_SDES:
       rtp_session_set_sdes_struct (sess, g_value_get_boxed (value));
@@ -1170,11 +1264,24 @@ rtp_session_set_property (GObject * object, guint prop_id,
     case PROP_TIMEOUT_INACTIVE_SOURCES:
       sess->timeout_inactive_sources = g_value_get_boolean (value);
       break;
+    case PROP_RTX_PERCENTAGE:
+      sess->rtx_percentage = g_value_get_int (value);
+      break;
+    case PROP_MAX_CSRCS:
+      sess->max_csrcs = g_value_get_uint (value);
+      break;
+    case PROP_MAX_SOURCES:
+      sess->max_sources = g_value_get_uint (value);
+      break;
     case PROP_TWCC_BASE_SEQNUM:
       RTP_SESSION_LOCK (sess);
       rtp_twcc_manager_set_base_seqnum (sess->twcc,
           (guint16) g_value_get_uint (value));
       RTP_SESSION_UNLOCK (sess);
+      break;
+    case PROP_CCFB_FEEDBACK_INTERVAL:
+      rtp_ccfb_manager_set_feedback_interval (sess->ccfb,
+          g_value_get_uint64 (value));
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -1278,6 +1385,19 @@ rtp_session_get_property (GObject * object, guint prop_id,
       break;
     case PROP_TIMEOUT_INACTIVE_SOURCES:
       g_value_set_boolean (value, sess->timeout_inactive_sources);
+      break;
+    case PROP_RTX_PERCENTAGE:
+      g_value_set_int (value, sess->rtx_percentage);
+      break;
+    case PROP_MAX_CSRCS:
+      g_value_set_uint (value, sess->max_csrcs);
+      break;
+    case PROP_MAX_SOURCES:
+      g_value_set_uint (value, sess->max_sources);
+      break;
+    case PROP_CCFB_FEEDBACK_INTERVAL:
+      g_value_set_uint64 (value,
+          rtp_ccfb_manager_get_feedback_interval (sess->ccfb));
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -1454,6 +1574,11 @@ rtp_session_reset (RTPSession * sess)
   sess->stats.nacks_sent = 0;
   sess->stats.nacks_received = 0;
 
+  /* Reinitialize RTX throttling */
+  sess->rtx_bitrate = 0;
+  sess->rtx_bytes_sent = 0;
+  sess->prev_rtx_time = GST_CLOCK_TIME_NONE;
+
   sess->is_doing_ptp = TRUE;
 
   g_list_free_full (sess->conflicting_addresses,
@@ -1547,6 +1672,10 @@ rtp_session_set_callbacks (RTPSession * sess, RTPSessionCallbacks * callbacks,
   if (callbacks->notify_early_rtcp) {
     sess->callbacks.notify_early_rtcp = callbacks->notify_early_rtcp;
     sess->notify_early_rtcp_user_data = user_data;
+  }
+  if (callbacks->notify_ccfb) {
+    sess->callbacks.notify_ccfb = callbacks->notify_ccfb;
+    sess->notify_ccfb_user_data = user_data;
   }
 }
 
@@ -2140,6 +2269,93 @@ find_source (RTPSession * sess, guint32 ssrc)
   return source;
 }
 
+static RTPSource *
+steal_source (RTPSession * sess, guint32 ssrc)
+{
+  RTPSource *ret = NULL;
+
+  g_hash_table_steal_extended (sess->ssrcs[sess->mask_idx],
+      GINT_TO_POINTER (ssrc), NULL, (gpointer *) & ret);
+
+  return ret;
+}
+
+static void
+remove_source (RTPSession * sess, RTPSource * source, gboolean byetimeout)
+{
+  /* mark the source as closing before the timeout callbacks, which may
+   * release the session lock, so that nobody else finds and uses it */
+  source->closing = TRUE;
+
+  sess->total_sources--;
+  if (RTP_SOURCE_IS_SENDER (source)) {
+    sess->stats.sender_sources--;
+    if (source->internal)
+      sess->stats.internal_sender_sources--;
+  }
+  if (RTP_SOURCE_IS_ACTIVE (source))
+    sess->stats.active_sources--;
+
+  if (source->internal)
+    sess->stats.internal_sources--;
+
+  if (rtp_source_is_as_csrc (source)) {
+    RTPSource *contributed_source = find_source (sess, source->csrc_ssrc);
+
+    if (contributed_source) {
+      rtp_source_remove_csrc (contributed_source, source->ssrc);
+    }
+  }
+
+  remove_source_from_lru_queue (sess, source);
+
+  if (byetimeout) {
+    on_bye_timeout (sess, source);
+  } else if (!g_hash_table_contains (sess->timedout_ssrcs,
+          GUINT_TO_POINTER (source->ssrc))) {
+    /* remember the SSRC so that we only report the timeout once and so that
+     * late RTCP packets (other than RR) do not resurrect the source */
+    g_hash_table_add (sess->timedout_ssrcs, GUINT_TO_POINTER (source->ssrc));
+    on_timeout (sess, source);
+  }
+}
+
+static void
+add_source_to_lru_queue (RTPSession * sess, RTPSource * source)
+{
+  GST_TRACE_OBJECT (sess, "adding source %08x to LRU queue", source->ssrc);
+
+  if (g_queue_get_length (&sess->ssrc_queue) >= sess->max_sources) {
+    guint32 existing = GPOINTER_TO_UINT (g_queue_pop_head (&sess->ssrc_queue));
+    RTPSource *old_source = steal_source (sess, existing);
+
+    if (old_source) {
+      GST_DEBUG_OBJECT (sess, "trimming oldest source %08x from LRU queue",
+          old_source->ssrc);
+
+      g_assert (!old_source->internal);
+
+      old_source->lru_link = NULL;
+      remove_source (sess, old_source, FALSE);
+      g_object_unref (old_source);
+    }
+  }
+
+  g_queue_push_tail (&sess->ssrc_queue, GUINT_TO_POINTER (source->ssrc));
+  source->lru_link = sess->ssrc_queue.tail;
+}
+
+static void
+remove_source_from_lru_queue (RTPSession * sess, RTPSource * source)
+{
+  if (source->lru_link) {
+    GST_TRACE_OBJECT (sess, "removing old source %08x from LRU queue",
+        source->ssrc);
+    g_queue_delete_link (&sess->ssrc_queue, source->lru_link);
+  }
+  source->lru_link = NULL;
+}
+
 /* must be called with the session lock, the returned source needs to be
  * unreffed after usage. */
 static RTPSource *
@@ -2164,7 +2380,7 @@ obtain_source (RTPSession * sess, guint32 ssrc, gboolean * created,
     }
 
     /* make new Source in probation and insert */
-    source = rtp_source_new (ssrc);
+    source = rtp_source_new (ssrc, sess->max_csrcs);
 
     GST_DEBUG ("creating new source %08x %p", ssrc, source);
 
@@ -2187,12 +2403,49 @@ obtain_source (RTPSession * sess, guint32 ssrc, gboolean * created,
     /* configure a callback on the source */
     rtp_source_set_callbacks (source, &callbacks, sess);
 
+    /* Ref the source early, because add_source_to_lru_queue may release
+     * the session lock temporarily when timing out an old source */
+    g_object_ref (source);
+
+    /* update last activity */
+    source->last_activity = pinfo->current_time;
+    if (packet_type == PACKET_TYPE_RTP) {
+      source->last_rtp_activity = pinfo->current_time;
+      if (source->first_rtp_activity == GST_CLOCK_TIME_NONE)
+        source->first_rtp_activity = pinfo->current_time;
+    }
+
     add_source (sess, source);
+
+    add_source_to_lru_queue (sess, source);
+
     *created = TRUE;
   } else {
     *created = FALSE;
+
+    /* Ref the source early, because add_source_to_lru_queue may release
+     * the session lock temporarily when timing out an old source */
+    g_object_ref (source);
+
+    /* update last activity */
+    source->last_activity = pinfo->current_time;
+    if (packet_type == PACKET_TYPE_RTP) {
+      source->last_rtp_activity = pinfo->current_time;
+      if (source->first_rtp_activity == GST_CLOCK_TIME_NONE)
+        source->first_rtp_activity = pinfo->current_time;
+    }
+
+    // When the source we obtained was an internal one (for example mixer sending us
+    // back a composite packet with one of our own sources contributing), we do not
+    // want to start tracking it in the LRU queue.
+    if (!source->internal) {
+      remove_source_from_lru_queue (sess, source);
+      add_source_to_lru_queue (sess, source);
+    }
+
     /* check for collision, this updates the address when not previously set */
     if (check_collision (sess, source, pinfo, (packet_type == PACKET_TYPE_RTP))) {
+      g_object_unref (source);
       return NULL;
     }
     /* Receiving RTCP packets of an SSRC is a strong indication that we
@@ -2200,15 +2453,6 @@ obtain_source (RTPSession * sess, guint32 ssrc, gboolean * created,
     if (packet_type != PACKET_TYPE_RTP)
       g_object_set (source, "probation", RTP_NO_PROBATION, NULL);
   }
-  /* update last activity */
-  source->last_activity = pinfo->current_time;
-  if (packet_type == PACKET_TYPE_RTP) {
-    source->last_rtp_activity = pinfo->current_time;
-    if (source->first_rtp_activity == GST_CLOCK_TIME_NONE)
-      source->first_rtp_activity = pinfo->current_time;
-  }
-
-  g_object_ref (source);
 
   return source;
 }
@@ -2224,7 +2468,7 @@ obtain_internal_source (RTPSession * sess, guint32 ssrc, gboolean * created,
   source = find_source (sess, ssrc);
   if (source == NULL) {
     /* make new internal Source and insert */
-    source = rtp_source_new (ssrc);
+    source = rtp_source_new (ssrc, sess->max_csrcs);
 
     GST_INFO ("creating new internal source %08x %p", ssrc, source);
 
@@ -2419,6 +2663,9 @@ update_packet (GstBuffer ** buffer, guint idx, RTPPacketInfo * pinfo)
   pinfo->bytes += gst_buffer_get_size (*buffer) + pinfo->header_len;
   pinfo->packets++;
 
+  pinfo->is_rtx =
+      GST_BUFFER_FLAG_IS_SET (*buffer, GST_RTP_BUFFER_FLAG_RETRANSMISSION);
+
   if (pinfo->rtp) {
     GstRTPBuffer rtp = { NULL };
 
@@ -2427,6 +2674,9 @@ update_packet (GstBuffer ** buffer, guint idx, RTPPacketInfo * pinfo)
 
     pinfo->payload_len += gst_rtp_buffer_get_payload_len (&rtp);
     if (idx == 0) {
+#if GLIB_CHECK_VERSION(2, 88, 0)
+      GstNetControlMessageMeta *meta;
+#endif
       gint i;
 
       /* only keep info for first buffer */
@@ -2443,6 +2693,21 @@ update_packet (GstBuffer ** buffer, guint idx, RTPPacketInfo * pinfo)
       /* RTP header extensions */
       pinfo->header_ext = gst_rtp_buffer_get_extension_bytes (&rtp,
           &pinfo->header_ext_bit_pattern);
+
+#if GLIB_CHECK_VERSION(2, 88, 0)
+      /* ECN bits from IP header */
+      meta = gst_buffer_get_net_control_message_meta (*buffer);
+      if (meta && meta->message) {
+        if (G_IS_IP_TOS_MESSAGE (meta->message)) {
+          pinfo->ecn_cp =
+              g_ip_tos_message_get_ecn (G_IP_TOS_MESSAGE (meta->message));
+        } else if (G_IS_IPV6_TCLASS_MESSAGE (meta->message)) {
+          pinfo->ecn_cp =
+              g_ipv6_tclass_message_get_ecn (G_IPV6_TCLASS_MESSAGE
+              (meta->message));
+        }
+      }
+#endif
     }
 
     if (pinfo->ntp64_ext_id != 0 && pinfo->send && !pinfo->have_ntp64_ext) {
@@ -2579,6 +2844,21 @@ process_twcc_packet (RTPSession * sess, RTPPacketInfo * pinfo)
   }
 }
 
+static void
+process_ccfb_packet (RTPSession * sess, RTPPacketInfo * pinfo)
+{
+  if (rtp_ccfb_manager_recv_packet (sess->ccfb, pinfo)) {
+    RTP_SESSION_UNLOCK (sess);
+
+    /* TODO: find a better rational for this number, and possibly tune it based
+       on factors like framerate / bandwidth etc */
+    if (!rtp_session_send_rtcp (sess, 100 * GST_MSECOND)) {
+      GST_INFO ("Could not schedule CCFB straight away");
+    }
+    RTP_SESSION_LOCK (sess);
+  }
+}
+
 static gboolean
 source_update_sender (RTPSession * sess, RTPSource * source,
     gboolean prevsender)
@@ -2687,6 +2967,7 @@ rtp_session_process_rtp (RTPSession * sess, GstBuffer * buffer,
   /* let source process the packet */
   result = rtp_source_process_rtp (source, &pinfo);
   process_twcc_packet (sess, &pinfo);
+  process_ccfb_packet (sess, &pinfo);
 
   rtp_session_process_nack_probe (sess, source, pinfo.seqnum, current_time);
 
@@ -2699,17 +2980,14 @@ rtp_session_process_rtp (RTPSession * sess, GstBuffer * buffer,
   if (oldrate != source->bitrate)
     sess->recalc_bandwidth = TRUE;
 
-
   if (source->validated) {
     gboolean created;
     gint i;
 
     /* for validated sources, we add the CSRCs as well */
     for (i = 0; i < pinfo.csrc_count; i++) {
-      guint32 csrc;
+      guint32 csrc = pinfo.csrcs[i];
       RTPSource *csrc_src;
-
-      csrc = pinfo.csrcs[i];
 
       /* get source */
       csrc_src = obtain_source (sess, csrc, &created, &pinfo, PACKET_TYPE_RTP);
@@ -2718,7 +2996,23 @@ rtp_session_process_rtp (RTPSession * sess, GstBuffer * buffer,
 
       if (created) {
         GST_DEBUG ("created new CSRC: %08x", csrc);
-        rtp_source_set_as_csrc (csrc_src);
+
+        while (rtp_source_has_max_csrcs (source)) {
+          RTPSource *old_source =
+              steal_source (sess, rtp_source_pop_csrc (source));
+
+          if (old_source) {
+            GST_DEBUG_OBJECT (sess,
+                "reached max number of CSRCs for SSRC %08x, trimming oldest (%08x)",
+                source->ssrc, old_source->ssrc);
+
+            remove_source (sess, old_source, FALSE);
+            g_object_unref (old_source);
+          }
+        }
+
+        rtp_source_set_as_csrc (csrc_src, source->ssrc);
+        rtp_source_add_csrc (source, csrc);
         source_update_active (sess, csrc_src, FALSE);
         on_new_ssrc (sess, csrc_src);
       }
@@ -2956,12 +3250,21 @@ rtp_session_process_sdes (RTPSession * sess, GstRTCPPacket * packet,
       gchar *name;
       gchar *value;
 
-      gst_rtcp_packet_sdes_get_entry (packet, &type, &len, &data);
+      if (!gst_rtcp_packet_sdes_get_entry (packet, &type, &len, &data)) {
+        GST_WARNING ("malformed SDES packet, ignoring item %d (SSRC %08x) "
+            "entry %d and the rest of the packet", i, ssrc, j);
+        break;
+      }
 
       GST_DEBUG ("entry %d, type %d, len %d, data %.*s", j, type, len, len,
           data);
 
       if (type == GST_RTCP_SDES_PRIV) {
+        if (len < data[0] + 1) {
+          GST_WARNING ("malformed SDES packet, ignoring item %d (SSRC %08x) "
+              "entry %d and the rest of the packet", i, ssrc, j);
+          break;
+        }
         name = g_strndup ((const gchar *) &data[1], data[0]);
         len -= data[0] + 1;
         data += data[0] + 1;
@@ -3419,6 +3722,36 @@ rtp_session_process_twcc (RTPSession * sess, guint32 sender_ssrc,
 }
 
 static void
+rtp_session_process_ccfb (RTPSession * sess, guint32 sender_ssrc,
+    guint32 media_ssrc, guint8 * fci_data, guint fci_length)
+{
+  GSList *report_blocks;
+  GstStructure *report_s;
+  guint32 report_ts;
+
+  report_blocks = rtp_ccfb_manager_parse_fci (sess->ccfb, media_ssrc, fci_data,
+      fci_length, &report_ts);
+  if (report_blocks == NULL) {
+    return;
+  }
+
+  report_s = rtp_ccfb_stats_get_report_structure (report_blocks, report_ts);
+
+  GST_DEBUG_OBJECT (sess, "Parsed CCFB: %" GST_PTR_FORMAT, report_s);
+
+  g_clear_slist (&report_blocks, (GDestroyNotify) rtp_ccfb_report_block_free);
+
+  RTP_SESSION_UNLOCK (sess);
+  if (sess->callbacks.notify_ccfb)
+    sess->callbacks.notify_ccfb (sess, g_steal_pointer (&report_s),
+        sess->notify_ccfb_user_data);
+  else {
+    gst_structure_free (report_s);
+  }
+  RTP_SESSION_LOCK (sess);
+}
+
+static void
 rtp_session_process_feedback (RTPSession * sess, GstRTCPPacket * packet,
     RTPPacketInfo * pinfo, GstClockTime current_time)
 {
@@ -3525,6 +3858,10 @@ rtp_session_process_feedback (RTPSession * sess, GstRTCPPacket * packet,
           case GST_RTCP_RTPFB_TYPE_TWCC:
             rtp_session_process_twcc (sess, sender_ssrc, media_ssrc,
                 fci_data, fci_length, current_time);
+            break;
+          case GST_RTCP_RTPFB_TYPE_CCFB:
+            rtp_session_process_ccfb (sess, sender_ssrc, media_ssrc,
+                fci_data, fci_length);
             break;
           default:
             break;
@@ -3859,6 +4196,55 @@ update_ntp64_header_ext (RTPPacketInfo * pinfo)
   }
 }
 
+typedef struct
+{
+  guint64 total;
+  guint64 rtx;
+  GstClockTime current_time;
+  guint64 current_window_rtx;
+} NonRTXBitrateData;
+
+static void
+add_up_non_rtx_bitrate (gpointer key, RTPSource * source, guint64 * total)
+{
+  if (!source->is_rtx) {
+    *total += source->bitrate;
+  }
+}
+
+#define RTX_BITRATE_WINDOW (100 * GST_MSECOND)
+
+/* With session lock */
+static void
+update_rtx_bitrate (RTPSession * sess, GstClockTime current_time,
+    guint64 * bytes_sent)
+{
+  if (GST_CLOCK_TIME_IS_VALID (sess->prev_rtx_time)) {
+    GstClockTime elapsed = current_time - sess->prev_rtx_time;
+
+    if (elapsed > RTX_BITRATE_WINDOW) {
+      guint64 rate;
+
+      rate = gst_util_uint64_scale (*bytes_sent, 8 * GST_SECOND, elapsed);
+
+      if (sess->rtx_bitrate == 0)
+        sess->rtx_bitrate = rate;
+      else
+        sess->rtx_bitrate = ((sess->rtx_bitrate * 3) + rate) / 4;
+
+      GST_LOG_OBJECT (sess, "new RTX rate calculated: %" G_GUINT64_FORMAT,
+          sess->rtx_bitrate);
+
+      sess->prev_rtx_time = current_time;
+      *bytes_sent = 0;
+    }
+  } else {
+    GST_LOG ("Reset instant bitrate measurement");
+    sess->prev_rtx_time = current_time;
+    sess->rtx_bitrate = 0;
+  }
+}
+
 /**
  * rtp_session_send_rtp:
  * @sess: an #RTPSession
@@ -3892,6 +4278,41 @@ rtp_session_send_rtp (RTPSession * sess, gpointer data, gboolean is_list,
   if (!update_packet_info (sess, &pinfo, TRUE, TRUE, is_list, data,
           current_time, running_time, ntpnstime))
     goto invalid_packet;
+
+  if (pinfo.is_rtx) {
+    guint64 non_rtx_bitrate = 0;
+    update_rtx_bitrate (sess, pinfo.current_time, &sess->rtx_bytes_sent);
+    g_hash_table_foreach (sess->ssrcs[sess->mask_idx],
+        (GHFunc) add_up_non_rtx_bitrate, &non_rtx_bitrate);
+
+    GST_LOG_OBJECT (sess,
+        "non RTX bitrate: %" G_GUINT64_FORMAT " RTX bitrate: %"
+        G_GUINT64_FORMAT, non_rtx_bitrate, sess->rtx_bitrate);
+
+    if (non_rtx_bitrate > 0 && sess->rtx_bitrate > 0
+        && sess->rtx_percentage >= 0) {
+      guint64 rtx_percentage = gst_util_uint64_scale (sess->rtx_bitrate, 100,
+          non_rtx_bitrate + sess->rtx_bitrate);
+      guint64 rtx_bitrate_budget =
+          gst_util_uint64_scale (non_rtx_bitrate, sess->rtx_percentage, 100);
+      guint64 used_rtx_bitrate =
+          gst_util_uint64_scale (sess->rtx_bytes_sent * 8, GST_SECOND,
+          RTX_BITRATE_WINDOW);
+
+      /* We want to ward against sudden RTX spikes, so also check whether the current window has exceeded the budget */
+      if (rtx_percentage > sess->rtx_percentage
+          || used_rtx_bitrate > rtx_bitrate_budget) {
+        GST_LOG_OBJECT (sess, "dropping RTX to remain within budget");
+        clean_packet_info (&pinfo);
+        RTP_SESSION_UNLOCK (sess);
+        return GST_FLOW_OK;
+      } else {
+        GST_LOG_OBJECT (sess, "We are within RTX budget, letting RTX through");
+      }
+    }
+
+    sess->rtx_bytes_sent += pinfo.bytes;
+  }
 
   /* Update any 64-bit NTP header extensions with the actual NTP time here */
   if (sess->update_ntp64_header_ext)
@@ -4592,7 +5013,7 @@ update_source (const gchar * key, RTPSource * source, ReportData * data)
   gboolean remove = FALSE;
   gboolean byetimeout = FALSE;
   gboolean sendertimeout = FALSE;
-  gboolean is_sender, is_active;
+  gboolean is_sender;
   RTPSession *sess = data->sess;
   GstClockTime interval, binterval;
   GstClockTime btime;
@@ -4612,7 +5033,6 @@ update_source (const gchar * key, RTPSource * source, ReportData * data)
     return;
 
   is_sender = RTP_SOURCE_IS_SENDER (source);
-  is_active = RTP_SOURCE_IS_ACTIVE (source);
 
   /* Fetching a new clock rate could release the RTPSession lock, so we need to
    * make sure this is done on a copy of the table */
@@ -4714,28 +5134,7 @@ update_source (const gchar * key, RTPSource * source, ReportData * data)
 
   if (remove) {
     GST_INFO ("removing source %08x", source->ssrc);
-    source->closing = TRUE;
-    sess->total_sources--;
-    if (is_sender) {
-      sess->stats.sender_sources--;
-      if (source->internal)
-        sess->stats.internal_sender_sources--;
-    }
-    if (is_active)
-      sess->stats.active_sources--;
-
-    if (source->internal)
-      sess->stats.internal_sources--;
-
-    if (byetimeout) {
-      on_bye_timeout (sess, source);
-
-    } else if (!g_hash_table_contains (sess->timedout_ssrcs,
-            GUINT_TO_POINTER (source->ssrc))) {
-      g_hash_table_add (sess->timedout_ssrcs, GUINT_TO_POINTER (source->ssrc));
-      on_timeout (sess, source);
-    }
-
+    remove_source (sess, source, byetimeout);
   } else {
     if (sendertimeout) {
       source->is_sender = FALSE;
@@ -4988,45 +5387,76 @@ remove_closing_sources (const gchar * key, RTPSource * source,
 }
 
 static void
+queue_rtcp_packet (ReportData * data, RTPSource * source, GstBuffer * buffer,
+    gboolean is_bye)
+{
+  ReportOutput *output = g_new (ReportOutput, 1);
+  output->source = g_object_ref (source);
+  output->is_bye = is_bye;
+  output->buffer = buffer;
+  /* queue the RTCP packet to push later */
+  g_queue_push_tail (&data->output, output);
+}
+
+static gboolean
+can_generate_fb (RTPSession * sess, RTPSource * source)
+{
+  /* only generate RTCP for active internal sources */
+  if (!source->internal || source->sent_bye)
+    return FALSE;
+
+  /* ignore other sources when we do the timeout after a scheduled BYE */
+  if (sess->scheduled_bye && !source->marked_bye)
+    return FALSE;
+
+  /* skip if RTCP is disabled */
+  if (source->disable_rtcp) {
+    GST_DEBUG ("source %08x has RTCP disabled", source->ssrc);
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+static void
 generate_twcc (const gchar * key, RTPSource * source, ReportData * data)
 {
   RTPSession *sess = data->sess;
   GstBuffer *buf;
 
-  /* only generate RTCP for active internal sources */
-  if (!source->internal || source->sent_bye)
+  if (!can_generate_fb (sess, source))
     return;
-
-  /* ignore other sources when we do the timeout after a scheduled BYE */
-  if (sess->scheduled_bye && !source->marked_bye)
-    return;
-
-  /* skip if RTCP is disabled */
-  if (source->disable_rtcp) {
-    GST_DEBUG ("source %08x has RTCP disabled", source->ssrc);
-    return;
-  }
 
   GST_DEBUG ("generating TWCC feedback for source %08x", source->ssrc);
 
   while ((buf = rtp_twcc_manager_get_feedback (sess->twcc, source->ssrc,
               data->current_time))) {
-    ReportOutput *output = g_new (ReportOutput, 1);
-    output->source = g_object_ref (source);
-    output->is_bye = FALSE;
-    output->buffer = buf;
-    /* queue the RTCP packet to push later */
-    g_queue_push_tail (&data->output, output);
+    queue_rtcp_packet (data, source, buf, FALSE);
   }
 }
 
+static void
+generate_ccfb (const gchar * key, RTPSource * source, ReportData * data)
+{
+  RTPSession *sess = data->sess;
+  GstBuffer *buf;
+
+  if (!can_generate_fb (sess, source))
+    return;
+
+  while ((buf =
+          rtp_ccfb_manager_get_feedback (sess->ccfb, source->ssrc,
+              data->ntpnstime))) {
+    GST_DEBUG ("generating CCFB feedback for source %08x", source->ssrc);
+    queue_rtcp_packet (data, source, buf, FALSE);
+  }
+}
 
 static void
 generate_rtcp (const gchar * key, RTPSource * source, ReportData * data)
 {
   RTPSession *sess = data->sess;
   gboolean is_bye = FALSE;
-  ReportOutput *output;
   gboolean sr_req_pending = sess->sr_req_pending;
   gboolean is_sr_rr = FALSE;
 
@@ -5081,12 +5511,7 @@ generate_rtcp (const gchar * key, RTPSource * source, ReportData * data)
 
   gst_rtcp_buffer_unmap (&data->rtcpbuf);
 
-  output = g_new (ReportOutput, 1);
-  output->source = g_object_ref (source);
-  output->is_bye = is_bye;
-  output->buffer = data->rtcp;
-  /* queue the RTCP packet to push later */
-  g_queue_push_tail (&data->output, output);
+  queue_rtcp_packet (data, source, data->rtcp, is_bye);
 }
 
 static void
@@ -5313,6 +5738,8 @@ rtp_session_on_timeout (RTPSession * sess, GstClockTime current_time,
     GST_DEBUG ("generating irregular twcc");
     g_hash_table_foreach (table_copy, (GHFunc) generate_twcc, &data);
   }
+
+  g_hash_table_foreach (table_copy, (GHFunc) generate_ccfb, &data);
 
   /* update the generation for all the sources that have been reported */
   g_hash_table_foreach (table_copy, (GHFunc) update_generation, &data);
@@ -5752,4 +6179,5 @@ rtp_session_update_recv_caps_structure (RTPSession * sess,
     const GstStructure * s)
 {
   rtp_twcc_manager_parse_recv_ext_id (sess->twcc, s);
+  rtp_ccfb_manager_set_enabled_from_caps_structure (sess->ccfb, s);
 }

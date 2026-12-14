@@ -35,6 +35,12 @@
 GST_DEBUG_CATEGORY_STATIC (rtpjpegdepay_debug);
 #define GST_CAT_DEFAULT (rtpjpegdepay_debug)
 
+/* RFC 2435 section 3.1.2 bounds the fragment offset to 24 bits: the last
+ * fragment of a well-formed frame starts below 2^24 bytes. A frame at most
+ * one payload larger could still be well formed; nothing realistic comes
+ * near that, so the bound is 16 MiB and such frames are dropped. */
+#define DEFAULT_MAX_FRAGMENTATION_UNIT_SIZE (16 * 1024 * 1024)
+
 static GstStaticPadTemplate gst_rtp_jpeg_depay_src_template =
 GST_STATIC_PAD_TEMPLATE ("src",
     GST_PAD_SRC,
@@ -505,7 +511,8 @@ gst_rtp_jpeg_depay_process (GstRTPBaseDepayload * depayload, GstRTPBuffer * rtp)
   gint Q;
   guint type, width, height;
   guint16 dri, precision, length;
-  guint8 *qtable;
+  guint8 *qtable = NULL;
+  gsize qtable_len = 0;
 
   rtpjpegdepay = GST_RTP_JPEG_DEPAY (depayload);
 
@@ -611,10 +618,13 @@ gst_rtp_jpeg_depay_process (GstRTPBaseDepayload * depayload, GstRTPBuffer * rtp)
     if (length > payload_len)
       goto empty_packet;
 
-    if (length > 0)
+    if (length > 0) {
       qtable = payload;
-    else
+      qtable_len = length;
+    } else {
       qtable = rtpjpegdepay->qtables[Q];
+      qtable_len = 128;
+    }
 
     payload += length;
     header_len += length;
@@ -652,6 +662,7 @@ gst_rtp_jpeg_depay_process (GstRTPBaseDepayload * depayload, GstRTPBuffer * rtp)
       if (Q < 128) {
         /* no quant table, see if we have one cached */
         qtable = rtpjpegdepay->qtables[Q];
+        qtable_len = 128;
         if (!qtable) {
           GST_DEBUG_OBJECT (rtpjpegdepay, "making Q %d table", Q);
           /* make and cache the table */
@@ -674,6 +685,10 @@ gst_rtp_jpeg_depay_process (GstRTPBaseDepayload * depayload, GstRTPBuffer * rtp)
     if (!qtable)
       goto no_qtable;
 
+    if (((precision & 1) ? 128 : 64) + ((precision & 2) ? 128 : 64) !=
+        qtable_len)
+      goto wrong_qtable;
+
     /* max header length, should be big enough */
     outbuf = gst_buffer_new_and_alloc (1000);
     gst_buffer_map (outbuf, &map, GST_MAP_WRITE);
@@ -691,6 +706,22 @@ gst_rtp_jpeg_depay_process (GstRTPBaseDepayload * depayload, GstRTPBuffer * rtp)
   outbuf = gst_rtp_buffer_get_payload_subbuffer (rtp, header_len, -1);
   gst_adapter_push (rtpjpegdepay->adapter, outbuf);
   outbuf = NULL;
+
+  if (!gst_rtp_buffer_get_marker (rtp)) {
+    if (gst_adapter_available (rtpjpegdepay->adapter) >
+        DEFAULT_MAX_FRAGMENTATION_UNIT_SIZE) {
+      GST_WARNING_OBJECT (rtpjpegdepay,
+          "Too big (> %u bytes) frame, dropping.",
+          DEFAULT_MAX_FRAGMENTATION_UNIT_SIZE);
+      /* with the adapter empty, fragments of the ongoing frame are
+       * discarded until the next packet with a fragment offset of zero */
+      rtpjpegdepay->discont = TRUE;
+      gst_rtp_base_depayload_flush (depayload, FALSE);
+      gst_rtp_base_depayload_dropped (depayload);
+      gst_adapter_clear (rtpjpegdepay->adapter);
+    }
+    return NULL;
+  }
 
   if (gst_rtp_buffer_get_marker (rtp)) {
     guint avail;
@@ -753,6 +784,12 @@ invalid_dimension:
 no_qtable:
   {
     GST_WARNING_OBJECT (rtpjpegdepay, "no qtable");
+    gst_rtp_base_depayload_dropped (depayload);
+    return NULL;
+  }
+wrong_qtable:
+  {
+    GST_WARNING_OBJECT (rtpjpegdepay, "wrong qtable for precision");
     gst_rtp_base_depayload_dropped (depayload);
     return NULL;
   }

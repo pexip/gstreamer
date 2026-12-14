@@ -1,7 +1,8 @@
 <!-- This file was automatically generated from C sources - DO NOT EDIT!
 To affect the contents of this file, edit the original C definitions,
 and/or use gtk-doc annotations.  -->
-<repository xmlns="http://www.gtk.org/introspection/core/1.0" xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0" version="1.2">
+<repository xmlns="http://www.gtk.org/introspection/core/1.0" xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:doc="http://www.gtk.org/introspection/doc/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0" version="1.2">
+  <doc:format name="unknown"/>
   <namespace name="CudaGst" version="1.0" shared-library="libgstcuda-1.0.so.0" c:identifier-prefixes="CU" c:symbol-prefixes="cu,cuda">
     <alias name="array" c:type="CUarray">
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/stub/cuda.h"/>
@@ -497,11 +498,24 @@ and/or use gtk-doc annotations.  -->
       <member name="int16" value="2" c:identifier="CU_AD_FORMAT_UNSIGNED_INT16">
       </member>
     </enumeration>
+    <enumeration name="ctx_flags" c:type="CUctx_flags">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/stub/cuda.h"/>
+      <member name="auto" value="0" c:identifier="CU_CTX_SCHED_AUTO">
+      </member>
+      <member name="spin" value="1" c:identifier="CU_CTX_SCHED_SPIN">
+      </member>
+      <member name="yield" value="2" c:identifier="CU_CTX_SCHED_YIELD">
+      </member>
+      <member name="blocking_sync" value="4" c:identifier="CU_CTX_SCHED_BLOCKING_SYNC">
+      </member>
+    </enumeration>
     <enumeration name="device_attribute" c:type="CUdevice_attribute">
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/stub/cuda.h"/>
       <member name="texture_alignment" value="14" c:identifier="CU_DEVICE_ATTRIBUTE_TEXTURE_ALIGNMENT">
       </member>
       <member name="unified_addressing" value="41" c:identifier="CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING">
+      </member>
+      <member name="texture_pitch_alignment" value="51" c:identifier="CU_DEVICE_ATTRIBUTE_TEXTURE_PITCH_ALIGNMENT">
       </member>
       <member name="compute_capability_major" value="75" c:identifier="CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR">
       </member>
@@ -833,5 +847,13 @@ and/or use gtk-doc annotations.  -->
       <member name="non_blocking" value="1" c:identifier="CU_STREAM_NON_BLOCKING">
       </member>
     </enumeration>
+    <record name="uuid" c:type="CUuuid">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/stub/cuda.h"/>
+      <field name="bytes" writable="1">
+        <array zero-terminated="0" fixed-size="16">
+          <type name="gchar" c:type="char"/>
+        </array>
+      </field>
+    </record>
   </namespace>
 </repository>

@@ -8,6 +8,8 @@ if vulkan_opt.disabled()
 endif
 
 vulkan_sources = files(
+  'gstvkbarrier.c',
+  'gstvkbarrierstate.c',
   'gstvkbuffermemory.c',
   'gstvkbufferpool.c',
   'gstvkcommandbuffer.c',
@@ -33,8 +35,10 @@ vulkan_sources = files(
   'gstvkphysicaldevice.c',
   'gstvkqueue.c',
   'gstvkswapper.c',
+  'gstvktimelinesemaphore.c',
   'gstvktrash.c',
   'gstvkvideofilter.c',
+  'gstvkrequestedextensions.c',
   'gstvkutils.c',
   'gstvkwindow.c',
 )
@@ -42,6 +46,7 @@ vulkan_sources = files(
 vulkan_headers = files(
   'gstvkapi.h',
   'gstvkbarrier.h',
+  'gstvkbarrierstate.h',
   'gstvkbuffermemory.h',
   'gstvkbufferpool.h',
   'gstvkcommandbuffer.h',
@@ -67,7 +72,9 @@ vulkan_headers = files(
   'gstvkphysicaldevice.h',
   'gstvkqueue.h',
   'gstvkswapper.h',
+  'gstvktimelinesemaphore.h',
   'gstvktrash.h',
+  'gstvkrequestedextensions.h',
   'gstvkutils.h',
   'gstvkvideofilter.h',
   'gstvkwindow.h',
@@ -96,9 +103,7 @@ vulkan_defines = []
 optional_deps = []
 has_vulkan_header = false
 vulkan_dep = dependency('', required: false)
-vulkan_inc_dir = ''
 enabled_vulkan_winsys = []
-is_ios_simulator = host_system == 'ios' and meson.get_external_property('needs_exe_wrapper', false)
 
 vulkan_conf = configuration_data()
 vulkan_conf_options = [
@@ -115,76 +120,41 @@ foreach option : vulkan_conf_options
   vulkan_conf.set(option, 0)
 endforeach
 
-if ['ios', 'darwin'].contains(host_system)
-  # - ios does not support the loader/validation layers
-  # - We need to link directly to MoltenVK to be able to use
-  #   MoltenVK-specific functions that use dispatchable handles (like
-  #   retrieving the metal device from the VkDevice) which is currently waiting
-  #   on implementing a proper Metal extension for Vulkan
-  #   https://github.com/KhronosGroup/MoltenVK/issues/492
-
-  # 1. Download and install the Vulkan SDK for macOS:
-  #   https://vulkan.lunarg.com/sdk/home#mac
-  # 2. Set a shell environment variable to point to the SDK:
-  #   `export VK_SDK_PATH="/path/to/VulkanSDK/1.3.231.1"`
-  vulkan_root = run_command(python3, '-c', 'import os; print(os.environ.get("VK_SDK_PATH"))', check: false).stdout().strip()
-
-  if vulkan_root != '' and vulkan_root != 'None'
-    molten_vk_root = join_paths(vulkan_root, 'MoltenVK')
-
-    if is_ios_simulator
-      platform_dir = 'ios-arm64_x86_64-simulator'
-    elif host_system == 'ios'
-      platform_dir = 'ios-arm64'
-    else
-      platform_dir = 'macos-arm64_x86_64'
+vulkan_plugin_kwargs = {}
+gir_vulkan_extra_args = gir_init_section + ['--c-include=gst/vulkan/vulkan.h']
+if host_system == 'darwin'
+  # Look up MoltenVK in order: the VULKAN_SDK, the system/toolchain, then the
+  # downloaded moltenvk subproject. When the lib dir is known we pass it to
+  # g-ir-scanner as a -L so its introspection dumper gets an rpath to load
+  # @rpath/libMoltenVK.dylib. The bare system lookup has no retrievable path,
+  # but that is only reached in cross builds (Cerbero), where introspection is
+  # disabled and no dumper runs.
+  objcpp = meson.get_compiler('objcpp')
+  vulkan_sdk = run_command(python3, '-c',
+    'import os; print(os.environ.get("VULKAN_SDK", ""))', check: false).stdout().strip()
+  if vulkan_sdk != ''
+    vulkan_dep = objcpp.find_library('MoltenVK',
+      dirs: vulkan_sdk / 'lib', required: false)
+    if vulkan_dep.found()
+      vulkan_plugin_kwargs += {'install_rpath': vulkan_sdk / 'lib'}
+      gir_vulkan_extra_args += ['-L' + vulkan_sdk / 'lib']
     endif
-
-    vulkan_lib_dir = join_paths(molten_vk_root, 'MoltenVK.xcframework', platform_dir)
-    vulkan_inc_dir = join_paths(molten_vk_root, 'include')
-    vulkan_lib = cc.find_library('MoltenVK', dirs: vulkan_lib_dir,
-                                 required : get_option('vulkan'))
-    has_vulkan_header = cc.has_header('vulkan/vulkan_core.h',
-                                      include_directories: include_directories(vulkan_inc_dir))
-    vulkan_dep = declare_dependency(include_directories: include_directories(vulkan_inc_dir),
-                                    dependencies: vulkan_lib,
-                                    link_args: ['-lc++'])
-  else
-    subdir_done()
   endif
-elif host_system == 'windows'
-  vulkan_root = run_command(python3, '-c', 'import os; print(os.environ.get("VK_SDK_PATH"))', check: false).stdout().strip()
-  if vulkan_root != '' and vulkan_root != 'None'
-    vulkan_lib_dir = ''
-    if build_machine.cpu_family() == 'x86_64'
-      vulkan_lib_dir = join_paths(vulkan_root, 'Lib')
-    else
-      vulkan_lib_dir = join_paths(vulkan_root, 'Lib32')
-    endif
-
-    vulkan_lib = cc.find_library('vulkan-1', dirs: vulkan_lib_dir,
-                                 required : vulkan_opt)
-
-    vulkan_inc_dir = join_paths(vulkan_root, 'Include')
-    has_vulkan_header = cc.has_header('vulkan/vulkan_core.h',
-                                      args: '-I' + vulkan_inc_dir,
-                                      required: vulkan_opt)
-
-    if vulkan_lib.found() and has_vulkan_header
-      vulkan_dep = declare_dependency(include_directories: include_directories(vulkan_inc_dir),
-                                      dependencies: vulkan_lib)
-    endif
+  if not vulkan_dep.found()
+    vulkan_dep = objcpp.find_library('MoltenVK', required: false)
+  endif
+  if not vulkan_dep.found()
+    vulkan_dep = dependency('MoltenVK', fallback: 'moltenvk', required: vulkan_opt)
+    vulkan_plugin_kwargs += {'install_rpath': '@loader_path/..'}
+    gir_vulkan_extra_args += ['-L' + vulkan_dep.get_variable('libdir', default_value: '')]
   endif
 else
-  vulkan_dep = dependency('vulkan', method: 'pkg-config', required: false)
-  if not vulkan_dep.found()
-    vulkan_dep = cc.find_library('vulkan', required: vulkan_opt)
-  endif
+  # Meson's built-in 'vulkan' dependency handles pkg-config (Linux),
+  # VULKAN_SDK / VK_SDK_PATH env vars, and platform-specific lib naming.
+  vulkan_dep = dependency('vulkan', required: vulkan_opt)
 endif
 
-if not ['ios', 'darwin', 'windows'].contains(host_system)
-  has_vulkan_header = cc.has_header('vulkan/vulkan_core.h', dependencies: vulkan_dep, required: vulkan_opt)
-endif
+has_vulkan_header = cc.has_header('vulkan/vulkan_core.h', dependencies: vulkan_dep, required: vulkan_opt)
 
 if 'x11' in vulkan_windowing_opt or 'auto' in vulkan_windowing_opt
   vulkan_xcb_required = vulkan_opt.enabled() and 'x11' in vulkan_windowing_opt
@@ -259,7 +229,7 @@ if 'wayland' in vulkan_windowing_opt or 'auto' in vulkan_windowing_opt
   endif
 endif
 
-if ['darwin', 'ios'].contains(host_system)
+if host_system == 'darwin'
   objc = meson.get_compiler('objc')
   if not objc.has_argument('-fobjc-arc')
     error('ARC is required for building')
@@ -282,10 +252,10 @@ if ['darwin', 'ios'].contains(host_system)
   endforeach
 endif
 
-if host_system == 'darwin'
+if subsystem == 'macos'
   cocoa_dep = dependency('appleframeworks', modules : ['Cocoa'], required : vulkan_opt)
 
-  if cocoa_dep.found() and cc.has_header('vulkan/vulkan_macos.h', include_directories: include_directories(vulkan_inc_dir), dependencies: vulkan_dep, required: vulkan_opt)
+  if cocoa_dep.found() and cc.has_header('vulkan/vulkan_macos.h', dependencies: vulkan_dep, required: vulkan_opt)
     vulkan_priv_sources += files(
       'cocoa/gstvkdisplay_cocoa.m',
       'cocoa/gstvkwindow_cocoa.m',
@@ -301,12 +271,10 @@ if host_system == 'darwin'
 
     optional_deps += [cocoa_dep]
   endif
-endif
-
-if host_system == 'ios'
+elif host_system == 'darwin'
   uikit_dep = dependency('appleframeworks', modules : ['UIKit', 'IOSurface', 'CoreGraphics', 'Metal'], required : vulkan_opt)
 
-  if uikit_dep.found() and cc.has_header('vulkan/vulkan_ios.h', include_directories: include_directories(vulkan_inc_dir), dependencies : vulkan_dep, required: vulkan_opt)
+  if uikit_dep.found() and cc.has_header('vulkan/vulkan_ios.h', dependencies : vulkan_dep, required: vulkan_opt)
     vulkan_priv_sources += files(
       'ios/gstvkdisplay_ios.m',
       'ios/gstvkwindow_ios.m',
@@ -327,8 +295,7 @@ endif
 if host_system == 'windows'
   gdi_dep = cc.find_library('gdi32', required : vulkan_opt)
 
-  # Cannot use internal dependency object with cc.has_header()
-  if gdi_dep.found() and cc.has_header('vulkan/vulkan_win32.h', args: '-I' + vulkan_inc_dir, required: vulkan_opt)
+  if gdi_dep.found() and cc.has_header('vulkan/vulkan_win32.h', dependencies: vulkan_dep, required: vulkan_opt)
     vulkan_priv_sources += ['win32/gstvkwindow_win32.c']
     optional_deps += [gdi_dep]
     vulkan_windowing = true
@@ -381,11 +348,7 @@ static VkVideoEncodeH264ProfileInfoKHR h264_profile;
 static VkVideoEncodeH265ProfileInfoKHR h265_profile;
 '''
 
-  if vulkan_inc_dir != ''
-    have_vk_video = cc.compiles(video_test, dependencies : vulkan_dep,  args: '-I' + vulkan_inc_dir)
-  else
-    have_vk_video = cc.compiles(video_test, dependencies : vulkan_dep)
-  endif
+  have_vk_video = cc.compiles(video_test, dependencies : vulkan_dep)
   if have_vk_video
     vulkan_conf.set('GST_VULKAN_HAVE_VIDEO_EXTENSIONS', 1)
     vulkan_priv_sources += files(
@@ -467,7 +430,7 @@ if build_gir
     'export_packages' : pkg_name,
     'includes' : ['Gst-1.0', 'GstBase-1.0', 'GstVideo-1.0'] + extra_gir_includes,
     'install' : true,
-    'extra_args' : gir_init_section + ['--c-include=gst/vulkan/vulkan.h'],
+    'extra_args' : gir_vulkan_extra_args,
     'dependencies' : [gstvideo_dep, gst_dep, gstbase_dep] + optional_deps
   }
 

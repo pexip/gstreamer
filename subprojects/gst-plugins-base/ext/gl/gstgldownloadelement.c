@@ -864,8 +864,9 @@ gst_gl_download_element_class_init (GstGLDownloadElementClass * klass)
       &gst_gl_download_element_sink_pad_template);
 
   gst_element_class_set_static_metadata (element_class,
-      "OpenGL downloader", "Filter/Video",
+      "OpenGL downloader", "Filter/Video/Downloader",
       "Downloads data from OpenGL", "Matthew Waters <matthew@centricular.com>");
+  gst_element_class_mark_as_untrusted_aware (element_class);
 
   object_class->finalize = gst_gl_download_element_finalize;
 }
@@ -902,6 +903,7 @@ gst_gl_download_element_stop (GstBaseTransform * bt)
 
   gst_clear_object (&dl->foreign_dmabuf_pool);
   gst_clear_caps (&dl->foreign_dmabuf_caps);
+  dl->export_linear_only = FALSE;
 
   return TRUE;
 }
@@ -945,7 +947,8 @@ gst_gl_download_element_set_caps (GstBaseTransform * bt, GstCaps * in_caps,
 
 #if GST_GL_HAVE_PLATFORM_EGL && GST_GL_HAVE_DMABUF
 static gboolean
-_convert_dma_drm (GstGLContext * context, GstStructure * s)
+_convert_dma_drm (GstGLContext * context, GstStructure * s,
+    GstGLDrmFormatFlags flags)
 {
   const GValue *fmtval = gst_structure_get_value (s, "format");
 
@@ -976,7 +979,7 @@ _convert_dma_drm (GstGLContext * context, GstStructure * s)
     if (!context) {
       gst_structure_remove_field (s, "drm-format");
     } else if (gst_gl_dma_buf_transform_gst_formats_to_drm_formats (context,
-            fmtval, GST_GL_DRM_FORMAT_DIRECT_IMPORT, &drmfmtval)) {
+            fmtval, GST_GL_DRM_FORMAT_INCLUDE_EMULATED | flags, &drmfmtval)) {
       gst_structure_set_value (s, "drm-format", &drmfmtval);
       g_value_unset (&drmfmtval);
     } else {
@@ -993,7 +996,7 @@ _convert_dma_drm (GstGLContext * context, GstStructure * s)
 
 static GstCaps *
 _set_caps_features (GstGLContext * context, const GstCaps * caps,
-    const gchar * feature_name)
+    const gchar * feature_name, GstGLDrmFormatFlags drm_flags)
 {
   GstCaps *tmp = gst_caps_new_empty ();
   guint n = gst_caps_get_size (caps);
@@ -1013,7 +1016,7 @@ _set_caps_features (GstGLContext * context, const GstCaps * caps,
         GST_CAPS_FEATURE_MEMORY_DMABUF);
 
     if (new_feature_is_dmabuf != old_feature_is_dmabuf) {
-      if (!_convert_dma_drm (context, s)) {
+      if (!_convert_dma_drm (context, s, drm_flags)) {
         gst_clear_structure (&s);
         continue;
       }
@@ -1055,17 +1058,32 @@ gst_gl_download_element_transform_caps (GstBaseTransform * bt,
 
   if (direction == GST_PAD_SRC) {
     GstCaps *sys_caps = gst_caps_simplify (_set_caps_features (context, caps,
-            GST_CAPS_FEATURE_MEMORY_SYSTEM_MEMORY));
+            GST_CAPS_FEATURE_MEMORY_SYSTEM_MEMORY, 0));
 
     tmp = _set_caps_features (context, sys_caps,
-        GST_CAPS_FEATURE_MEMORY_GL_MEMORY);
+        GST_CAPS_FEATURE_MEMORY_GL_MEMORY, 0);
+
+    /* External OES textures can neither be mapped nor exported, ask
+     * upstream for a 2D or Rectangle texture unless downstream associated
+     * for a target */
+    for (guint i = 0; i < gst_caps_get_size (tmp); i++) {
+      GstStructure *s = gst_caps_get_structure (tmp, i);
+      if (!gst_structure_has_field (s, "texture-target")) {
+        GValue targets = G_VALUE_INIT;
+        gst_gl_value_set_texture_target_from_mask (&targets,
+            (1 << GST_GL_TEXTURE_TARGET_2D) |
+            (1 << GST_GL_TEXTURE_TARGET_RECTANGLE));
+        gst_structure_take_value (s, "texture-target", &targets);
+      }
+    }
     tmp = gst_caps_merge (tmp, sys_caps);
   } else {
     GstCaps *newcaps;
     tmp = gst_caps_ref (caps);
 
 #if GST_GL_HAVE_PLATFORM_EGL && defined(HAVE_NVMM)
-    newcaps = _set_caps_features (context, caps, GST_CAPS_FEATURE_MEMORY_NVMM);
+    newcaps =
+        _set_caps_features (context, caps, GST_CAPS_FEATURE_MEMORY_NVMM, 0);
     _remove_field (newcaps, "texture-target");
     // FIXME: RGBA-only?
     tmp = gst_caps_merge (tmp, newcaps);
@@ -1073,13 +1091,15 @@ gst_gl_download_element_transform_caps (GstBaseTransform * bt,
 
 #if GST_GL_HAVE_PLATFORM_EGL && GST_GL_HAVE_DMABUF
     newcaps =
-        _set_caps_features (context, caps, GST_CAPS_FEATURE_MEMORY_DMABUF);
+        _set_caps_features (context, caps, GST_CAPS_FEATURE_MEMORY_DMABUF,
+        GST_GL_DOWNLOAD_ELEMENT (bt)->export_linear_only ?
+        GST_GL_DRM_FORMAT_LINEAR_ONLY : 0);
     _remove_field (newcaps, "texture-target");
     tmp = gst_caps_merge (tmp, newcaps);
 #endif
 
     newcaps = _set_caps_features (context, caps,
-        GST_CAPS_FEATURE_MEMORY_SYSTEM_MEMORY);
+        GST_CAPS_FEATURE_MEMORY_SYSTEM_MEMORY, 0);
     _remove_field (newcaps, "texture-target");
     tmp = gst_caps_merge (tmp, newcaps);
   }
@@ -1209,7 +1229,8 @@ _create_cached_dmabuf_info (GstGLContext * context, gpointer data)
 
       info = g_new0 (struct DmabufInfo, 1);
       info->dmabuf =
-          gst_dmabuf_allocator_alloc (download->dmabuf_allocator, fd, size);
+          gst_dmabuf_allocator_alloc_with_flags (download->dmabuf_allocator,
+          fd, size, GST_FD_MEMORY_FLAG_KEEP_MAPPED);
       info->stride = stride;
       info->offset = offset;
 
@@ -1414,7 +1435,7 @@ gst_gl_download_element_prepare_output_buffer (GstBaseTransform * bt,
 
       sink_caps = gst_pad_get_current_caps (bt->sinkpad);
       src_caps = _set_caps_features (context, sink_caps,
-          GST_CAPS_FEATURE_MEMORY_SYSTEM_MEMORY);
+          GST_CAPS_FEATURE_MEMORY_SYSTEM_MEMORY, 0);
       _remove_field (src_caps, "texture-target");
       gst_caps_unref (sink_caps);
 
@@ -1520,6 +1541,21 @@ gst_gl_download_element_decide_allocation (GstBaseTransform * trans,
       download->foreign_dmabuf_caps = gst_caps_ref (caps);
 
       gst_query_remove_nth_allocation_pool (query, 0);
+    }
+
+    /* Without a downstream pool to render into, buffers are exported with
+     * EGL, which only produces linear DMABuf: renegotiate to linear. */
+    if (download->mode == GST_GL_DOWNLOAD_MODE_DMABUF_EXPORTS &&
+        !download->foreign_dmabuf_pool && !download->export_linear_only) {
+      GstVideoInfoDmaDrm drm_info;
+
+      if (gst_video_info_dma_drm_from_caps (&drm_info, caps) &&
+          drm_info.drm_modifier != 0 /* DRM_FORMAT_MOD_LINEAR */ ) {
+        GST_INFO_OBJECT (trans, "no downstream DMABuf pool, EGL export is "
+            "linear only, renegotiating");
+        download->export_linear_only = TRUE;
+        gst_pad_mark_reconfigure (trans->srcpad);
+      }
     }
   }
 #endif

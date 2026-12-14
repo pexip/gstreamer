@@ -83,7 +83,7 @@ gst_msdk_frame_alloc (mfxHDL pthis, mfxFrameAllocRequest * req,
         return MFX_ERR_MEMORY_ALLOC;
 
       *resp = cached->response;
-      g_atomic_int_inc (&cached->refcount);
+      g_atomic_ref_count_inc (&cached->refcount);
       return MFX_ERR_NONE;
     }
   }
@@ -218,7 +218,7 @@ gst_msdk_frame_alloc (mfxHDL pthis, mfxFrameAllocRequest * req,
 
   msdk_resp->response = *resp;
   msdk_resp->request = *req;
-  msdk_resp->refcount = 1;
+  g_atomic_ref_count_init (&msdk_resp->refcount);
 
   gst_msdk_context_add_alloc_response (context, msdk_resp);
 
@@ -243,7 +243,7 @@ gst_msdk_frame_free (mfxHDL pthis, mfxFrameAllocResponse * resp)
   cached = gst_msdk_context_get_cached_alloc_responses (context, resp);
 
   if (cached) {
-    if (!g_atomic_int_dec_and_test (&cached->refcount))
+    if (!g_atomic_ref_count_dec (&cached->refcount))
       return MFX_ERR_NONE;
   } else
     return MFX_ERR_NONE;
@@ -658,6 +658,7 @@ gst_msdk_import_to_msdk_surface (GstBuffer * buf, GstMsdkContext * msdk_context,
   mfxFrameSurface1 *mfx_surface = NULL;
   GstMsdkMemoryID *msdk_mid = NULL;
   GDestroyNotify qdata_destroy = NULL;
+  GstObject *display;
 
   mem = gst_buffer_peek_memory (buf, 0);
   msdk_surface = g_slice_new0 (GstMsdkSurface);
@@ -670,7 +671,12 @@ gst_msdk_import_to_msdk_surface (GstBuffer * buf, GstMsdkContext * msdk_context,
     return msdk_surface;
   }
 
-  va_surface = gst_va_buffer_get_surface (buf);
+  display = gst_msdk_context_get_va_display (msdk_context);
+  if (display) {
+    va_surface =
+        gst_va_display_get_buffer_surface (GST_VA_DISPLAY (display), buf);
+    gst_object_unref (display);
+  }
 
   if (va_surface == VA_INVALID_ID) {
     g_slice_free (GstMsdkSurface, msdk_surface);

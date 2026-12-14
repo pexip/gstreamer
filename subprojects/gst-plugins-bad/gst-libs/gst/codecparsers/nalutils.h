@@ -31,6 +31,8 @@
  * Common code for NAL parsing from h264 and h265 parsers.
  */
 
+#pragma once
+
 #ifdef HAVE_CONFIG_H
 #  include "config.h"
 #endif
@@ -50,6 +52,10 @@ typedef struct
   guint8 first_byte;
   guint32 epb_cache;            /* cache 3 bytes to check emulation prevention bytes */
   guint64 cache;                /* cached bytes */
+  guint rbsp_bits;              /* Number of RBSP bits without emulation
+                                 * prevention bytes, G_MAXUINT until computed */
+  guint rbsp_stop_bit;          /* Bit position of the rbsp_stop_one_bit,
+                                 * G_MAXUINT until computed */
 } NalReader;
 
 typedef struct
@@ -77,6 +83,9 @@ guint nal_reader_get_pos (const NalReader * nr);
 
 G_GNUC_INTERNAL
 guint nal_reader_get_remaining (const NalReader * nr);
+
+G_GNUC_INTERNAL
+guint nal_reader_get_remaining_payload_bits (NalReader * nr);
 
 G_GNUC_INTERNAL
 guint nal_reader_get_epb_count (const NalReader * nr);
@@ -114,8 +123,25 @@ gboolean nal_reader_get_se (NalReader * nr, gint32 * val);
     goto error; \
   } \
 }
+#define WARN_ALLOWED_MAX_WITH_DEBUG(dbg, val, max) { \
+  if (val > max) { \
+    GST_WARNING_ONCE ("value for '" dbg "' greater than max. value: %d, max %d", \
+                     val, max); \
+    goto warning; \
+  } \
+}
 #define CHECK_ALLOWED_MAX(val, max) \
   CHECK_ALLOWED_MAX_WITH_DEBUG (G_STRINGIFY (val), val, max)
+
+#define CHECK_ALLOWED_MIN_WITH_DEBUG(dbg, val, min) { \
+  if (val < min) { \
+    GST_WARNING ("value for '" dbg "' lower than min. value: %d, min %d", \
+                     val, min); \
+    goto error; \
+  } \
+}
+#define CHECK_ALLOWED_MIN(val, min) \
+  CHECK_ALLOWED_MIN_WITH_DEBUG (G_STRINGIFY (val), val, min)
 
 #define CHECK_ALLOWED_WITH_DEBUG(dbg, val, min, max) { \
   if (val < min || val > max) { \
@@ -176,6 +202,13 @@ gboolean nal_reader_get_se (NalReader * nr, gint32 * val);
   val = tmp; \
 }
 
+#define WARN_UE_MAX(nr, val, max) { \
+  guint32 tmp; \
+  READ_UE (nr, tmp); \
+  WARN_ALLOWED_MAX_WITH_DEBUG (G_STRINGIFY (val), tmp, max); \
+  val = tmp; \
+}
+
 #define READ_SE(nr, val) { \
   if (!nal_reader_get_se (nr, &val)) { \
     GST_WARNING ("failed to read SE for '" G_STRINGIFY (val) "'"); \
@@ -224,7 +257,13 @@ G_GNUC_INTERNAL
 gboolean nal_writer_put_ue (NalWriter * nw, guint32 value);
 
 G_GNUC_INTERNAL
+guint count_ue_bits (guint32 value);
+
+G_GNUC_INTERNAL
 gboolean count_exp_golomb_bits (guint32 value, guint * leading_zeros, guint * rest);
+
+G_GNUC_INTERNAL
+gboolean nal_writer_is_byte_aligned (NalWriter * nw);
 
 #define WRITE_UINT8(nw, val, nbits) { \
   if (!nal_writer_put_bits_uint8 (nw, val, nbits)) { \

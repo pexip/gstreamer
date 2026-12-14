@@ -467,13 +467,25 @@ _memory_add (GstBuffer * buffer, gint idx, GstMemory * mem)
   GST_CAT_LOG (GST_CAT_BUFFER, "buffer %p, idx %d, mem %p", buffer, idx, mem);
 
   if (G_UNLIKELY (len >= GST_BUFFER_MEM_MAX)) {
+    GstMemory *merged;
+
     /* too many buffer, span them. */
     /* FIXME, there is room for improvement here: We could only try to merge
      * 2 buffers to make some room. If we can't efficiently merge 2 buffers we
      * could try to only merge the two smallest buffers to avoid memcpy, etc. */
     GST_CAT_DEBUG (GST_CAT_PERFORMANCE, "memory array overflow in buffer %p",
         buffer);
-    _replace_memory (buffer, len, 0, len, _get_merged_memory (buffer, 0, len));
+    merged = _get_merged_memory (buffer, 0, len);
+    if (G_UNLIKELY (merged == NULL)) {
+      /* failed to merge, e.g. because a memory is still writably mapped.
+       * drop the new memory instead of corrupting the buffer. */
+      g_critical ("failed to merge memories of buffer %p, dropping memory %p",
+          buffer, mem);
+      gst_memory_unlock (mem, GST_LOCK_FLAG_EXCLUSIVE);
+      gst_memory_unref (mem);
+      return;
+    }
+    _replace_memory (buffer, len, 0, len, merged);
     /* we now have 1 single spanned buffer */
     len = 1;
   }
@@ -822,19 +834,31 @@ _gst_buffer_free (GstBuffer * buffer)
             (buffer, i)), GST_MINI_OBJECT_CAST (buffer));
     gst_memory_unref (GST_BUFFER_MEM_PTR (buffer, i));
   }
+  GST_BUFFER_MEM_LEN (buffer) = 0;
 
   /* free metadata */
   for (walk = GST_BUFFER_META (buffer); walk; walk = next) {
     GstMeta *meta = &walk->meta;
     const GstMetaInfo *info = meta->info;
 
+    next = walk->next;
+
+    GST_TRACER_BUFFER_REMOVE_META_PRE (meta, buffer);
+
+    if (next == NULL)
+      GST_BUFFER_TAIL_META (buffer) = NULL;
+
+    /* remove from list */
+    GST_BUFFER_META (buffer) = next;
+
     /* call free_func if any */
     if (info->free_func)
       info->free_func (meta, buffer);
 
-    next = walk->next;
     /* and free the slice */
     g_free (walk);
+
+    GST_TRACER_BUFFER_REMOVE_META_POST (buffer);
   }
 
 #ifdef USE_POISONING
@@ -1876,7 +1900,7 @@ gst_buffer_map_range (GstBuffer * buffer, guint idx, gint length,
     goto no_memory;
 
   /* now try to map */
-  nmem = gst_memory_make_mapped (mem, info, flags);
+  nmem = gst_memory_make_mapped (mem, info, flags & (~GST_MAP_REF_MEMORY));
   if (G_UNLIKELY (nmem == NULL))
     goto cannot_map;
 
@@ -1893,6 +1917,9 @@ gst_buffer_map_range (GstBuffer * buffer, guint idx, gint length,
       }
     }
   }
+
+  info->flags |= GST_MAP_REF_MEMORY;
+
   return TRUE;
 
   /* ERROR */
@@ -1931,7 +1958,7 @@ gst_buffer_unmap (GstBuffer * buffer, GstMapInfo * info)
   g_return_if_fail (GST_IS_BUFFER (buffer));
   g_return_if_fail (info != NULL);
 
-  _gst_buffer_map_info_clear ((GstBufferMapInfo *) info);
+  gst_map_info_clear (info);
 }
 
 static gsize
@@ -2348,6 +2375,8 @@ gst_buffer_add_meta (GstBuffer * buffer, const GstMetaInfo * info,
       "alloc metadata %p (%s) of size %" G_GSIZE_FORMAT, result,
       g_type_name (info->type), info->size);
 
+  GST_TRACER_BUFFER_ADD_META_PRE (info, params, buffer);
+
   /* call the init_func when needed */
   if (info->init_func)
     if (!info->init_func (result, params, buffer))
@@ -2364,11 +2393,14 @@ gst_buffer_add_meta (GstBuffer * buffer, const GstMetaInfo * info,
     GST_BUFFER_TAIL_META (buffer) = item;
   }
 
+  GST_TRACER_BUFFER_ADD_META_POST (result, buffer);
+
   return result;
 
 init_failed:
   {
     g_free (item);
+    GST_TRACER_BUFFER_ADD_META_POST (NULL, buffer);
     return NULL;
   }
 }
@@ -2401,6 +2433,8 @@ gst_buffer_remove_meta (GstBuffer * buffer, GstMeta * meta)
     if (m == meta) {
       const GstMetaInfo *info = meta->info;
 
+      GST_TRACER_BUFFER_REMOVE_META_PRE (meta, buffer);
+
       /* remove from list */
       if (GST_BUFFER_TAIL_META (buffer) == walk) {
         if (prev != walk)
@@ -2420,10 +2454,13 @@ gst_buffer_remove_meta (GstBuffer * buffer, GstMeta * meta)
 
       /* and free the slice */
       g_free (walk);
+
+      GST_TRACER_BUFFER_REMOVE_META_POST (buffer);
       break;
     }
     prev = walk;
   }
+
   return walk != NULL;
 }
 
@@ -2549,6 +2586,8 @@ gst_buffer_foreach_meta (GstBuffer * buffer, GstBufferForeachMetaFunc func,
       g_return_val_if_fail (!GST_META_FLAG_IS_SET (m, GST_META_FLAG_LOCKED),
           FALSE);
 
+      GST_TRACER_BUFFER_REMOVE_META_PRE (m, buffer);
+
       if (GST_BUFFER_TAIL_META (buffer) == walk) {
         if (prev != walk)
           GST_BUFFER_TAIL_META (buffer) = prev;
@@ -2568,6 +2607,8 @@ gst_buffer_foreach_meta (GstBuffer * buffer, GstBufferForeachMetaFunc func,
 
       /* and free the slice */
       g_free (walk);
+
+      GST_TRACER_BUFFER_REMOVE_META_POST (buffer);
     } else {
       prev = walk;
     }
@@ -2581,7 +2622,7 @@ gst_buffer_foreach_meta (GstBuffer * buffer, GstBufferForeachMetaFunc func,
  * gst_buffer_extract_dup:
  * @buffer: a #GstBuffer
  * @offset: the offset to extract
- * @size: the size to extract
+ * @size: the size to extract, G_MAXSIZE (-1) for all data after @offset
  * @dest: (array length=dest_size) (element-type guint8) (out): A pointer where
  *  the destination array will be written. Might be %NULL if the size is 0.
  * @dest_size: (out): A location where the size of @dest can be written
@@ -2606,7 +2647,7 @@ gst_buffer_extract_dup (GstBuffer * buffer, gsize offset, gsize size,
     *dest_size = 0;
   } else {
     *dest = g_malloc (alloc_size);
-    *dest_size = gst_buffer_extract (buffer, offset, *dest, size);
+    *dest_size = gst_buffer_extract (buffer, offset, *dest, alloc_size);
   }
 }
 
@@ -2968,12 +3009,28 @@ timestamp_meta_deserialize (const GstMetaInfo * info, GstBuffer * buffer,
   if (size > 16 + caps_str_len + 1) {
     const gchar *info_str = (const gchar *) data + 16 + caps_str_len + 1;
     rtinfo = gst_structure_from_string (info_str, NULL);
+    if (!rtinfo) {
+      gst_clear_caps (&reference);
+      return NULL;
+    }
   }
 
-  GstReferenceTimestampMeta *meta =
-      gst_buffer_add_reference_timestamp_meta (buffer,
-      reference, timestamp, duration);
-  gst_caps_unref (reference);
+  GstReferenceTimestampMeta *meta;
+
+  /* The reference and the timestamp must be valid, otherwise
+   * gst_buffer_add_reference_timestamp_meta() would fail */
+  if (reference == NULL || timestamp == GST_CLOCK_TIME_NONE)
+    meta = NULL;
+  else
+    meta = gst_buffer_add_reference_timestamp_meta (buffer, reference,
+        timestamp, duration);
+
+  gst_clear_caps (&reference);
+
+  if (meta == NULL) {
+    gst_clear_structure (&rtinfo);
+    return NULL;
+  }
   meta->info = rtinfo;
 
   return (GstMeta *) meta;

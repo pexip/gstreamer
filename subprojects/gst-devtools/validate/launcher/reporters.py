@@ -67,7 +67,8 @@ class Reporter(Loggable):
 
     def init_timer(self):
         """Initialize a timer before starting tests."""
-        self._start_time = time.time()
+        if not self._start_time:
+            self._start_time = time.time()
 
     def set_failed(self, test):
         if test.result == Result.SKIPPED:
@@ -194,8 +195,8 @@ class XunitReporter(Reporter):
         tmp_xml_file = codecs.open(self.tmp_xml_file.name, 'r',
                                    self.encoding, errors = 'replace')
 
-        for l in tmp_xml_file:
-            xml_file.write(l)
+        for line in tmp_xml_file:
+            xml_file.write(line)
 
         xml_file.write('</testsuite>')
         xml_file.close()

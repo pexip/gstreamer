@@ -75,6 +75,11 @@ typedef struct
   amf_int64 default_qp_i;
   amf_int64 default_qp_p;
   amf_int64 default_qp_b;
+  amf_int64 default_qvbr_quality;
+  amf_int64 max_usage;
+  amf_int64 max_rate_control;
+  amf_int64 max_preset;
+  amf_int64 default_input_queue_size;
   gboolean interlace_supported;
   guint valign;
   gboolean pre_encode_supported;
@@ -125,6 +130,26 @@ gst_amf_h264_enc_usage_get_type (void)
      * Webcam usage
      */
     {AMF_VIDEO_ENCODER_USAGE_WEBCAM, "Webcam", "webcam"},
+
+    /**
+     * GstAmfH264EncUsage::high-quality:
+     *
+     * High Quality usage
+     *
+     * Since: 1.30
+     */
+    {AMF_VIDEO_ENCODER_USAGE_HIGH_QUALITY,
+        "High Quality", "high-quality"},
+
+    /**
+     * GstAmfH264EncUsage::low-latency-hq:
+     *
+     * Low Latency High Quality
+     *
+     * Since: 1.30
+     */
+    {AMF_VIDEO_ENCODER_USAGE_LOW_LATENCY_HIGH_QUALITY,
+        "Low Latency High Quality", "low-latency-hq"},
     {0, nullptr, nullptr}
   };
 
@@ -186,6 +211,36 @@ gst_amf_h264_enc_rate_control_get_type (void)
      */
     {AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR,
         "Latency Constrained VBR", "lcvbr"},
+
+    /**
+     * GstAmfH264EncRateControl::qvbr:
+     *
+     * Quality VBR
+     *
+     * Since: 1.30
+     */
+    {AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_QUALITY_VBR,
+        "Quality VBR", "qvbr"},
+
+    /**
+     * GstAmfH264EncRateControl::hqvbr:
+     *
+     * High quality VBR
+     *
+     * Since: 1.30
+     */
+    {AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR,
+        "High quality VBR", "hqvbr"},
+
+    /**
+     * GstAmfH264EncRateControl::hqcbr:
+     *
+     * High quality CBR
+     *
+     * Since: 1.30
+     */
+    {AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR,
+        "High quality CBR", "hqcbr"},
     {0, nullptr, nullptr}
   };
 
@@ -213,7 +268,7 @@ gst_amf_h264_enc_preset_get_type (void)
   static GType preset_type = 0;
   static const GEnumValue presets[] = {
     /**
-     * GstAmfH264EncRateControl::default:
+     * GstAmfH264EncPreset::default:
      *
      * Default preset depends on usage
      */
@@ -221,25 +276,35 @@ gst_amf_h264_enc_preset_get_type (void)
         "default"},
 
     /**
-     * GstAmfH264EncRateControl::balanced:
+     * GstAmfH264EncPreset::balanced:
      *
      * Balanced preset
      */
     {AMF_VIDEO_ENCODER_QUALITY_PRESET_BALANCED, "Balanced", "balanced"},
 
     /**
-     * GstAmfH264EncRateControl::speed:
+     * GstAmfH264EncPreset::speed:
      *
      * Speed oriented preset
      */
     {AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED, "Speed", "speed"},
 
     /**
-     * GstAmfH264EncRateControl::quality:
+     * GstAmfH264EncPreset::quality:
      *
      * Quality oriented preset
      */
     {AMF_VIDEO_ENCODER_QUALITY_PRESET_QUALITY, "Quality", "quality"},
+
+    /**
+     * GstAmfH264EncPreset::high-quality:
+     *
+     * High quality oriented preset
+     *
+     * Since: 1.30
+     */
+    {AMF_VIDEO_ENCODER_QUALITY_PRESET_HIGH_QUALITY, "High quality",
+        "high-quality"},
     {0, nullptr, nullptr}
   };
 
@@ -275,6 +340,7 @@ enum
   PROP_MAX_QP,
   PROP_QP_I,
   PROP_QP_P,
+  PROP_QP_B,
   PROP_REF_FRAMES,
   PROP_AUD,
   PROP_CABAC,
@@ -301,6 +367,7 @@ enum
   PROP_PA_PAQ_MODE,
   PROP_PA_TAQ_MODE,
   PROP_PA_HQMB_MODE,
+  PROP_QVBR_QUALITY,
 };
 
 #define DEFAULT_USAGE AMF_VIDEO_ENCODER_USAGE_TRANSCODING
@@ -329,12 +396,13 @@ enum
     "width = (int) [ 128, 4096 ], height = (int) [ 128, 4096 ]"
 
 #define DOC_SINK_CAPS \
+    "video/x-raw(memory:D3D12Memory), " DOC_SINK_CAPS_COMM "; " \
     "video/x-raw(memory:D3D11Memory), " DOC_SINK_CAPS_COMM "; " \
     "video/x-raw, " DOC_SINK_CAPS_COMM
 
 #define DOC_SRC_CAPS \
     "video/x-h264, width = (int) [ 128, 4096 ], height = (int) [ 128, 4096 ], " \
-    "profile = (string) { main, high, constrained-baseline, baseline }, " \
+    "profile = (string) { main, high, constrained-high, constrained-baseline, baseline }, " \
     "stream-format = (string) { avc, byte-stream }, alignment = (string) au"
 
 
@@ -358,6 +426,8 @@ typedef struct _GstAmfH264Enc
   gint max_qp;
   guint qp_i;
   guint qp_p;
+  guint qp_b;
+  guint qvbr_quality;
   guint ref_frames;
 
   gboolean aud;
@@ -471,6 +541,29 @@ gst_amf_h264_enc_class_init (GstAmfH264EncClass * klass, gpointer data)
       g_param_spec_uint ("qp-p", "QP P",
           "Constant QP for P frames", 0, 51,
           (guint) dev_caps->default_qp_p, param_flags));
+  /**
+   * GstAmfH264Enc:qp-b:
+   *
+   * Constant QP for B frames
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (object_class, PROP_QP_B,
+      g_param_spec_uint ("qp-b", "QP B",
+          "Constant QP for B frames", 0, 51,
+          (guint) dev_caps->default_qp_b, param_flags));
+
+  /**
+   * GstAmfH264Enc:qvbr-quality:
+   *
+   * Quality level for "qvbr" rate-control mode
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (object_class, PROP_QVBR_QUALITY,
+      g_param_spec_uint ("qvbr-quality", "QVBR Quality",
+          "Quality level for \"qvbr\" rate-control mode", 1, 51,
+          (guint) dev_caps->default_qvbr_quality, param_flags));
   g_object_class_install_property (object_class, PROP_REF_FRAMES,
       g_param_spec_uint ("ref-frames", "Reference Frames",
           "Number of reference frames", (guint) dev_caps->min_ref_frames,
@@ -851,6 +944,7 @@ gst_amf_h264_enc_class_init (GstAmfH264EncClass * klass, gpointer data)
       GST_DEBUG_FUNCPTR (gst_amf_h264_enc_create_output_buffer);
   amf_class->check_reconfigure =
       GST_DEBUG_FUNCPTR (gst_amf_h264_enc_check_reconfigure);
+  amf_class->input_queue_size = cdata->dev_caps.default_input_queue_size;
 
   klass->dev_caps = cdata->dev_caps;
   klass->adapter_luid = cdata->adapter_luid;
@@ -890,6 +984,8 @@ gst_amf_h264_enc_init (GstAmfH264Enc * self)
   self->max_qp = DEFAULT_MIN_MAX_QP;
   self->qp_i = (guint) dev_caps->default_qp_i;
   self->qp_p = (guint) dev_caps->default_qp_p;
+  self->qp_b = (guint) dev_caps->default_qp_b;
+  self->qvbr_quality = (guint) dev_caps->default_qvbr_quality;
   self->ref_frames = (guint) dev_caps->min_ref_frames;
   self->aud = DEFAULT_AUD;
   self->cabac = DEFAULT_CABAC;
@@ -1019,6 +1115,9 @@ gst_amf_h264_enc_set_property (GObject * object, guint prop_id,
     case PROP_QP_P:
       update_uint (self, &self->qp_p, value);
       break;
+    case PROP_QP_B:
+      update_uint (self, &self->qp_b, value);
+      break;
     case PROP_REF_FRAMES:
       update_uint (self, &self->ref_frames, value);
       break;
@@ -1098,6 +1197,9 @@ gst_amf_h264_enc_set_property (GObject * object, guint prop_id,
     case PROP_PA_HQMB_MODE:
       update_enum (self, &self->pa.hmqb_mode, value);
       break;
+    case PROP_QVBR_QUALITY:
+      update_uint (self, &self->qvbr_quality, value);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -1145,6 +1247,9 @@ gst_amf_h264_enc_get_property (GObject * object, guint prop_id,
       break;
     case PROP_QP_P:
       g_value_set_uint (value, self->qp_p);
+      break;
+    case PROP_QP_B:
+      g_value_set_uint (value, self->qp_b);
       break;
     case PROP_REF_FRAMES:
       g_value_set_uint (value, self->ref_frames);
@@ -1224,6 +1329,9 @@ gst_amf_h264_enc_get_property (GObject * object, guint prop_id,
     case PROP_PA_HQMB_MODE:
       g_value_set_enum (value, self->pa.hmqb_mode);
       break;
+    case PROP_QVBR_QUALITY:
+      g_value_set_uint (value, self->qvbr_quality);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -1287,17 +1395,65 @@ gst_amf_h264_enc_get_downstream_profiles_and_format (GstAmfH264Enc * self,
   gst_caps_unref (allowed_caps);
 }
 
+
+static gint
+gst_amf_h264_enc_get_downstream_level_for_profile (GstAmfH264Enc * self,
+    const gchar * profile)
+{
+  GstCaps *allowed_caps;
+  GstCaps *filter;
+  GstCaps *filtered;
+  GstStructure *s;
+  const gchar *level;
+  gint level_idc = 0;
+
+  if (!profile)
+    return 0;
+
+  allowed_caps = gst_pad_get_allowed_caps (GST_VIDEO_ENCODER_SRC_PAD (self));
+  if (!allowed_caps || gst_caps_is_empty (allowed_caps) ||
+      gst_caps_is_any (allowed_caps)) {
+    gst_clear_caps (&allowed_caps);
+
+    return 0;
+  }
+
+  filter = gst_caps_new_simple ("video/x-h264",
+      "profile", G_TYPE_STRING, profile, nullptr);
+  filtered = gst_caps_intersect (allowed_caps, filter);
+  gst_caps_unref (filter);
+  gst_caps_unref (allowed_caps);
+
+  if (gst_caps_is_empty (filtered)) {
+    gst_caps_unref (filtered);
+
+    return 0;
+  }
+
+  filtered = gst_caps_fixate (filtered);
+  s = gst_caps_get_structure (filtered, 0);
+  level = gst_structure_get_string (s, "level");
+  if (level)
+    level_idc = gst_codec_utils_h264_get_level_idc (level);
+
+  gst_caps_unref (filtered);
+
+  return level_idc;
+}
+
 static GstCaps *
 gst_amf_h264_enc_getcaps (GstVideoEncoder * encoder, GstCaps * filter)
 {
   GstAmfH264Enc *self = GST_AMF_H264_ENC (encoder);
   GstAmfH264EncClass *klass = GST_AMF_H264_ENC_GET_CLASS (self);
   GstCaps *template_caps;
-  GstCaps *supported_caps;
+  GstCaps *caps;
   std::set < std::string > downstream_profiles;
 
-  if (!klass->dev_caps.interlace_supported)
-    return gst_video_encoder_proxy_getcaps (encoder, nullptr, filter);
+  if (!klass->dev_caps.interlace_supported) {
+    caps = gst_video_encoder_proxy_getcaps (encoder, nullptr, filter);
+    goto done;
+  }
 
   gst_amf_h264_enc_get_downstream_profiles_and_format (self,
       downstream_profiles, nullptr);
@@ -1305,27 +1461,32 @@ gst_amf_h264_enc_getcaps (GstVideoEncoder * encoder, GstCaps * filter)
   GST_DEBUG_OBJECT (self, "Downstream specified %" G_GSIZE_FORMAT " profiles",
       downstream_profiles.size ());
 
-  if (downstream_profiles.size () == 0)
-    return gst_video_encoder_proxy_getcaps (encoder, NULL, filter);
+  if (downstream_profiles.size () == 0) {
+    caps = gst_video_encoder_proxy_getcaps (encoder, NULL, filter);
+    goto done;
+  }
 
   /* Profile allows interlaced? */
   /* *INDENT-OFF* */
-  gboolean can_support_interlaced = FALSE;
-  for (const auto &iter: downstream_profiles) {
-    if (iter == "high" || iter == "main" || iter == "constrained-high") {
-      can_support_interlaced = TRUE;
-      break;
+  {
+    gboolean can_support_interlaced = FALSE;
+    for (const auto &iter: downstream_profiles) {
+      if (iter == "high" || iter == "main" || iter == "constrained-high") {
+        can_support_interlaced = TRUE;
+        break;
+      }
+    }
+
+    GST_DEBUG_OBJECT (self, "Downstream %s support interlaced format",
+        can_support_interlaced ? "can" : "cannot");
+
+    if (can_support_interlaced) {
+      /* No special handling is needed */
+      caps = gst_video_encoder_proxy_getcaps (encoder, nullptr, filter);
+      goto done;
     }
   }
   /* *INDENT-ON* */
-
-  GST_DEBUG_OBJECT (self, "Downstream %s support interlaced format",
-      can_support_interlaced ? "can" : "cannot");
-
-  if (can_support_interlaced) {
-    /* No special handling is needed */
-    return gst_video_encoder_proxy_getcaps (encoder, nullptr, filter);
-  }
 
   template_caps = gst_pad_get_pad_template_caps (encoder->sinkpad);
   template_caps = gst_caps_make_writable (template_caps);
@@ -1333,13 +1494,25 @@ gst_amf_h264_enc_getcaps (GstVideoEncoder * encoder, GstCaps * filter)
   gst_caps_set_simple (template_caps, "interlace-mode", G_TYPE_STRING,
       "progressive", nullptr);
 
-  supported_caps = gst_video_encoder_proxy_getcaps (encoder,
-      template_caps, filter);
+  caps = gst_video_encoder_proxy_getcaps (encoder, template_caps, filter);
   gst_caps_unref (template_caps);
 
-  GST_DEBUG_OBJECT (self, "Returning %" GST_PTR_FORMAT, supported_caps);
+done:
+#if defined(G_OS_WIN32) && defined(HAVE_GST_D3D12)
+  {
+    /* Overrides (doesn't chain to) GstAmfEncoder's getcaps, so its
+     * api-based filtering has to be reapplied here too. */
+    GstCaps *filtered = gst_amf_filter_caps_by_api (caps,
+        gst_amf_encoder_get_configured_api (GST_AMF_ENCODER (encoder)));
 
-  return supported_caps;
+    gst_caps_unref (caps);
+    caps = filtered;
+  }
+#endif
+
+  GST_DEBUG_OBJECT (self, "Returning %" GST_PTR_FORMAT, caps);
+
+  return caps;
 }
 
 static gboolean
@@ -1353,6 +1526,8 @@ gst_amf_h264_enc_set_format (GstAmfEncoder * encoder,
   GstVideoInfo *info = &state->info;
   std::set < std::string > downstream_profiles;
   AMF_VIDEO_ENCODER_PROFILE_ENUM profile = AMF_VIDEO_ENCODER_PROFILE_UNKNOWN;
+  const char *ds_profile;
+  gint level_idc = 0;
   AMF_RESULT result;
   AMFRate framerate;
   AMFRatio aspect_ratio;
@@ -1384,31 +1559,41 @@ gst_amf_h264_enc_set_format (GstAmfEncoder * encoder,
   }
 
   if (downstream_profiles.find ("main") != downstream_profiles.end ()) {
+    ds_profile = "main";
     profile = AMF_VIDEO_ENCODER_PROFILE_MAIN;
   } else if (downstream_profiles.find ("high") != downstream_profiles.end ()) {
+    ds_profile = "high";
     profile = AMF_VIDEO_ENCODER_PROFILE_HIGH;
   } else if (downstream_profiles.find ("constrained-high") !=
       downstream_profiles.end ()) {
-    if (dev_caps->max_profile >=
-        (gint64) AMF_VIDEO_ENCODER_PROFILE_CONSTRAINED_HIGH) {
-      profile = AMF_VIDEO_ENCODER_PROFILE_CONSTRAINED_HIGH;
-    } else {
+    ds_profile = "constrained-high";
+    profile = AMF_VIDEO_ENCODER_PROFILE_CONSTRAINED_HIGH;
+    if (profile > dev_caps->max_profile) {
       profile = AMF_VIDEO_ENCODER_PROFILE_HIGH;
+      GST_WARNING_OBJECT (self, "%s profile is not supported by the hardware. "
+          "Falling back to high profile", ds_profile);
     }
   } else if (downstream_profiles.find ("constrained-baseline") !=
       downstream_profiles.end ()) {
-    if (dev_caps->max_profile >=
-        (gint64) AMF_VIDEO_ENCODER_PROFILE_CONSTRAINED_BASELINE) {
-      profile = AMF_VIDEO_ENCODER_PROFILE_CONSTRAINED_BASELINE;
-    } else {
+    ds_profile = "constrained-baseline";
+    profile = AMF_VIDEO_ENCODER_PROFILE_CONSTRAINED_BASELINE;
+    if (profile > dev_caps->max_profile) {
       profile = AMF_VIDEO_ENCODER_PROFILE_BASELINE;
+      GST_WARNING_OBJECT (self, "%s profile is not supported by the hardware. "
+          "Falling back to baseline profile", ds_profile);
     }
   } else if (downstream_profiles.find ("baseline") !=
       downstream_profiles.end ()) {
+    ds_profile = "baseline";
     profile = AMF_VIDEO_ENCODER_PROFILE_BASELINE;
   } else {
     GST_ERROR_OBJECT (self, "Failed to determine profile");
     return FALSE;
+  }
+
+  if (dev_caps->max_level != 0) {
+    level_idc = gst_amf_h264_enc_get_downstream_level_for_profile (self,
+        ds_profile);
   }
 
   g_mutex_lock (&self->prop_lock);
@@ -1421,16 +1606,36 @@ gst_amf_h264_enc_set_format (GstAmfEncoder * encoder,
     goto error;
   }
 
-  result = comp->SetProperty (AMF_VIDEO_ENCODER_USAGE, (amf_int64) self->usage);
-  if (result != AMF_OK) {
-    GST_ERROR_OBJECT (self, "Failed to set usage, result %"
-        GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
-    goto error;
+  {
+    gint usage = self->usage;
+
+    if (usage > dev_caps->max_usage) {
+      GST_WARNING_OBJECT (self, "Usage %d is not supported by AMF runtime "
+          "(max %" G_GINT64_FORMAT "), using default", usage,
+          dev_caps->max_usage);
+      usage = DEFAULT_USAGE;
+    }
+
+    result = comp->SetProperty (AMF_VIDEO_ENCODER_USAGE, (amf_int64) usage);
+    if (result != AMF_OK) {
+      GST_ERROR_OBJECT (self, "Failed to set usage, result %"
+          GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
+      goto error;
+    }
   }
 
   if (self->preset > AMF_VIDEO_ENCODER_QUALITY_PRESET_UNKNOWN) {
+    gint preset = self->preset;
+
+    if (preset > dev_caps->max_preset) {
+      GST_WARNING_OBJECT (self, "Preset %d is not supported by AMF runtime "
+          "(max %" G_GINT64_FORMAT "), using 'quality' preset", preset,
+          dev_caps->max_preset);
+      preset = AMF_VIDEO_ENCODER_QUALITY_PRESET_QUALITY;
+    }
+
     result = comp->SetProperty (AMF_VIDEO_ENCODER_QUALITY_PRESET,
-        (amf_int64) self->preset);
+        (amf_int64) preset);
     if (result != AMF_OK) {
       GST_ERROR_OBJECT (self, "Failed to set quality preset, result %"
           GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
@@ -1444,7 +1649,22 @@ gst_amf_h264_enc_set_format (GstAmfEncoder * encoder,
         GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
     goto error;
   }
+  if (level_idc != 0 && dev_caps->max_level != 0) {
+    if (level_idc < (gint) AMF_H264_LEVEL__1 ||
+        level_idc > (gint) dev_caps->max_level) {
+      GST_ERROR_OBJECT (self, "Downstream requested unsupported level %d",
+          level_idc);
+      goto error;
+    }
 
+    result = comp->SetProperty (AMF_VIDEO_ENCODER_PROFILE_LEVEL,
+        (amf_int64) level_idc);
+    if (result != AMF_OK) {
+      GST_ERROR_OBJECT (self, "Failed to set level, result %"
+          GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
+      goto error;
+    }
+  }
   result = comp->SetProperty (AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES,
       (amf_int64) self->ref_frames);
   if (result != AMF_OK) {
@@ -1474,10 +1694,39 @@ gst_amf_h264_enc_set_format (GstAmfEncoder * encoder,
   }
 
   if (self->rate_control != AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_UNKNOWN) {
-    result = comp->SetProperty (AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD,
-        (amf_int64) self->rate_control);
+    if (self->rate_control > dev_caps->max_rate_control) {
+      GST_WARNING_OBJECT (self, "Rate control %d is not supported by AMF "
+          "runtime (max %" G_GINT64_FORMAT "), using default",
+          self->rate_control, dev_caps->max_rate_control);
+    } else {
+      if (self->rate_control >=
+          AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_QUALITY_VBR) {
+        if (!dev_caps->pre_analysis) {
+          GST_ERROR_OBJECT (self, "qvbr, hqvbr, and hqcbr require "
+              "Pre-Analysis which is not supported by this device");
+          goto error;
+        }
+        if (!self->pa.pre_analysis) {
+          GST_ERROR_OBJECT (self, "qvbr, hqvbr, and hqcbr require "
+              "Pre-Analysis to be enabled (pre-analysis=true)");
+          goto error;
+        }
+      }
+      result = comp->SetProperty (AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD,
+          (amf_int64) self->rate_control);
+      if (result != AMF_OK) {
+        GST_ERROR_OBJECT (self, "Failed to set rate-control, result %"
+            GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
+        goto error;
+      }
+    }
+  }
+
+  if (comp->HasProperty (AMF_VIDEO_ENCODER_QVBR_QUALITY_LEVEL)) {
+    result = comp->SetProperty (AMF_VIDEO_ENCODER_QVBR_QUALITY_LEVEL,
+        (amf_int64) self->qvbr_quality);
     if (result != AMF_OK) {
-      GST_ERROR_OBJECT (self, "Failed to set rate-control, result %"
+      GST_ERROR_OBJECT (self, "Failed to set qvbr quality, result %"
           GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
       goto error;
     }
@@ -1521,6 +1770,14 @@ gst_amf_h264_enc_set_format (GstAmfEncoder * encoder,
         goto error;
       }
 
+      result = comp->SetProperty (AMF_VIDEO_ENCODER_QP_B,
+          (amf_int64) self->qp_b);
+      if (result != AMF_OK) {
+        GST_ERROR_OBJECT (self, "Failed to set QP B, result %"
+            GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
+        goto error;
+      }
+
       if (dev_caps->b_frames_delta_qp_supported) {
         result = comp->SetProperty (AMF_VIDEO_ENCODER_B_PIC_DELTA_QP,
             (amf_int64) self->b_frames_delta_qp);
@@ -1549,6 +1806,17 @@ gst_amf_h264_enc_set_format (GstAmfEncoder * encoder,
       GST_WARNING_OBJECT (self, "Failed to set smart access video, result %"
           GST_AMF_RESULT_FORMAT, GST_AMF_RESULT_ARGS (result));
     }
+  }
+  {
+    GstAmfColorInfoPropertyNames names = {
+      AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE,
+      AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC,
+      AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES,
+      AMF_VIDEO_ENCODER_INPUT_HDR_METADATA,
+      AMF_VIDEO_ENCODER_OUTPUT_MATRIX_COEFF,
+    };
+    if (!gst_amf_encoder_set_color_info (encoder, comp, state, &names, FALSE))
+      goto error;
   }
   if (dev_caps->pre_encode_supported) {
     result = comp->SetProperty (AMF_VIDEO_ENCODER_PREENCODE_ENABLE,
@@ -1586,6 +1854,7 @@ gst_amf_h264_enc_set_format (GstAmfEncoder * encoder,
         goto error;
     }
   }
+
   result = comp->Init (AMF_SURFACE_NV12, info->width, info->height);
   if (result != AMF_OK) {
     GST_ERROR_OBJECT (self, "Failed to init component, result %"
@@ -1613,6 +1882,7 @@ gst_amf_h264_enc_set_format (GstAmfEncoder * encoder,
 
   switch (rc_mode) {
     case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR:
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR:
       if (self->bitrate > 0) {
         comp->SetProperty (AMF_VIDEO_ENCODER_TARGET_BITRATE,
             (amf_int64) self->bitrate * 1000);
@@ -1622,6 +1892,7 @@ gst_amf_h264_enc_set_format (GstAmfEncoder * encoder,
       break;
     case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR:
     case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR:
+    case AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR:
       if (self->bitrate > 0) {
         comp->SetProperty (AMF_VIDEO_ENCODER_TARGET_BITRATE,
             (amf_int64) self->bitrate * 1000);
@@ -1718,6 +1989,7 @@ gst_amf_h264_enc_set_output_state (GstAmfEncoder * encoder,
   GstVideoCodecState *output_state;
   GstCaps *caps;
   const gchar *profile_from_sps;
+  const gchar *level_from_sps;
   std::set < std::string > downstream_profiles;
   std::string caps_str;
   GstTagList *tags;
@@ -1845,11 +2117,21 @@ gst_amf_h264_enc_set_output_state (GstAmfEncoder * encoder,
       caps_str += ", profile = (string) baseline";
     } else if (downstream_profiles.find ("constrained-baseline") !=
         downstream_profiles.end () &&
-        strcmp (profile_from_sps, "constrained-baseline") == 0) {
+        strcmp (profile_from_sps, "baseline") == 0) {
       caps_str += ", profile = (string) constrained-baseline";
     }
   } else {
     caps_str += ", profile = (string) " + std::string (profile_from_sps);
+  }
+
+  level_from_sps =
+      gst_codec_utils_h264_get_level (sps_nalu.data + sps_nalu.offset +
+      sps_nalu.header_bytes, 3);
+
+  if (!level_from_sps) {
+    GST_WARNING_OBJECT (self, "Failed to parse level from SPS");
+  } else {
+    caps_str += ", level = (string) " + std::string (level_from_sps);
   }
 
   if (self->packetized) {
@@ -1985,8 +2267,7 @@ gst_amf_h264_enc_check_reconfigure (GstAmfEncoder * encoder)
 }
 
 static GstAmfH264EncClassData *
-gst_amf_h264_enc_create_class_data (GstD3D11Device * device,
-    AMFComponent * comp)
+gst_amf_h264_enc_create_class_data (GstObject * device, AMFComponent * comp)
 {
   AMF_RESULT result;
   GstAmfH264EncDeviceCaps dev_caps = { 0, };
@@ -2013,7 +2294,6 @@ gst_amf_h264_enc_create_class_data (GstD3D11Device * device,
   gboolean d3d11_supported = FALSE;
   gint min_width, max_width, min_height, max_height;
   GstCaps *sink_caps;
-  GstCaps *system_caps;
 
   result = comp->GetCaps (&amf_caps);
   if (result != AMF_OK) {
@@ -2076,10 +2356,14 @@ gst_amf_h264_enc_create_class_data (GstD3D11Device * device,
       d3d11_supported = TRUE;
   }
 
+#ifdef G_OS_WIN32
   if (!d3d11_supported) {
     GST_WARNING_OBJECT (device, "D3D11 is not supported");
     return nullptr;
   }
+#else
+  (void) d3d11_supported;
+#endif // G_OS_WIN32
 
   result = amf_caps->GetOutputCaps (&out_iocaps);
   if (result != AMF_OK) {
@@ -2135,9 +2419,38 @@ gst_amf_h264_enc_create_class_data (GstD3D11Device * device,
 } G_STMT_END
 
   QUERY_DEFAULT_PROP (AMF_VIDEO_ENCODER_QP_I, default_qp_i, 22);
-  QUERY_DEFAULT_PROP (AMF_VIDEO_ENCODER_QP_I, default_qp_p, 22);
-  QUERY_DEFAULT_PROP (AMF_VIDEO_ENCODER_QP_I, default_qp_b, 22);
+  QUERY_DEFAULT_PROP (AMF_VIDEO_ENCODER_QP_P, default_qp_p, 22);
+  QUERY_DEFAULT_PROP (AMF_VIDEO_ENCODER_QP_B, default_qp_b, 22);
+  QUERY_DEFAULT_PROP (AMF_VIDEO_ENCODER_QVBR_QUALITY_LEVEL,
+      default_qvbr_quality, 23);
+  QUERY_DEFAULT_PROP (AMF_VIDEO_ENCODER_INPUT_QUEUE_SIZE,
+      default_input_queue_size, 16);
 #undef QUERY_DEFAULT_PROP
+
+#define QUERY_ENUM_MAX_PROP(prop,val,default_val) G_STMT_START { \
+  const AMFPropertyInfo *pinfo = nullptr; \
+  result = comp->GetPropertyInfo (prop, &pinfo); \
+  if (result == AMF_OK && pinfo && pinfo->pEnumDescription && \
+      pinfo->pEnumDescription->name) { \
+    const AMFEnumDescriptionEntry *entry = pinfo->pEnumDescription; \
+    dev_caps.val = entry->value; \
+    for (; entry->name; entry++) \
+      dev_caps.val = MAX (dev_caps.val, (amf_int64) entry->value); \
+    GST_INFO_OBJECT (device, G_STRINGIFY (val) ": %" G_GINT64_FORMAT, \
+        dev_caps.val); \
+  } else { \
+    dev_caps.val = default_val; \
+  } \
+} G_STMT_END
+
+  QUERY_ENUM_MAX_PROP (AMF_VIDEO_ENCODER_USAGE,
+      max_usage, AMF_VIDEO_ENCODER_USAGE_WEBCAM);
+  QUERY_ENUM_MAX_PROP (AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD,
+      max_rate_control,
+      AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR);
+  QUERY_ENUM_MAX_PROP (AMF_VIDEO_ENCODER_QUALITY_PRESET,
+      max_preset, AMF_VIDEO_ENCODER_QUALITY_PRESET_QUALITY);
+#undef QUERY_ENUM_MAX_PROP
 
   result = comp->GetProperty (AMF_VIDEO_ENCODER_PREENCODE_ENABLE,
       &pre_encode_supported);
@@ -2181,7 +2494,7 @@ gst_amf_h264_enc_create_class_data (GstD3D11Device * device,
     result =
         comp->SetProperty (AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE, pre_analysis);
     if (result != AMF_OK) {
-      GST_WARNING_OBJECT (device, "Failed to set pre-analysis options");
+      GST_WARNING_OBJECT (device, "Failed to set pre-analysis option");
     }
   }
 
@@ -2259,18 +2572,15 @@ gst_amf_h264_enc_create_class_data (GstD3D11Device * device,
   src_caps_str = "video/x-h264, " + resolution_str + ", " + profile_str +
       ", stream-format = (string) { avc, byte-stream }, alignment = (string) au";
 
-  system_caps = gst_caps_from_string (sink_caps_str.c_str ());
-  sink_caps = gst_caps_copy (system_caps);
-  gst_caps_set_features (sink_caps, 0,
-      gst_caps_features_new_static_str (GST_CAPS_FEATURE_MEMORY_D3D11_MEMORY,
-          nullptr));
-  gst_caps_append (sink_caps, system_caps);
+  sink_caps = gst_amf_get_supported_memory_caps (sink_caps_str.c_str (), comp);
 
   cdata = g_new0 (GstAmfH264EncClassData, 1);
   cdata->sink_caps = sink_caps;
   cdata->src_caps = gst_caps_from_string (src_caps_str.c_str ());
   cdata->dev_caps = dev_caps;
+#ifdef G_OS_WIN32
   g_object_get (device, "adapter-luid", &cdata->adapter_luid, nullptr);
+#endif
 
   GST_MINI_OBJECT_FLAG_SET (cdata->sink_caps,
       GST_MINI_OBJECT_FLAG_MAY_BE_LEAKED);
@@ -2284,7 +2594,7 @@ gst_amf_h264_enc_create_class_data (GstD3D11Device * device,
 }
 
 void
-gst_amf_h264_enc_register_d3d11 (GstPlugin * plugin, GstD3D11Device * device,
+gst_amf_h264_enc_register (GstPlugin * plugin, GstObject * device,
     gpointer context, guint rank)
 {
   GstAmfH264EncClassData *cdata;

@@ -23,6 +23,9 @@
 
 #include "corevideomemory.h"
 
+#include <gst/allocators/gstiosurface.h>
+#include <CoreVideo/CVPixelBufferIOSurface.h>
+
 GST_DEBUG_CATEGORY_STATIC (GST_CAT_APPLE_CORE_VIDEO_MEMORY);
 #define GST_CAT_DEFAULT GST_CAT_APPLE_CORE_VIDEO_MEMORY
 
@@ -47,7 +50,7 @@ gst_apple_core_video_pixel_buffer_new (CVPixelBufferRef buf)
 {
   GstAppleCoreVideoPixelBuffer *gpixbuf =
       g_slice_new (GstAppleCoreVideoPixelBuffer);
-  gpixbuf->refcount = 1;
+  g_atomic_ref_count_init (&gpixbuf->refcount);
   g_mutex_init (&gpixbuf->mutex);
   gpixbuf->buf = CVPixelBufferRetain (buf);
   gpixbuf->lock_state = GST_APPLE_CORE_VIDEO_MEMORY_UNLOCKED;
@@ -58,14 +61,14 @@ gst_apple_core_video_pixel_buffer_new (CVPixelBufferRef buf)
 GstAppleCoreVideoPixelBuffer *
 gst_apple_core_video_pixel_buffer_ref (GstAppleCoreVideoPixelBuffer * gpixbuf)
 {
-  g_atomic_int_inc (&gpixbuf->refcount);
+  g_atomic_ref_count_inc (&gpixbuf->refcount);
   return gpixbuf;
 }
 
 void
 gst_apple_core_video_pixel_buffer_unref (GstAppleCoreVideoPixelBuffer * gpixbuf)
 {
-  if (g_atomic_int_dec_and_test (&gpixbuf->refcount)) {
+  if (g_atomic_ref_count_dec (&gpixbuf->refcount)) {
     if (gpixbuf->lock_state != GST_APPLE_CORE_VIDEO_MEMORY_UNLOCKED) {
       GST_ERROR
           ("%p: CVPixelBuffer memory still locked (lock_count = %d), likely forgot to unmap GstAppleCoreVideoMemory",
@@ -250,6 +253,28 @@ G_DEFINE_TYPE (GstAppleCoreVideoAllocator, gst_apple_core_video_allocator,
 /* Singleton instance of GstAppleCoreVideoAllocator */
 static GstAppleCoreVideoAllocator *_apple_core_video_allocator;
 
+static gboolean
+gst_apple_core_video_memory_query_iosurface (GstMemory * gmem,
+    IOSurfaceRef * surface, guint * plane, G_GNUC_UNUSED gpointer user_data)
+{
+  GstAppleCoreVideoMemory *mem = (GstAppleCoreVideoMemory *) gmem;
+  IOSurfaceRef mem_surface;
+
+  if (!gst_is_apple_core_video_memory (gmem))
+    return FALSE;
+
+  mem_surface = CVPixelBufferGetIOSurface (mem->gpixbuf->buf);
+  if (!mem_surface)
+    return FALSE;
+
+  if (surface)
+    *surface = mem_surface;
+  if (plane)
+    *plane = mem->plane;
+
+  return TRUE;
+}
+
 /**
  * gst_apple_core_video_memory_init:
  *
@@ -273,6 +298,9 @@ gst_apple_core_video_memory_init (void)
 
     gst_allocator_register (GST_APPLE_CORE_VIDEO_ALLOCATOR_NAME,
         gst_object_ref (_apple_core_video_allocator));
+    gst_iosurface_memory_register_query_function
+        (GST_TYPE_APPLE_CORE_VIDEO_ALLOCATOR,
+        gst_apple_core_video_memory_query_iosurface, NULL);
     g_once_init_leave (&_init, 1);
   }
 }

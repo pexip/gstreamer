@@ -5,7 +5,7 @@ android {
 
     defaultConfig {
         applicationId "org.freedesktop.gstreamer.tutorials.tutorial_3"
-        minSdkVersion 24
+        minSdkVersion 26
         targetSdkVersion 32
         versionCode 1
         versionName "1.0"
@@ -23,7 +23,7 @@ android {
                 if (gstRoot == null)
                     throw new GradleException('GSTREAMER_ROOT_ANDROID must be set, or "gstAndroidRoot" must be defined in your gradle.properties in the top level directory of the unpacked universal GStreamer Android binaries')
 
-                arguments "-DANDROID_STL=c++_shared", "-DGSTREAMER_ROOT_ANDROID=$gstRoot", "-GNinja"
+                arguments "-DANDROID_STL=c++_shared", "-DGSTREAMER_ROOT_ANDROID=$gstRoot", "-GNinja", "-DANDROID_USE_LEGACY_TOOLCHAIN_FILE=OFF"
 
                 targets "tutorial-3"
 
@@ -55,7 +55,7 @@ android {
             path 'jni/CMakeLists.txt'
         }
     }
-    ndkVersion '25.2.9519653'
+    ndkVersion '29.0.14206865'
 
     namespace 'org.freedesktop.gstreamer.tutorials.tutorial_3'
 

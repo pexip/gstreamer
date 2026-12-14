@@ -45,9 +45,11 @@
 
 #include <math.h>
 #include <gst/codecparsers/gstvp8parser.h>
+#include <gst/va/gstvavideoformat.h>
 
 #include "gstvabaseenc.h"
 #include "gstvapluginutils.h"
+#include "gstvadisplay_priv.h"
 
 GST_DEBUG_CATEGORY_STATIC (gst_va_vp8enc_debug);
 #define GST_CAT_DEFAULT gst_va_vp8enc_debug
@@ -209,18 +211,22 @@ _enc_frame (GstVideoCodecFrame * frame)
   return enc_frame;
 }
 
+/* gop.last_ref is a borrowed pointer, like gop.ref_list[] in vp9enc and
+ * av1enc: the reference is owned by base->ref_list, which the base class
+ * flushes on stop, flush and drain. */
 static void
-_update_ref_frame (GstVaVp8Enc * self, GstVideoCodecFrame ** ref_frame,
-    GstVideoCodecFrame * frame)
+_update_ref_frame (GstVaVp8Enc * self, GstVideoCodecFrame * frame)
 {
-  if (*ref_frame)
-    gst_video_codec_frame_unref (*ref_frame);
+  GstVaBaseEnc *base = GST_VA_BASE_ENC (self);
+  GstVideoCodecFrame *del_f = self->gop.last_ref;
 
-  if (frame) {
-    *ref_frame = gst_video_codec_frame_ref (frame);
-  } else {
-    *ref_frame = NULL;
-  }
+  if (frame)
+    g_queue_push_tail (&base->ref_list, gst_video_codec_frame_ref (frame));
+  self->gop.last_ref = frame;
+
+  /* The base class may have already cleared its list. */
+  if (del_f && g_queue_remove (&base->ref_list, del_f))
+    gst_video_codec_frame_unref (del_f);
 }
 
 static gboolean
@@ -232,7 +238,7 @@ gst_va_vp8_enc_reorder_frame (GstVaBaseEnc * base, GstVideoCodecFrame * frame,
 
   if (bump_all) {
     g_return_val_if_fail (frame == NULL, FALSE);
-    _update_ref_frame (self, &self->gop.last_ref, NULL);
+    _update_ref_frame (self, NULL);
     self->gop.frame_num = FRAME_NUM_INVALID;
     goto out;
   }
@@ -253,7 +259,7 @@ gst_va_vp8_enc_reorder_frame (GstVaBaseEnc * base, GstVideoCodecFrame * frame,
 
   if (self->gop.frame_num == 0) {
     va_frame->type = GST_VP8_KEY_FRAME;
-    _update_ref_frame (self, &self->gop.last_ref, NULL);
+    _update_ref_frame (self, NULL);
   } else {
     va_frame->type = GST_VP8_INTER_FRAME;
   }
@@ -290,6 +296,7 @@ gst_va_vp8_enc_reset_state (GstVaBaseEnc * base)
 
   self->gop.keyframe_interval = self->prop.keyframe_interval;
   self->gop.frame_num = FRAME_NUM_INVALID;
+  self->gop.last_ref = NULL;
   GST_OBJECT_UNLOCK (self);
 
   self->rc.max_bitrate = 0;
@@ -333,6 +340,10 @@ _vp8_calculate_coded_size (GstVaVp8Enc * self)
 
   /* Safe choice, 2 times 4:2:0 framesize plus header. */
   base->codedbuf_size = 3 * width * height + 1278;
+
+  base->codedbuf_size = gst_va_base_enc_adjust_coded_buffer_size (base,
+      base->codedbuf_size, self->rc.rc_ctrl_mode, self->rc.target_bitrate_bits);
+
   GST_INFO_OBJECT (self, "Calculate codedbuf size: %u", base->codedbuf_size);
 }
 
@@ -426,7 +437,7 @@ _vp8_ensure_rate_control (GstVaVp8Enc * self)
   guint bitrate;
   guint32 rc_ctrl, rc_mode, quality_level;
 
-  quality_level = gst_va_encoder_get_quality_level (base->encoder,
+  quality_level = gst_va_display_get_quality_level (base->display,
       base->profile, GST_VA_BASE_ENC_ENTRYPOINT (base));
   if (self->rc.target_usage > quality_level) {
     GST_INFO_OBJECT (self, "User setting target-usage: %d is not supported, "
@@ -442,7 +453,7 @@ _vp8_ensure_rate_control (GstVaVp8Enc * self)
   GST_OBJECT_UNLOCK (self);
 
   if (rc_ctrl != VA_RC_NONE) {
-    rc_mode = gst_va_encoder_get_rate_control_mode (base->encoder,
+    rc_mode = gst_va_display_get_rate_control_mode (base->display,
         base->profile, GST_VA_BASE_ENC_ENTRYPOINT (base));
 
     if (!(rc_mode & rc_ctrl)) {
@@ -573,19 +584,18 @@ gst_va_vp8_enc_reconfig (GstVaBaseEnc * base)
   GstVaBaseEncClass *klass = GST_VA_BASE_ENC_GET_CLASS (base);
   GstVideoEncoder *venc = GST_VIDEO_ENCODER (base);
   GstVaVp8Enc *self = GST_VA_VP8_ENC (base);
-  GstCaps *out_caps, *reconf_caps = NULL;
+  GstCaps *out_caps;
   GstVideoCodecState *output_state;
-  GstVideoFormat format, reconf_format = GST_VIDEO_FORMAT_UNKNOWN;
+  GstVideoFormat format;
   const GstVideoFormatInfo *format_info;
-  gboolean do_renegotiation = TRUE, do_reopen, need_negotiation, rc_same;
-  guint max_ref_frames, max_surfaces = 0, codedbuf_size, latency_num;
+  gboolean do_renegotiation = TRUE;
+  guint max_ref_frames, latency_num, rt_format;
   gint width, height;
   GstClockTime latency;
 
   width = GST_VIDEO_INFO_WIDTH (&base->in_info);
   height = GST_VIDEO_INFO_HEIGHT (&base->in_info);
   format = GST_VIDEO_INFO_FORMAT (&base->in_info);
-  codedbuf_size = base->codedbuf_size;
   latency_num = base->preferred_output_delay;
 
   /* VP8 only support 4:2:0 formats so check that first */
@@ -594,27 +604,12 @@ gst_va_vp8_enc_reconfig (GstVaBaseEnc * base)
       GST_VIDEO_FORMAT_INFO_H_SUB (format_info, 1) != 1)
     return FALSE;
 
-  need_negotiation =
-      !gst_va_encoder_get_reconstruct_pool_config (base->encoder, &reconf_caps,
-      &max_surfaces);
-
-  if (!need_negotiation && reconf_caps) {
-    GstVideoInfo vi;
-    if (!gst_video_info_from_caps (&vi, reconf_caps))
-      return FALSE;
-    reconf_format = GST_VIDEO_INFO_FORMAT (&vi);
+  rt_format = gst_va_chroma_from_video_format (format);
+  if (!rt_format) {
+    GST_ERROR_OBJECT (self, "unrecognized input format: %s",
+        gst_video_format_to_string (format));
+    return FALSE;
   }
-
-  GST_OBJECT_LOCK (self);
-  rc_same = (self->prop.rc_ctrl == self->rc.rc_ctrl_mode);
-  GST_OBJECT_UNLOCK (self);
-
-  /* First check */
-  do_reopen = !(format == reconf_format && width == base->width
-      && height == base->height && rc_same);
-
-  if (do_reopen && gst_va_encoder_is_open (base->encoder))
-    gst_va_encoder_close (base->encoder);
 
   gst_va_base_enc_reset_state (base);
 
@@ -627,6 +622,7 @@ gst_va_vp8_enc_reconfig (GstVaBaseEnc * base)
   base->profile = VAProfileVP8Version0_3;
   base->width = width;
   base->height = height;
+  base->rt_format = rt_format;
 
   /* Frame rate is needed for rate control and PTS setting. */
   if (GST_VIDEO_INFO_FPS_N (&base->in_info) == 0
@@ -653,7 +649,6 @@ gst_va_vp8_enc_reconfig (GstVaBaseEnc * base)
 
   /* Let the downstream know the new latency. */
   if (latency_num != base->preferred_output_delay + 1) {
-    need_negotiation = TRUE;
     latency_num = base->preferred_output_delay + 1;
   }
 
@@ -669,12 +664,7 @@ gst_va_vp8_enc_reconfig (GstVaBaseEnc * base)
   max_ref_frames += 3;          /* scratch frames */
 
   /* Second check after calculations. */
-  do_reopen |= !(codedbuf_size == base->codedbuf_size);
-  if (do_reopen && gst_va_encoder_is_open (base->encoder))
-    gst_va_encoder_close (base->encoder);
-
-  if (!gst_va_encoder_is_open (base->encoder)
-      && !gst_va_encoder_open (base->encoder, base->profile,
+  if (!gst_va_encoder_open (base->encoder, base->profile,
           GST_VIDEO_INFO_FORMAT (&base->in_info), base->rt_format,
           base->width, base->height, base->codedbuf_size,
           max_ref_frames, self->rc.rc_ctrl_mode, 0)) {
@@ -692,17 +682,15 @@ gst_va_vp8_enc_reconfig (GstVaBaseEnc * base)
   gst_caps_set_simple (out_caps, "width", G_TYPE_INT, base->width,
       "height", G_TYPE_INT, base->height, NULL);
 
-  if (!need_negotiation) {
-    output_state = gst_video_encoder_get_output_state (venc);
-    do_renegotiation = TRUE;
-    if (output_state) {
-      do_renegotiation = !gst_caps_is_subset (output_state->caps, out_caps);
-      gst_video_codec_state_unref (output_state);
-    }
-    if (!do_renegotiation) {
-      gst_caps_unref (out_caps);
-      return TRUE;
-    }
+  output_state = gst_video_encoder_get_output_state (venc);
+  do_renegotiation = TRUE;
+  if (output_state) {
+    do_renegotiation = !gst_caps_is_subset (output_state->caps, out_caps);
+    gst_video_codec_state_unref (output_state);
+  }
+  if (!do_renegotiation) {
+    gst_caps_unref (out_caps);
+    return TRUE;
   }
 
   GST_DEBUG_OBJECT (self, "output caps is %" GST_PTR_FORMAT, out_caps);
@@ -724,7 +712,7 @@ gst_va_vp8_enc_flush (GstVideoEncoder * venc)
 {
   GstVaVp8Enc *self = GST_VA_VP8_ENC (venc);
 
-  _update_ref_frame (self, &self->gop.last_ref, NULL);
+  _update_ref_frame (self, NULL);
   self->gop.frame_num = FRAME_NUM_INVALID;
 
   return GST_VIDEO_ENCODER_CLASS (parent_class)->flush (venc);
@@ -913,6 +901,11 @@ gst_va_vp8_enc_encode_frame (GstVaBaseEnc * base,
   va_frame->base.picture = gst_va_encode_picture_new (base->encoder,
       gst_frame->input_buffer);
 
+  if (!va_frame->base.picture) {
+    GST_ERROR_OBJECT (self, "Failed to create the encode picture");
+    return GST_FLOW_ERROR;
+  }
+
   if (va_frame->frame_num == 0) {
     _vp8_fill_sequence_param (self, &seq_param);
     if (!_vp8_add_sequence_param (self, va_frame->base.picture, &seq_param))
@@ -944,7 +937,7 @@ gst_va_vp8_enc_encode_frame (GstVaBaseEnc * base,
   }
 
   /* The last frame will always change to this. */
-  _update_ref_frame (self, &self->gop.last_ref, gst_frame);
+  _update_ref_frame (self, gst_frame);
 
   g_queue_push_tail (&base->output_list, gst_video_codec_frame_ref (gst_frame));
   return GST_FLOW_OK;

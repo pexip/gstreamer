@@ -793,7 +793,8 @@ gst_sdp_message_as_uri (const gchar * scheme, const GstSDPMessage * msg)
       g_string_append_c (lines, *p);
     else {
       /* escape */
-      g_string_append_printf (lines, "%%%c%c", hex[*p >> 4], hex[*p & 0xf]);
+      g_string_append_printf (lines, "%%%c%c", hex[((guchar) * p) >> 4],
+          hex[*p & 0xf]);
     }
   }
 
@@ -3605,8 +3606,6 @@ gst_sdp_media_caps_adjust_h264 (GstCaps * caps)
       "'profile-level-id' and only set a 'profile' instead");
   gst_structure_set (s, "profile", G_TYPE_STRING,
       gst_codec_utils_h264_get_profile (sps, 2), NULL);
-
-  gst_structure_remove_fields (s, "level-asymmetry-allowed", NULL);
 }
 
 /**
@@ -3923,7 +3922,7 @@ _add_media_format_from_structure (const GstStructure * s, GstSDPMedia * media)
   gchar *tmp;
   gint caps_pt, caps_rate;
   guint n_fields, j;
-  gboolean first, nack, nack_pli, ccm_fir, transport_cc;
+  gboolean first, nack, nack_pli, ccm_fir, transport_cc, ccfb;
   GString *fmtp;
 
   g_return_val_if_fail (media != NULL, GST_SDP_EINVAL);
@@ -3990,6 +3989,13 @@ _add_media_format_from_structure (const GstStructure * s, GstSDPMedia * media)
       gst_sdp_media_add_attribute (media, "rtcp-fb", tmp);
       g_free (tmp);
       GST_DEBUG ("adding rtcp-fb-transport-cc to pt=%d", caps_pt);
+    }
+  }
+
+  if (gst_structure_get_boolean (s, "rtcp-fb-ack-ccfb", &ccfb)) {
+    if (ccfb) {
+      gst_sdp_media_add_attribute (media, "rtcp-fb", "* ack ccfb");
+      GST_DEBUG ("adding rtcp-fb-ack-ccfb to m=%s", media->media);
     }
   }
 
@@ -4168,13 +4174,16 @@ _add_media_format_from_structure (const GstStructure * s, GstSDPMedia * media)
 
       /* "profile" is our internal representation of the notion of
        * "level-asymmetry-allowed" with caps, convert it back to the SDP
-       * representation */
+       * representation if the field does not exist already in the caps. */
       if (!g_strcmp0 (gst_structure_get_string (s, "encoding-name"), "H264")
           && !g_strcmp0 (fname, "profile")) {
         guint8 profile_idc, constraint_flags;
 
-        g_string_append_printf (fmtp, "%slevel-asymmetry-allowed=1",
-            first ? "" : ";");
+        /* append the level-asymmetry-allowed=1 only if it is not already present
+         * in the caps */
+        if (!gst_structure_has_field (s, "level-asymmetry-allowed"))
+          g_string_append_printf (fmtp, "%slevel-asymmetry-allowed=1",
+              first ? "" : ";");
         if (!gst_structure_has_field (s, "profile-level-id")) {
           if (h264_get_profile_idc (fval, &profile_idc, &constraint_flags))
             g_string_append_printf (fmtp, ";profile-level-id=%02x%02x1f",

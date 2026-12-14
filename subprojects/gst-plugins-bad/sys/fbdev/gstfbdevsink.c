@@ -298,7 +298,7 @@ gst_fbdevsink_start (GstBaseSink * bsink)
     fbdevsink->device = g_strdup ("/dev/fb0");
   }
 
-  fbdevsink->fd = open (fbdevsink->device, O_RDWR);
+  fbdevsink->fd = open (fbdevsink->device, O_RDWR | O_CLOEXEC);
 
   if (fbdevsink->fd == -1)
     return FALSE;
@@ -396,6 +396,7 @@ gst_fbdevsink_change_state (GstElement * element, GstStateChange transition)
 static gboolean
 plugin_init (GstPlugin * plugin)
 {
+  gst_plugin_set_static_features_flag (plugin);
   return GST_ELEMENT_REGISTER (fbdevsink, plugin);
 }
 

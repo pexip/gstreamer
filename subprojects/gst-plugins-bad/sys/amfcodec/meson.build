@@ -3,6 +3,8 @@ amf_sources = [
   'gstamfh264enc.cpp',
   'gstamfh265enc.cpp',
   'gstamfav1enc.cpp',
+  'gstamfbasefilter.cpp',
+  'gstamfd3dcommon.cpp',
   'gstamfutils.cpp',
   'plugin.cpp',
 ]
@@ -13,10 +15,22 @@ amf_headers = [
   'gstamfh265enc.h',
   'gstamfh264enc.h',
   'gstamfav1enc.h',
+  'gstamfbasefilter.h',
+  'gstamfd3dcommon.h',
+]
+
+amf_filter_sources = [
+  'gstamfhqscaler.cpp',
+  'gstamfvqenhancer.cpp',
+]
+
+amf_filter_headers = [
+  'gstamfhqscaler.h',
+  'gstamfvqenhancer.h',
 ]
 
 doc_sources = []
-foreach s: amf_sources + amf_headers
+foreach s: amf_sources + amf_headers + amf_filter_sources + amf_filter_headers
   doc_sources += meson.current_source_dir() / s
 endforeach
 
@@ -24,14 +38,35 @@ plugin_sources += {
   'amfcodec': pathsep.join(doc_sources)
 }
 
+if host_system == 'windows'
+  amf_sources += amf_filter_sources
+endif
+
 amf_option = get_option('amfcodec')
 if amf_option.disabled()
+  subdir_done()
+endif
+
+if host_system not in ['windows', 'linux']
+  if amf_option.enabled()
+    error('amfcodec plugin is only supported on Windows and Linux')
+  endif
   subdir_done()
 endif
 
 platform_deps = []
 extra_args = ['-DGST_USE_UNSTABLE_API']
 extra_cpp_args = []
+
+# Optional integration with the GStreamer Vulkan helpers: when available we
+# advertise to neighbouring elements (via a #GstContext query) the Vulkan
+# instance/device extensions AMF expects to be enabled on a shared
+# #GstVulkanInstance / #GstVulkanDevice.
+if gstvulkan_dep.found()
+  platform_deps += [gstvulkan_dep]
+  extra_args += ['-DHAVE_GST_VULKAN=1']
+endif
+
 if host_system == 'windows'
   if not gstd3d11_dep.found()
     if amf_option.enabled()
@@ -65,11 +100,10 @@ if host_system == 'windows'
   endif
 
   platform_deps += [gstd3d11_dep, winmm_lib]
-else
-  if amf_option.enabled()
-    error('amf plugin supports only Windows')
-  else
-    subdir_done()
+
+  if gstd3d12_dep.found()
+    platform_deps += [gstd3d12_dep]
+    extra_args += ['-DHAVE_GST_D3D12=1']
   endif
 endif
 

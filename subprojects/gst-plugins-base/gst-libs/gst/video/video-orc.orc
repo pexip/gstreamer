@@ -2085,6 +2085,7 @@ x4 addb argb, x, c128
 .longparam 8 p3
 .longparam 8 p4
 .const 1 c128 128
+.const 1 c0 0
 .temp 2 w1
 .temp 2 w2
 .temp 1 b1
@@ -2096,10 +2097,12 @@ x4 addb argb, x, c128
 .temp 8 pr1
 .temp 8 pr2
 .temp 8 pr3
+.temp 8 pr4
 
 loadpq pr1, p1
 loadpq pr2, p2
 loadpq pr3, p3
+loadpq pr4, p4
 
 x4 subb l1, argb, c128
 
@@ -2111,21 +2114,22 @@ select1wb b2, w1
 convubw w1, b1
 convuwl l1, w1
 x4 mergebw aq, l1, l1
+x4 addw aq, aq, pr4
 
 splatbl l1, b2
-mergelq q1, l1, l1
+x4 mergebw q1, c0, l1
 x4 mulhsw q1, q1, pr1
 x4 addw aq, aq, q1
 
 select0wb b1, w2
 splatbl l1,b1
-mergelq q1, l1, l1
+x4 mergebw q1, c0, l1
 x4 mulhsw q1, q1, pr2
 x4 addw aq, aq, q1
 
 select1wb b2, w2
 splatbl l1, b2
-mergelq q1, l1, l1
+x4 mergebw q1, c0, l1
 x4 mulhsw q1, q1, pr3
 x4 addw aq, aq, q1
 
@@ -2944,3 +2948,155 @@ x4 andnw d, m, p
 loadw t2, s
 convhwb t1, t2
 storeb d, t1
+
+
+.function video_orc_convert_u8_f32
+.dest 4 d1 gfloat
+.source 1 s1 guint8
+.param 4 p_scale
+.param 4 p_offset
+.param 4 p_min
+.param 4 p_max
+.temp 2 t1
+.temp 4 t2
+
+convubw t1, s1
+convuwl t2, t1
+convlf t2, t2
+mulf d1, t2, p_scale
+
+
+.function video_orc_convert_u8_f32_swap
+.dest 4 d1 gfloat
+.source 1 s1 guint8
+.param 4 p_scale
+.param 4 p_offset
+.param 4 p_min
+.param 4 p_max
+.temp 2 t1
+.temp 4 t2
+
+convubw t1, s1
+convuwl t2, t1
+convlf t2, t2
+mulf t2, t2, p_scale
+swapl d1, t2
+
+
+.function video_orc_convert_u8_f32_range
+.dest 4 d1 gfloat
+.source 1 s1 guint8
+.param 4 p_scale
+.param 4 p_offset
+.param 4 p_min
+.param 4 p_max
+.temp 2 t1
+.temp 4 t2
+
+convubw t1, s1
+convuwl t2, t1
+convlf t2, t2
+mulf t2, t2, p_scale
+addf t2, t2, p_offset
+maxf t2, t2, p_min
+minf d1, t2, p_max
+
+
+.function video_orc_convert_u8_f32_range_swap
+.dest 4 d1 gfloat
+.source 1 s1 guint8
+.param 4 p_scale
+.param 4 p_offset
+.param 4 p_min
+.param 4 p_max
+.temp 2 t1
+.temp 4 t2
+
+convubw t1, s1
+convuwl t2, t1
+convlf t2, t2
+mulf t2, t2, p_scale
+addf t2, t2, p_offset
+maxf t2, t2, p_min
+minf t2, t2, p_max
+swapl d1, t2
+
+
+.function video_orc_convert_f32_u8
+.dest 1 d1 guint8
+.source 4 s1 gfloat
+.param 4 p_scale
+.param 4 p_offset
+.param 4 p_min
+.param 4 p_max
+.temp 4 t1
+.temp 4 t2
+.temp 2 t3
+
+maxf t1, s1, p_min
+minf t1, t1, p_max
+mulf t1, t1, p_scale
+convfl t2, t1
+convlw t3, t2
+convwb d1, t3
+
+
+.function video_orc_convert_f32_u8_swap
+.dest 1 d1 guint8
+.source 4 s1 gfloat
+.param 4 p_scale
+.param 4 p_offset
+.param 4 p_min
+.param 4 p_max
+.temp 4 t1
+.temp 4 t2
+.temp 2 t3
+
+swapl t1, s1
+maxf t1, t1, p_min
+minf t1, t1, p_max
+mulf t1, t1, p_scale
+convfl t2, t1
+convlw t3, t2
+convwb d1, t3
+
+
+.function video_orc_convert_f32_u8_range
+.dest 1 d1 guint8
+.source 4 s1 gfloat
+.param 4 p_scale
+.param 4 p_offset
+.param 4 p_min
+.param 4 p_max
+.temp 4 t1
+.temp 4 t2
+.temp 2 t3
+
+maxf t1, s1, p_min
+minf t1, t1, p_max
+mulf t1, t1, p_scale
+addf t1, t1, p_offset
+convfl t2, t1
+convlw t3, t2
+convwb d1, t3
+
+
+.function video_orc_convert_f32_u8_range_swap
+.dest 1 d1 guint8
+.source 4 s1 gfloat
+.param 4 p_scale
+.param 4 p_offset
+.param 4 p_min
+.param 4 p_max
+.temp 4 t1
+.temp 4 t2
+.temp 2 t3
+
+swapl t1, s1
+maxf t1, t1, p_min
+minf t1, t1, p_max
+mulf t1, t1, p_scale
+addf t1, t1, p_offset
+convfl t2, t1
+convlw t3, t2
+convwb d1, t3

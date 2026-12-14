@@ -120,6 +120,7 @@ typedef struct _DashSinkMuxer
   GstDashSinkMuxerType type;
   const gchar *element_name;
   const gchar *mimetype;
+  const gchar *audio_mimetype;
   const gchar *file_ext;
 } DashSinkMuxer;
 
@@ -153,16 +154,19 @@ static const DashSinkMuxer dash_muxer_list[] = {
         GST_DASH_SINK_MUXER_TS,
         "mpegtsmux",
         "video/mp2t",
+        "video/mp2t",
       "ts"},
   {
         GST_DASH_SINK_MUXER_MP4,
         "mp4mux",
         "video/mp4",
+        "audio/mp4",
       "mp4"},
   {
         GST_DASH_SINK_MUXER_DASHMP4,
         "dashmp4mux",
         "video/mp4",
+        "audio/mp4",
       "mp4"},
 };
 
@@ -288,7 +292,7 @@ typedef struct _GstDashSinkStream
   gint current_segment_id;
   gint next_segment_id;
   gchar *mimetype;
-  gint bitrate;
+  guint64 bytes_count;
   gchar *codec;
   GstClockTime current_running_time_start;
   GstDashSinkStreamInfo info;
@@ -575,6 +579,9 @@ gst_dash_sink_class_init (GstDashSinkClass * klass)
    * @sink: the #GstDashSink
    * @location: Location for the playlist file
    *
+   * This signal is emitted from the streaming threads, one emission at a
+   * time. A handler that blocks delays every stream.
+   *
    * Returns: #GOutputStream for writing the playlist file.
    *
    * Since: 1.20
@@ -835,10 +842,24 @@ gst_dash_sink_generate_mpd_content (GstDashSink * sink,
        * */
       gst_mpd_client_set_adaptation_set_node (sink->mpd_client,
           sink->current_period_id, stream->adaptation_set_id, NULL);
-      /* Add or set representation node with stream ids */
+      /* Add or set representation node with stream ids
+       * Calculate the bitrate for stream in bits per second
+       * */
+      GstClockTime time_diff = sink->running_time -
+          stream->current_running_time_start;
+      if (time_diff < GST_MSECOND) {
+        time_diff = GST_MSECOND;
+      }
+      gdouble diff_seconds = ((gdouble) time_diff) / GST_SECOND;
+      guint bitrate =
+          (guint) (((gdouble) stream->bytes_count * 8.0) / diff_seconds);
+      GST_DEBUG_OBJECT (sink,
+          "Stream(%p) bitrate calculation: segment duration=%.3fs stream bytes received=%"
+          G_GUINT64_FORMAT " resulting bitrate in bps=%u",
+          (void *) stream, diff_seconds, stream->bytes_count, bitrate);
       gst_mpd_client_set_representation_node (sink->mpd_client,
           sink->current_period_id, stream->adaptation_set_id,
-          stream->representation_id, "bandwidth", stream->bitrate, "mime-type",
+          stream->representation_id, "bandwidth", bitrate, "mime-type",
           stream->mimetype, "codecs", stream->codec, NULL);
       /* Set specific to stream type */
       if (stream->type == DASH_SINK_STREAM_TYPE_VIDEO) {
@@ -932,7 +953,7 @@ gst_dash_sink_send_new_segment_msg (GstDashSink * sink,
 
 static void
 gst_dash_sink_write_mpd_file (GstDashSink * sink,
-    GstDashSinkStream * current_stream)
+    GstDashSinkStream * current_stream, GstClockTime running_time)
 {
   char *mpd_content = NULL;
   gint size;
@@ -941,13 +962,17 @@ gst_dash_sink_write_mpd_file (GstDashSink * sink,
   GOutputStream *file_stream = NULL;
   gsize bytes_to_write;
 
+  /* This runs on the streaming thread of every stream. Keep the lock until
+   * the file is closed, so that two threads never replace the MPD at once. */
   GST_DASHSINK_MPD_LOCK (sink);
+  if (GST_CLOCK_TIME_IS_VALID (running_time)
+      && sink->running_time < running_time)
+    sink->running_time = running_time;
   gst_dash_sink_generate_mpd_content (sink, current_stream);
   if (!gst_mpd_client_get_xml_content (sink->mpd_client, &mpd_content, &size)) {
-    g_mutex_unlock (&sink->mpd_lock);
+    GST_DASHSINK_MPD_UNLOCK (sink);
     return;
   }
-  GST_DASHSINK_MPD_UNLOCK (sink);
 
   if (sink->mpd_root_path)
     mpd_filepath =
@@ -961,25 +986,31 @@ gst_dash_sink_write_mpd_file (GstDashSink * sink,
   g_signal_emit (sink, signals[SIGNAL_GET_PLAYLIST_STREAM], 0, mpd_filepath,
       &file_stream);
   if (!file_stream) {
+    GST_DASHSINK_MPD_UNLOCK (sink);
     GST_ELEMENT_ERROR (sink, RESOURCE, OPEN_WRITE,
-        (("Got no output stream for fragment '%s'."), mpd_filepath), (NULL));
+        (("Got no output stream for playlist '%s'."), mpd_filepath), (NULL));
+    goto done;
   }
 
   bytes_to_write = strlen (mpd_content);
-  if (!g_output_stream_write_all (file_stream, mpd_content, bytes_to_write,
-          NULL, NULL, &error)) {
-    GST_ERROR ("Failed to write mpd content: %s", error->message);
-    GST_ELEMENT_ERROR (sink, RESOURCE, OPEN_WRITE,
-        (("Failed to write playlist '%s'."), error->message), (NULL));
+  g_output_stream_write_all (file_stream, mpd_content, bytes_to_write,
+      NULL, NULL, &error);
+  g_object_unref (file_stream);
+  GST_DASHSINK_MPD_UNLOCK (sink);
+
+  if (error) {
+    GST_ELEMENT_ERROR (sink, RESOURCE, WRITE,
+        (("Failed to write playlist '%s'."), mpd_filepath),
+        ("%s", error->message));
     g_error_free (error);
     error = NULL;
   }
 
   gst_dash_sink_send_mpd_update_msg (sink, mpd_filepath);
 
+done:
   g_free (mpd_content);
   g_free (mpd_filepath);
-  g_object_unref (file_stream);
 }
 
 static void
@@ -998,25 +1029,25 @@ gst_dash_sink_handle_message (GstBin * bin, GstMessage * message)
           GST_ELEMENT (message->src));
       if (stream) {
         if (gst_structure_has_name (s, "splitmuxsink-fragment-opened")) {
+          GST_DASHSINK_MPD_LOCK (sink);
           gst_dash_sink_get_stream_metadata (sink, stream);
           gst_structure_get_clock_time (s, "running-time",
               &stream->current_running_time_start);
+          GST_DASHSINK_MPD_UNLOCK (sink);
         } else if (gst_structure_has_name (s, "splitmuxsink-fragment-closed")) {
-          GstClockTime running_time;
+          GstClockTime running_time = GST_CLOCK_TIME_NONE;
           const gchar *location = gst_structure_get_string (s, "location");
-          GstClockTime duration;
+          GstClockTime duration = GST_CLOCK_TIME_NONE;
           gst_structure_get_clock_time (s, "fragment-duration", &duration);
           gst_structure_get_clock_time (s, "running-time", &running_time);
-          if (sink->running_time < running_time)
-            sink->running_time = running_time;
-          gst_dash_sink_write_mpd_file (sink, stream);
+          gst_dash_sink_write_mpd_file (sink, stream, running_time);
           gst_dash_sink_send_new_segment_msg (sink, stream, location, duration);
         }
       }
       break;
     }
     case GST_MESSAGE_EOS:{
-      gst_dash_sink_write_mpd_file (sink, NULL);
+      gst_dash_sink_write_mpd_file (sink, NULL, GST_CLOCK_TIME_NONE);
       break;
     }
     default:
@@ -1033,10 +1064,7 @@ _dash_sink_buffers_probe (GstPad * pad, GstPadProbeInfo * probe_info,
   GstBuffer *buffer = GST_PAD_PROBE_INFO_BUFFER (probe_info);
   GstDashSinkStream *stream = (GstDashSinkStream *) user_data;
 
-  if (GST_BUFFER_DURATION (buffer))
-    stream->bitrate =
-        gst_buffer_get_size (buffer) * GST_SECOND /
-        GST_BUFFER_DURATION (buffer);
+  stream->bytes_count += gst_buffer_get_size (buffer);
 
   return GST_PAD_PROBE_OK;
 }
@@ -1075,7 +1103,10 @@ gst_dash_sink_request_new_pad (GstElement * element, GstPadTemplate * templ,
     stream->representation_id =
         gst_dash_sink_stream_get_next_name (sink->streams, stream->type);
 
-  stream->mimetype = g_strdup (dash_muxer_list[sink->muxer].mimetype);
+  if (stream->type == DASH_SINK_STREAM_TYPE_AUDIO)
+    stream->mimetype = g_strdup (dash_muxer_list[sink->muxer].audio_mimetype);
+  else
+    stream->mimetype = g_strdup (dash_muxer_list[sink->muxer].mimetype);
 
   if (!gst_dash_sink_add_splitmuxsink (sink, stream)) {
     GST_ERROR_OBJECT (sink,
@@ -1147,7 +1178,8 @@ gst_dash_sink_release_pad (GstElement * element, GstPad * pad)
   if (stream->splitmuxsink) {
     gst_element_set_locked_state (stream->splitmuxsink, TRUE);
     gst_element_set_state (stream->splitmuxsink, GST_STATE_NULL);
-    gst_bin_remove (GST_BIN (sink), stream->splitmuxsink);
+    if (GST_OBJECT_PARENT (stream->splitmuxsink) == GST_OBJECT (sink))
+      gst_bin_remove (GST_BIN (sink), stream->splitmuxsink);
     gst_object_unref (stream->splitmuxsink);
   }
 

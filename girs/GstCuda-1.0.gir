@@ -1,19 +1,82 @@
 <!-- This file was automatically generated from C sources - DO NOT EDIT!
 To affect the contents of this file, edit the original C definitions,
 and/or use gtk-doc annotations.  -->
-<repository xmlns="http://www.gtk.org/introspection/core/1.0" xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0" version="1.2">
-  <include name="CudaGst" version="1.0"/>
+<repository xmlns="http://www.gtk.org/introspection/core/1.0" xmlns:c="http://www.gtk.org/introspection/c/1.0" xmlns:doc="http://www.gtk.org/introspection/doc/1.0" xmlns:glib="http://www.gtk.org/introspection/glib/1.0" version="1.2">
   <include name="Gst" version="1.0"/>
   <include name="GstBase" version="1.0"/>
   <include name="GstGL" version="1.0"/>
   <include name="GstVideo" version="1.0"/>
   <package name="gstreamer-cuda-1.0"/>
+  <doc:format name="unknown"/>
   <namespace name="GstCuda" version="1.0" shared-library="libgstcuda-1.0.so.0" c:identifier-prefixes="Gst" c:symbol-prefixes="gst">
     <constant name="CAPS_FEATURE_MEMORY_CUDA_MEMORY" value="memory:CUDAMemory" c:type="GST_CAPS_FEATURE_MEMORY_CUDA_MEMORY" version="1.22">
       <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.h">Name of the caps feature for indicating the use of #GstCudaMemory</doc>
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.h"/>
       <type name="utf8" c:type="gchar*"/>
     </constant>
+    <function-macro name="CUDA_AGGREGATOR" c:identifier="GST_CUDA_AGGREGATOR" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <parameters>
+        <parameter name="obj">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="CUDA_AGGREGATOR_CLASS" c:identifier="GST_CUDA_AGGREGATOR_CLASS" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <parameters>
+        <parameter name="klass">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="CUDA_AGGREGATOR_CONVERT_PAD" c:identifier="GST_CUDA_AGGREGATOR_CONVERT_PAD" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <parameters>
+        <parameter name="obj">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="CUDA_AGGREGATOR_CONVERT_PAD_CLASS" c:identifier="GST_CUDA_AGGREGATOR_CONVERT_PAD_CLASS" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <parameters>
+        <parameter name="klass">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="CUDA_AGGREGATOR_CONVERT_PAD_GET_CLASS" c:identifier="GST_CUDA_AGGREGATOR_CONVERT_PAD_GET_CLASS" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <parameters>
+        <parameter name="obj">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="CUDA_AGGREGATOR_GET_CLASS" c:identifier="GST_CUDA_AGGREGATOR_GET_CLASS" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <parameters>
+        <parameter name="obj">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="CUDA_AGGREGATOR_PAD" c:identifier="GST_CUDA_AGGREGATOR_PAD" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <parameters>
+        <parameter name="obj">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="CUDA_AGGREGATOR_PAD_CLASS" c:identifier="GST_CUDA_AGGREGATOR_PAD_CLASS" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <parameters>
+        <parameter name="klass">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="CUDA_AGGREGATOR_PAD_GET_CLASS" c:identifier="GST_CUDA_AGGREGATOR_PAD_GET_CLASS" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <parameters>
+        <parameter name="obj">
+        </parameter>
+      </parameters>
+    </function-macro>
     <function-macro name="CUDA_ALLOCATOR" c:identifier="GST_CUDA_ALLOCATOR" introspectable="0">
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.h"/>
       <parameters>
@@ -107,6 +170,27 @@ and/or use gtk-doc annotations.  -->
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.h"/>
       <type name="utf8" c:type="gchar*"/>
     </constant>
+    <function-macro name="CUDA_CONVERTER" c:identifier="GST_CUDA_CONVERTER" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.h"/>
+      <parameters>
+        <parameter name="obj">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="CUDA_CONVERTER_CLASS" c:identifier="GST_CUDA_CONVERTER_CLASS" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.h"/>
+      <parameters>
+        <parameter name="klass">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="CUDA_CONVERTER_GET_CLASS" c:identifier="GST_CUDA_CONVERTER_GET_CLASS" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.h"/>
+      <parameters>
+        <parameter name="obj">
+        </parameter>
+      </parameters>
+    </function-macro>
     <function-macro name="CUDA_MEMORY_CAST" c:identifier="GST_CUDA_MEMORY_CAST" version="1.22" introspectable="0">
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.h"/>
       <parameters>
@@ -154,6 +238,182 @@ and/or use gtk-doc annotations.  -->
         </parameter>
       </parameters>
     </function-macro>
+    <class name="CudaAggregator" c:symbol-prefix="cuda_aggregator" c:type="GstCudaAggregator" version="1.30" parent="GstVideo.VideoAggregator" abstract="1" glib:type-name="GstCudaAggregator" glib:get-type="gst_cuda_aggregator_get_type" glib:type-struct="CudaAggregatorClass">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <virtual-method name="aggregate_cuda_frames" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h">The subclass performs operations on aggregated video frames.
+#GstCudaAggregator performs synchronization before this call,
+if a prepared frame is associated with different #GstCudaStream.
+
+#GstCudaAggregator does not perform synchronization after this call.
+Therefore, the subclass is responsible for any required synchronization
+(e.g., by calling cuStreamSynchronize or setting the NEED_SYNC flag
+on #GstCudaMemory).</doc>
+        <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+        <return-value transfer-ownership="none">
+          <type name="Gst.FlowReturn" c:type="GstFlowReturn"/>
+        </return-value>
+        <parameters>
+          <instance-parameter name="aggregator" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h">a #GstCudaAggregator</doc>
+            <type name="CudaAggregator" c:type="GstCudaAggregator*"/>
+          </instance-parameter>
+          <parameter name="stream" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h">a #GstCudaStream that subclass can submit commands on</doc>
+            <type name="CudaStream" c:type="GstCudaStream*"/>
+          </parameter>
+          <parameter name="outbuffer" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h">output buffer that subclass can update</doc>
+            <type name="Gst.Buffer" c:type="GstBuffer*"/>
+          </parameter>
+        </parameters>
+      </virtual-method>
+      <property name="cuda-device-id" writable="1" transfer-ownership="none" default-value="-1">
+        <type name="gint" c:type="gint"/>
+      </property>
+      <field name="parent">
+        <type name="GstVideo.VideoAggregator" c:type="GstVideoAggregator"/>
+      </field>
+      <field name="context">
+        <type name="CudaContext" c:type="GstCudaContext*"/>
+      </field>
+      <field name="priv" readable="0" private="1">
+        <type name="CudaAggregatorPrivate" c:type="GstCudaAggregatorPrivate*"/>
+      </field>
+      <field name="_gst_reserved" readable="0" private="1">
+        <array zero-terminated="0" fixed-size="4">
+          <type name="gpointer" c:type="gpointer"/>
+        </array>
+      </field>
+    </class>
+    <record name="CudaAggregatorClass" c:type="GstCudaAggregatorClass" glib:is-gtype-struct-for="CudaAggregator" version="1.30">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <field name="parent_class">
+        <type name="GstVideo.VideoAggregatorClass" c:type="GstVideoAggregatorClass"/>
+      </field>
+      <field name="aggregate_cuda_frames">
+        <callback name="aggregate_cuda_frames">
+          <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+          <return-value transfer-ownership="none">
+            <type name="Gst.FlowReturn" c:type="GstFlowReturn"/>
+          </return-value>
+          <parameters>
+            <parameter name="aggregator" transfer-ownership="none">
+              <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h">a #GstCudaAggregator</doc>
+              <type name="CudaAggregator" c:type="GstCudaAggregator*"/>
+            </parameter>
+            <parameter name="stream" transfer-ownership="none">
+              <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h">a #GstCudaStream that subclass can submit commands on</doc>
+              <type name="CudaStream" c:type="GstCudaStream*"/>
+            </parameter>
+            <parameter name="outbuffer" transfer-ownership="none">
+              <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h">output buffer that subclass can update</doc>
+              <type name="Gst.Buffer" c:type="GstBuffer*"/>
+            </parameter>
+          </parameters>
+        </callback>
+      </field>
+      <field name="_gst_reserved" readable="0" private="1">
+        <array zero-terminated="0" fixed-size="20">
+          <type name="gpointer" c:type="gpointer"/>
+        </array>
+      </field>
+    </record>
+    <class name="CudaAggregatorConvertPad" c:symbol-prefix="cuda_aggregator_convert_pad" c:type="GstCudaAggregatorConvertPad" version="1.30" parent="CudaAggregatorPad" glib:type-name="GstCudaAggregatorConvertPad" glib:get-type="gst_cuda_aggregator_convert_pad_get_type" glib:type-struct="CudaAggregatorConvertPadClass">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <virtual-method name="create_conversion_info">
+        <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+        <return-value transfer-ownership="none">
+          <type name="none" c:type="void"/>
+        </return-value>
+        <parameters>
+          <instance-parameter name="pad" transfer-ownership="none">
+            <type name="CudaAggregatorConvertPad" c:type="GstCudaAggregatorConvertPad*"/>
+          </instance-parameter>
+          <parameter name="agg" transfer-ownership="none">
+            <type name="CudaAggregator" c:type="GstCudaAggregator*"/>
+          </parameter>
+          <parameter name="conversion_info" transfer-ownership="none">
+            <type name="GstVideo.VideoInfo" c:type="GstVideoInfo*"/>
+          </parameter>
+        </parameters>
+      </virtual-method>
+      <field name="parent">
+        <type name="CudaAggregatorPad" c:type="GstCudaAggregatorPad"/>
+      </field>
+      <field name="priv" readable="0" private="1">
+        <type name="CudaAggregatorConvertPadPrivate" c:type="GstCudaAggregatorConvertPadPrivate*"/>
+      </field>
+      <field name="_gst_reserved" readable="0" private="1">
+        <array zero-terminated="0" fixed-size="4">
+          <type name="gpointer" c:type="gpointer"/>
+        </array>
+      </field>
+    </class>
+    <record name="CudaAggregatorConvertPadClass" c:type="GstCudaAggregatorConvertPadClass" glib:is-gtype-struct-for="CudaAggregatorConvertPad" version="1.30">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <field name="parent_class">
+        <type name="CudaAggregatorPadClass" c:type="GstCudaAggregatorPadClass"/>
+      </field>
+      <field name="create_conversion_info">
+        <callback name="create_conversion_info">
+          <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+          <return-value transfer-ownership="none">
+            <type name="none" c:type="void"/>
+          </return-value>
+          <parameters>
+            <parameter name="pad" transfer-ownership="none">
+              <type name="CudaAggregatorConvertPad" c:type="GstCudaAggregatorConvertPad*"/>
+            </parameter>
+            <parameter name="agg" transfer-ownership="none">
+              <type name="CudaAggregator" c:type="GstCudaAggregator*"/>
+            </parameter>
+            <parameter name="conversion_info" transfer-ownership="none">
+              <type name="GstVideo.VideoInfo" c:type="GstVideoInfo*"/>
+            </parameter>
+          </parameters>
+        </callback>
+      </field>
+      <field name="_gst_reserved" readable="0" private="1">
+        <array zero-terminated="0" fixed-size="20">
+          <type name="gpointer" c:type="gpointer"/>
+        </array>
+      </field>
+    </record>
+    <record name="CudaAggregatorConvertPadPrivate" c:type="GstCudaAggregatorConvertPadPrivate" disguised="1" opaque="1">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcuda_fwd.h"/>
+    </record>
+    <class name="CudaAggregatorPad" c:symbol-prefix="cuda_aggregator_pad" c:type="GstCudaAggregatorPad" version="1.30" parent="GstVideo.VideoAggregatorPad" glib:type-name="GstCudaAggregatorPad" glib:get-type="gst_cuda_aggregator_pad_get_type" glib:type-struct="CudaAggregatorPadClass">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <field name="parent">
+        <type name="GstVideo.VideoAggregatorPad" c:type="GstVideoAggregatorPad"/>
+      </field>
+      <field name="priv" readable="0" private="1">
+        <type name="CudaAggregatorPadPrivate" c:type="GstCudaAggregatorPadPrivate*"/>
+      </field>
+      <field name="_gst_reserved" readable="0" private="1">
+        <array zero-terminated="0" fixed-size="4">
+          <type name="gpointer" c:type="gpointer"/>
+        </array>
+      </field>
+    </class>
+    <record name="CudaAggregatorPadClass" c:type="GstCudaAggregatorPadClass" glib:is-gtype-struct-for="CudaAggregatorPad" version="1.30">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <field name="parent_class">
+        <type name="GstVideo.VideoAggregatorPadClass" c:type="GstVideoAggregatorPadClass"/>
+      </field>
+      <field name="_gst_reserved" readable="0" private="1">
+        <array zero-terminated="0" fixed-size="20">
+          <type name="gpointer" c:type="gpointer"/>
+        </array>
+      </field>
+    </record>
+    <record name="CudaAggregatorPadPrivate" c:type="GstCudaAggregatorPadPrivate" disguised="1" opaque="1">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcuda_fwd.h"/>
+    </record>
+    <record name="CudaAggregatorPrivate" c:type="GstCudaAggregatorPrivate" disguised="1" opaque="1">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcuda_fwd.h"/>
+    </record>
     <class name="CudaAllocator" c:symbol-prefix="cuda_allocator" c:type="GstCudaAllocator" version="1.22" parent="Gst.Allocator" glib:type-name="GstCudaAllocator" glib:get-type="gst_cuda_allocator_get_type" glib:type-struct="CudaAllocatorClass">
       <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.h">A #GstAllocator subclass for cuda memory</doc>
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.h"/>
@@ -264,7 +524,7 @@ will not free it.</doc>
           </parameter>
           <parameter name="dev_ptr" transfer-ownership="none">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.cpp">a CUdeviceptr CUDA device memory</doc>
-            <type name="CudaGst.deviceptr" c:type="CUdeviceptr"/>
+            <type name="guintptr" c:type="CUdeviceptr"/>
           </parameter>
           <parameter name="user_data" transfer-ownership="none" nullable="1" allow-none="1">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.cpp">user data</doc>
@@ -325,13 +585,13 @@ This method is conceptually identical to gst_buffer_pool_set_active method.</doc
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.cpp">a #GstVideoInfo</doc>
             <type name="GstVideo.VideoInfo" c:type="const GstVideoInfo*"/>
           </parameter>
-          <parameter name="prop" transfer-ownership="none">
+          <parameter name="prop" transfer-ownership="none" nullable="1" allow-none="1">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.cpp">allocation property</doc>
-            <type name="CudaGst.memAllocationProp" c:type="const CUmemAllocationProp*"/>
+            <type name="gpointer" c:type="const CUmemAllocationProp*"/>
           </parameter>
           <parameter name="granularity_flags" transfer-ownership="none">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.cpp">allocation flags</doc>
-            <type name="CudaGst.memAllocationGranularity_flags" c:type="CUmemAllocationGranularity_flags"/>
+            <type name="gint" c:type="CUmemAllocationGranularity_flags"/>
           </parameter>
         </parameters>
       </method>
@@ -378,7 +638,7 @@ This method is conceptually identical to gst_buffer_pool_set_active method.</doc
       </field>
     </record>
     <record name="CudaAllocatorPrivate" c:type="GstCudaAllocatorPrivate" disguised="1" opaque="1">
-      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.h"/>
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcuda_fwd.h"/>
     </record>
     <class name="CudaBufferPool" c:symbol-prefix="cuda_buffer_pool" c:type="GstCudaBufferPool" version="1.22" parent="Gst.BufferPool" glib:type-name="GstCudaBufferPool" glib:get-type="gst_cuda_buffer_pool_get_type" glib:type-struct="CudaBufferPoolClass">
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudabufferpool.h"/>
@@ -412,7 +672,7 @@ This method is conceptually identical to gst_buffer_pool_set_active method.</doc
       </field>
     </record>
     <record name="CudaBufferPoolPrivate" c:type="GstCudaBufferPoolPrivate" disguised="1" opaque="1">
-      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudabufferpool.h"/>
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcuda_fwd.h"/>
     </record>
     <class name="CudaContext" c:symbol-prefix="cuda_context" c:type="GstCudaContext" version="1.22" parent="Gst.Object" glib:type-name="GstCudaContext" glib:get-type="gst_cuda_context_get_type" glib:type-struct="CudaContextClass">
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.h"/>
@@ -431,6 +691,24 @@ failure</doc>
           </parameter>
         </parameters>
       </constructor>
+      <constructor name="new_with_flags" c:identifier="gst_cuda_context_new_with_flags" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.cpp">Creates a #GstCudaContext for @device_id with the given @flags.</doc>
+        <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.h"/>
+        <return-value transfer-ownership="full" nullable="1">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.cpp">a new #GstCudaContext or %NULL on failure</doc>
+          <type name="CudaContext" c:type="GstCudaContext*"/>
+        </return-value>
+        <parameters>
+          <parameter name="device_id" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.cpp">device-id for creating #GstCudaContext</doc>
+            <type name="guint" c:type="guint"/>
+          </parameter>
+          <parameter name="flags" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.cpp">CUDA context creation flags passed to CuCtxCreate</doc>
+            <type name="guint" c:type="guint"/>
+          </parameter>
+        </parameters>
+      </constructor>
       <constructor name="new_wrapped" c:identifier="gst_cuda_context_new_wrapped" version="1.22">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.cpp">Note: The caller is responsible for ensuring that the CUcontext and CUdevice
 represented by @handle and @device stay alive while the returned
@@ -441,30 +719,46 @@ represented by @handle and @device stay alive while the returned
           <type name="CudaContext" c:type="GstCudaContext*"/>
         </return-value>
         <parameters>
-          <parameter name="handler" transfer-ownership="none">
+          <parameter name="handler" transfer-ownership="none" nullable="1" allow-none="1">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.cpp">A
 [CUcontext](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__TYPES.html#group__CUDA__TYPES_1gf9f5bd81658f866613785b3a0bb7d7d9)
 to wrap</doc>
-            <type name="CudaGst.context" c:type="CUcontext"/>
+            <type name="gpointer" c:type="CUcontext"/>
           </parameter>
           <parameter name="device" transfer-ownership="none">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.cpp">A
 [CUDevice](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__TYPES.html#group__CUDA__TYPES_1gf9f5bd81658f866613785b3a0bb7d7d9)
 to wrap</doc>
-            <type name="CudaGst.device" c:type="CUdevice"/>
+            <type name="gint" c:type="CUdevice"/>
           </parameter>
         </parameters>
       </constructor>
+      <function name="find_dxgi_adapter_luid" c:identifier="gst_cuda_context_find_dxgi_adapter_luid" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.cpp">Finds the DXGI adapter LUID corresponding to the given CUDA device.
+This is useful for matching CUDA devices with Direct3D adapters on Windows.</doc>
+        <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.h"/>
+        <return-value transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.cpp">The DXGI adapter LUID or 0 if not found or on non-Windows platforms</doc>
+          <type name="gint64" c:type="gint64"/>
+        </return-value>
+        <parameters>
+          <parameter name="cuda_device" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.cpp">a CUDA device index</doc>
+            <type name="gint" c:type="CUdevice"/>
+          </parameter>
+        </parameters>
+      </function>
       <function name="pop" c:identifier="gst_cuda_context_pop" version="1.22">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.cpp">Pops the current CUDA context from CPU thread</doc>
         <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.h"/>
         <return-value transfer-ownership="none">
-          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.cpp">%TRUE if @ctx was pushed without error.</doc>
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.cpp">%TRUE if the current context was popped without error.</doc>
           <type name="gboolean" c:type="gboolean"/>
         </return-value>
         <parameters>
-          <parameter name="cuda_ctx" transfer-ownership="none">
-            <type name="CudaGst.context" c:type="CUcontext*"/>
+          <parameter name="cuda_ctx" direction="out" caller-allocates="0" transfer-ownership="none" nullable="1" optional="1" allow-none="1">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.cpp">the popped CUDA context</doc>
+            <type name="gpointer" c:type="CUcontext*"/>
           </parameter>
         </parameters>
       </function>
@@ -570,7 +864,142 @@ so all CUDA functions that operate on the current context are affected.</doc>
       </field>
     </record>
     <record name="CudaContextPrivate" c:type="GstCudaContextPrivate" disguised="1" opaque="1">
-      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.h"/>
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcuda_fwd.h"/>
+    </record>
+    <class name="CudaConverter" c:symbol-prefix="cuda_converter" c:type="GstCudaConverter" version="1.30" parent="Gst.Object" glib:type-name="GstCudaConverter" glib:get-type="gst_cuda_converter_get_type" glib:type-struct="CudaConverterClass">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.h"/>
+      <constructor name="new" c:identifier="gst_cuda_converter_new" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.cpp">Creates a new converter instance</doc>
+        <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.h"/>
+        <return-value transfer-ownership="full" nullable="1">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.cpp">a new #GstCudaConverter instance
+or %NULL if conversion is not supported</doc>
+          <type name="CudaConverter" c:type="GstCudaConverter*"/>
+        </return-value>
+        <parameters>
+          <parameter name="context" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.cpp">a #GstCudaContext</doc>
+            <type name="CudaContext" c:type="GstCudaContext*"/>
+          </parameter>
+          <parameter name="in_info" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.cpp">a #GstVideoInfo</doc>
+            <type name="GstVideo.VideoInfo" c:type="const GstVideoInfo*"/>
+          </parameter>
+          <parameter name="out_info" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.cpp">a #GstVideoInfo</doc>
+            <type name="GstVideo.VideoInfo" c:type="const GstVideoInfo*"/>
+          </parameter>
+          <parameter name="config" transfer-ownership="full" nullable="1" allow-none="1">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.cpp">a #GstStructure with configuration options</doc>
+            <type name="Gst.Structure" c:type="GstStructure*"/>
+          </parameter>
+        </parameters>
+      </constructor>
+      <method name="convert_frame" c:identifier="gst_cuda_converter_convert_frame" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.cpp">Performs conversion operation</doc>
+        <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.h"/>
+        <return-value transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.cpp">%TRUE if successful</doc>
+          <type name="gboolean" c:type="gboolean"/>
+        </return-value>
+        <parameters>
+          <instance-parameter name="converter" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.cpp">a #GstCudaConverter</doc>
+            <type name="CudaConverter" c:type="GstCudaConverter*"/>
+          </instance-parameter>
+          <parameter name="stream" transfer-ownership="none" nullable="1" allow-none="1">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.cpp">a #GstCudaStream</doc>
+            <type name="CudaStream" c:type="GstCudaStream*"/>
+          </parameter>
+          <parameter name="src_frame" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.cpp">a #GstVideoFrame</doc>
+            <type name="GstVideo.VideoFrame" c:type="GstVideoFrame*"/>
+          </parameter>
+          <parameter name="dst_frame" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.cpp">a #GstVideoFrame</doc>
+            <type name="GstVideo.VideoFrame" c:type="GstVideoFrame*"/>
+          </parameter>
+        </parameters>
+      </method>
+      <property name="alpha" writable="1" transfer-ownership="none" default-value="1.000000">
+        <type name="gdouble" c:type="gdouble"/>
+      </property>
+      <property name="blend" writable="1" transfer-ownership="none" default-value="FALSE">
+        <type name="gboolean" c:type="gboolean"/>
+      </property>
+      <property name="dest-height" writable="1" transfer-ownership="none" default-value="0">
+        <type name="gint" c:type="gint"/>
+      </property>
+      <property name="dest-width" writable="1" transfer-ownership="none" default-value="0">
+        <type name="gint" c:type="gint"/>
+      </property>
+      <property name="dest-x" writable="1" transfer-ownership="none" default-value="0">
+        <type name="gint" c:type="gint"/>
+      </property>
+      <property name="dest-y" writable="1" transfer-ownership="none" default-value="0">
+        <type name="gint" c:type="gint"/>
+      </property>
+      <property name="fill-border" writable="1" transfer-ownership="none" default-value="FALSE">
+        <type name="gboolean" c:type="gboolean"/>
+      </property>
+      <property name="src-alpha-mode" writable="1" transfer-ownership="none" default-value="GST_CUDA_CONVERTER_ALPHA_MODE_UNSPECIFIED">
+        <type name="CudaConverterAlphaMode"/>
+      </property>
+      <property name="src-height" writable="1" transfer-ownership="none" default-value="0">
+        <type name="gint" c:type="gint"/>
+      </property>
+      <property name="src-width" writable="1" transfer-ownership="none" default-value="0">
+        <type name="gint" c:type="gint"/>
+      </property>
+      <property name="src-x" writable="1" transfer-ownership="none" default-value="0">
+        <type name="gint" c:type="gint"/>
+      </property>
+      <property name="src-y" writable="1" transfer-ownership="none" default-value="0">
+        <type name="gint" c:type="gint"/>
+      </property>
+      <property name="video-direction" writable="1" transfer-ownership="none" default-value="GST_VIDEO_ORIENTATION_IDENTITY">
+        <type name="GstVideo.VideoOrientationMethod"/>
+      </property>
+      <field name="parent">
+        <type name="Gst.Object" c:type="GstObject"/>
+      </field>
+      <field name="context">
+        <type name="CudaContext" c:type="GstCudaContext*"/>
+      </field>
+      <field name="priv" readable="0" private="1">
+        <type name="CudaConverterPrivate" c:type="GstCudaConverterPrivate*"/>
+      </field>
+      <field name="_gst_reserved" readable="0" private="1">
+        <array zero-terminated="0" fixed-size="4">
+          <type name="gpointer" c:type="gpointer"/>
+        </array>
+      </field>
+    </class>
+    <enumeration name="CudaConverterAlphaMode" version="1.30" glib:type-name="GstCudaConverterAlphaMode" glib:get-type="gst_cuda_converter_alpha_mode_get_type" c:type="GstCudaConverterAlphaMode">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.h">Alpha mode.</doc>
+      <member name="unspecified" value="0" c:identifier="GST_CUDA_CONVERTER_ALPHA_MODE_UNSPECIFIED" glib:nick="unspecified" glib:name="GST_CUDA_CONVERTER_ALPHA_MODE_UNSPECIFIED">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.h">Unspecified alpha mode</doc>
+      </member>
+      <member name="premultiplied" value="1" c:identifier="GST_CUDA_CONVERTER_ALPHA_MODE_PREMULTIPLIED" glib:nick="premultiplied" glib:name="GST_CUDA_CONVERTER_ALPHA_MODE_PREMULTIPLIED">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.h">Premultiplied alpha</doc>
+      </member>
+      <member name="straight" value="2" c:identifier="GST_CUDA_CONVERTER_ALPHA_MODE_STRAIGHT" glib:nick="straight" glib:name="GST_CUDA_CONVERTER_ALPHA_MODE_STRAIGHT">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.h">Straight alpha</doc>
+      </member>
+    </enumeration>
+    <record name="CudaConverterClass" c:type="GstCudaConverterClass" glib:is-gtype-struct-for="CudaConverter" version="1.30">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.h"/>
+      <field name="parent_class">
+        <type name="Gst.ObjectClass" c:type="GstObjectClass"/>
+      </field>
+      <field name="_gst_reserved" readable="0" private="1">
+        <array zero-terminated="0" fixed-size="4">
+          <type name="gpointer" c:type="gpointer"/>
+        </array>
+      </field>
+    </record>
+    <record name="CudaConverterPrivate" c:type="GstCudaConverterPrivate" disguised="1" opaque="1">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcuda_fwd.h"/>
     </record>
     <record name="CudaGraphicsResource" c:type="GstCudaGraphicsResource" version="1.22">
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.h"/>
@@ -584,10 +1013,12 @@ so all CUDA functions that operate on the current context are affected.</doc>
         <type name="CudaGraphicsResourceType" c:type="GstCudaGraphicsResourceType"/>
       </field>
       <field name="resource" writable="1">
-        <type name="CudaGst.graphicsResource" c:type="CUgraphicsResource"/>
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.h">a CUgraphicsResource handle</doc>
+        <type name="gpointer"/>
       </field>
       <field name="flags" writable="1">
-        <type name="CudaGst.graphicsRegisterFlags" c:type="CUgraphicsRegisterFlags"/>
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.h">CUgraphicsRegisterFlags used to register the resource</doc>
+        <type name="gint"/>
       </field>
       <field name="registered" writable="1">
         <type name="gboolean" c:type="gboolean"/>
@@ -612,27 +1043,27 @@ so all CUDA functions that operate on the current context are affected.</doc>
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">Map previously registered resource with map flags</doc>
         <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.h"/>
         <return-value transfer-ownership="none" nullable="1">
-          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">the `CUgraphicsResource` if successful or %NULL when failed</doc>
-          <type name="CudaGst.graphicsResource" c:type="CUgraphicsResource"/>
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">the `CUgraphicsResource`
+if successful or %NULL when failed</doc>
+          <type name="gpointer" c:type="CUgraphicsResource"/>
         </return-value>
         <parameters>
           <instance-parameter name="resource" transfer-ownership="none">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">a #GstCudaGraphicsResource</doc>
             <type name="CudaGraphicsResource" c:type="GstCudaGraphicsResource*"/>
           </instance-parameter>
-          <parameter name="stream" transfer-ownership="none">
+          <parameter name="stream" transfer-ownership="none" nullable="1" allow-none="1">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">a CUstream</doc>
-            <type name="CudaGst.stream" c:type="CUstream"/>
+            <type name="gpointer" c:type="CUstream"/>
           </parameter>
           <parameter name="flags" transfer-ownership="none">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">a CUgraphicsMapResourceFlags</doc>
-            <type name="CudaGst.graphicsMapResourceFlags" c:type="CUgraphicsMapResourceFlags"/>
+            <type name="gint" c:type="CUgraphicsMapResourceFlags"/>
           </parameter>
         </parameters>
       </method>
       <method name="register_gl_buffer" c:identifier="gst_cuda_graphics_resource_register_gl_buffer" version="1.22" introspectable="0">
-        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">@resource a #GstCudaGraphicsResource
-Register the @buffer for access by CUDA.
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">Register the @buffer for access by CUDA.
 Must be called from the gl context thread with current cuda context was
 pushed on the current thread</doc>
         <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.h"/>
@@ -642,6 +1073,7 @@ pushed on the current thread</doc>
         </return-value>
         <parameters>
           <instance-parameter name="resource" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">a #GstCudaGraphicsResource</doc>
             <type name="CudaGraphicsResource" c:type="GstCudaGraphicsResource*"/>
           </instance-parameter>
           <parameter name="buffer" transfer-ownership="none">
@@ -650,7 +1082,7 @@ pushed on the current thread</doc>
           </parameter>
           <parameter name="flags" transfer-ownership="none">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">a `CUgraphicsRegisterFlags`</doc>
-            <type name="CudaGst.graphicsRegisterFlags" c:type="CUgraphicsRegisterFlags"/>
+            <type name="gint" c:type="CUgraphicsRegisterFlags"/>
           </parameter>
         </parameters>
       </method>
@@ -665,9 +1097,9 @@ pushed on the current thread</doc>
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">a #GstCudaGraphicsResource</doc>
             <type name="CudaGraphicsResource" c:type="GstCudaGraphicsResource*"/>
           </instance-parameter>
-          <parameter name="stream" transfer-ownership="none">
+          <parameter name="stream" transfer-ownership="none" nullable="1" allow-none="1">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">a `CUstream`</doc>
-            <type name="CudaGst.stream" c:type="CUstream"/>
+            <type name="gpointer" c:type="CUstream"/>
           </parameter>
         </parameters>
       </method>
@@ -812,11 +1244,11 @@ CUDA stream is in use</doc>
           </parameter>
           <parameter name="filter_mode" transfer-ownership="none">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.cpp">filter mode</doc>
-            <type name="CudaGst.filter_mode" c:type="CUfilter_mode"/>
+            <type name="gint" c:type="CUfilter_mode"/>
           </parameter>
           <parameter name="texture" direction="out" caller-allocates="0" transfer-ownership="none">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.cpp">a pointer to CUtexObject object</doc>
-            <type name="CudaGst.texObject" c:type="CUtexObject*"/>
+            <type name="guint64" c:type="CUtexObject*"/>
           </parameter>
         </parameters>
       </method>
@@ -961,16 +1393,16 @@ failure</doc>
           </parameter>
           <parameter name="props" transfer-ownership="none" nullable="1" allow-none="1">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemorypool.cpp">a CUmemPoolProps</doc>
-            <type name="CudaGst.memPoolProps" c:type="const CUmemPoolProps*"/>
+            <type name="gpointer" c:type="const CUmemPoolProps*"/>
           </parameter>
         </parameters>
       </constructor>
       <method name="get_handle" c:identifier="gst_cuda_memory_pool_get_handle" version="1.26">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemorypool.cpp">Get CUDA memory pool handle</doc>
         <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemorypool.h"/>
-        <return-value transfer-ownership="none">
+        <return-value transfer-ownership="none" nullable="1">
           <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemorypool.cpp">a CUmemoryPool handle</doc>
-          <type name="CudaGst.memoryPool" c:type="CUmemoryPool"/>
+          <type name="gpointer" c:type="CUmemoryPool"/>
         </return-value>
         <parameters>
           <instance-parameter name="pool" transfer-ownership="none">
@@ -1008,10 +1440,10 @@ failure</doc>
       </method>
     </record>
     <record name="CudaMemoryPoolPrivate" c:type="GstCudaMemoryPoolPrivate" disguised="1" opaque="1">
-      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemorypool.h"/>
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcuda_fwd.h"/>
     </record>
     <record name="CudaMemoryPrivate" c:type="GstCudaMemoryPrivate" disguised="1" opaque="1">
-      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.h"/>
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcuda_fwd.h"/>
     </record>
     <bitfield name="CudaMemoryTransfer" c:type="GstCudaMemoryTransfer">
       <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.h">CUDA memory transfer flags</doc>
@@ -1071,11 +1503,13 @@ failure</doc>
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.cpp">a #GstVideoInfo</doc>
             <type name="GstVideo.VideoInfo" c:type="const GstVideoInfo*"/>
           </parameter>
-          <parameter name="prop" transfer-ownership="none">
-            <type name="CudaGst.memAllocationProp" c:type="const CUmemAllocationProp*"/>
+          <parameter name="prop" transfer-ownership="none" nullable="1" allow-none="1">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.cpp">allocation property</doc>
+            <type name="gpointer" c:type="const CUmemAllocationProp*"/>
           </parameter>
           <parameter name="granularity_flags" transfer-ownership="none">
-            <type name="CudaGst.memAllocationGranularity_flags" c:type="CUmemAllocationGranularity_flags"/>
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.cpp">allocation flags</doc>
+            <type name="gint" c:type="CUmemAllocationGranularity_flags"/>
           </parameter>
         </parameters>
       </constructor>
@@ -1158,7 +1592,7 @@ inactive.</doc>
       </field>
     </record>
     <record name="CudaPoolAllocatorPrivate" c:type="GstCudaPoolAllocatorPrivate" disguised="1" opaque="1">
-      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.h"/>
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcuda_fwd.h"/>
     </record>
     <enumeration name="CudaQuarkId" version="1.22" c:type="GstCudaQuarkId">
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.h"/>
@@ -1196,9 +1630,10 @@ failure</doc>
       <method name="get_handle" c:identifier="gst_cuda_stream_get_handle" version="1.24">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudastream.cpp">Get CUDA stream handle</doc>
         <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudastream.h"/>
-        <return-value transfer-ownership="none">
-          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudastream.cpp">a `CUstream` handle of @stream or %NULL if @stream is %NULL</doc>
-          <type name="CudaGst.stream" c:type="CUstream"/>
+        <return-value transfer-ownership="none" nullable="1">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudastream.cpp">a `CUstream` handle of
+@stream or %NULL if @stream is %NULL</doc>
+          <type name="gpointer" c:type="CUstream"/>
         </return-value>
         <parameters>
           <instance-parameter name="stream" transfer-ownership="none" nullable="1" allow-none="1">
@@ -1236,8 +1671,50 @@ failure</doc>
       </method>
     </record>
     <record name="CudaStreamPrivate" c:type="GstCudaStreamPrivate" disguised="1" opaque="1">
-      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudastream.h"/>
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcuda_fwd.h"/>
     </record>
+    <function-macro name="IS_CUDA_AGGREGATOR" c:identifier="GST_IS_CUDA_AGGREGATOR" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <parameters>
+        <parameter name="obj">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="IS_CUDA_AGGREGATOR_CLASS" c:identifier="GST_IS_CUDA_AGGREGATOR_CLASS" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <parameters>
+        <parameter name="klass">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="IS_CUDA_AGGREGATOR_CONVERT_PAD" c:identifier="GST_IS_CUDA_AGGREGATOR_CONVERT_PAD" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <parameters>
+        <parameter name="obj">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="IS_CUDA_AGGREGATOR_CONVERT_PAD_CLASS" c:identifier="GST_IS_CUDA_AGGREGATOR_CONVERT_PAD_CLASS" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <parameters>
+        <parameter name="klass">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="IS_CUDA_AGGREGATOR_PAD" c:identifier="GST_IS_CUDA_AGGREGATOR_PAD" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <parameters>
+        <parameter name="obj">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="IS_CUDA_AGGREGATOR_PAD_CLASS" c:identifier="GST_IS_CUDA_AGGREGATOR_PAD_CLASS" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaaggregator.h"/>
+      <parameters>
+        <parameter name="klass">
+        </parameter>
+      </parameters>
+    </function-macro>
     <function-macro name="IS_CUDA_ALLOCATOR" c:identifier="GST_IS_CUDA_ALLOCATOR" introspectable="0">
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.h"/>
       <parameters>
@@ -1275,6 +1752,20 @@ failure</doc>
     </function-macro>
     <function-macro name="IS_CUDA_CONTEXT_CLASS" c:identifier="GST_IS_CUDA_CONTEXT_CLASS" introspectable="0">
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudacontext.h"/>
+      <parameters>
+        <parameter name="klass">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="IS_CUDA_CONVERTER" c:identifier="GST_IS_CUDA_CONVERTER" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.h"/>
+      <parameters>
+        <parameter name="obj">
+        </parameter>
+      </parameters>
+    </function-macro>
+    <function-macro name="IS_CUDA_CONVERTER_CLASS" c:identifier="GST_IS_CUDA_CONVERTER_CLASS" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudaconverter.h"/>
       <parameters>
         <parameter name="klass">
         </parameter>
@@ -1495,6 +1986,36 @@ necessary for #GstCudaContext.</doc>
         <parameter name="cuda_ctx" direction="inout" caller-allocates="0" transfer-ownership="full">
           <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">the resulting #GstCudaContext</doc>
           <type name="CudaContext" c:type="GstCudaContext**"/>
+        </parameter>
+      </parameters>
+    </function>
+    <function name="cuda_fill_video_frame" c:identifier="gst_cuda_fill_video_frame" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">Performs an operation similar to ID3D11DeviceContext::ClearRenderTargetView.
+For non-RGBA formats, the RGBA components of @color_rgba are interpreted
+as YUVA values.</doc>
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.h"/>
+      <return-value transfer-ownership="none">
+        <type name="gboolean" c:type="gboolean"/>
+      </return-value>
+      <parameters>
+        <parameter name="context" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">a #GstCudaContext</doc>
+          <type name="CudaContext" c:type="GstCudaContext*"/>
+        </parameter>
+        <parameter name="stream" transfer-ownership="none" nullable="1" allow-none="1">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">a #GstCudaStream</doc>
+          <type name="CudaStream" c:type="GstCudaStream*"/>
+        </parameter>
+        <parameter name="frame" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">a #GstVideoFrame to fill</doc>
+          <type name="GstVideo.VideoFrame" c:type="GstVideoFrame*"/>
+        </parameter>
+        <parameter name="color_rgba" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudautils.cpp">normalized RGBA color components
+in the range [0.0, 1.0] to fill @frame with</doc>
+          <array zero-terminated="0" c:type="const gfloat*" fixed-size="4">
+            <type name="gfloat" c:type="gfloat"/>
+          </array>
         </parameter>
       </parameters>
     </function>

@@ -373,6 +373,8 @@ _gst_vk_debug_utils_callback (VkDebugUtilsMessageSeverityFlagBitsEXT severity,
   switch (data->messageIdNumber) {
     case 0x24b5c69f:           /* VkPhysicalDeviceVulkan12Properties::maxUpdateAfterBindDescriptorsInAllPools
                                    = 32 */
+    case 0x86fe6721:           /* Setting-Limit-Adjusted: validation layer adjusting
+                                   maxUpdateAfterBindDescriptorsInAllPools */
       return VK_FALSE;
     default:
       break;
@@ -857,6 +859,18 @@ gst_vulkan_instance_fill_info_unlocked (GstVulkanInstance * instance,
           VK_KHR_SURFACE_EXTENSION_NAME);
       gst_vulkan_instance_enable_extension_unlocked (instance, winsys_ext_name);
     }
+#if defined(VK_KHR_get_physical_device_properties2)
+    /* Required by the VK_KHR_sampler_ycbcr_conversion device extension on
+     * Vulkan 1.0 instances. */
+    gst_vulkan_instance_enable_extension_unlocked (instance,
+        VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+#endif
+#if defined(VK_KHR_external_memory_capabilities)
+    /* Required by the VK_KHR_external_memory device extension on Vulkan 1.0
+     * instances. */
+    gst_vulkan_instance_enable_extension_unlocked (instance,
+        VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME);
+#endif
 #if !defined (GST_DISABLE_DEBUG)
     vulkan_debug_level =
         gst_debug_category_get_threshold (GST_VULKAN_DEBUG_CAT);
@@ -1158,11 +1172,14 @@ gst_vulkan_instance_open (GstVulkanInstance * instance, GError ** error)
 
 #if defined (VK_API_VERSION_1_2)
     if (vulkan_debug_level >= GST_LEVEL_ERROR) {
+      /* GPU-assisted validation needs Vulkan 1.1 */
+      guint skip = requested_instance_api < VK_MAKE_VERSION (1, 1, 0) ? 2 : 0;
+
       /* *INDENT-OFF* */
       validation_features = (VkValidationFeaturesEXT) {
           .sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT,
-          .pEnabledValidationFeatures = feat_list,
-          .enabledValidationFeatureCount = G_N_ELEMENTS (feat_list),
+          .pEnabledValidationFeatures = feat_list + skip,
+          .enabledValidationFeatureCount = G_N_ELEMENTS (feat_list) - skip,
       };
       inst_info.pNext = &validation_features;
       /* *INDENT-ON* */

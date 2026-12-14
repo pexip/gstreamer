@@ -32,6 +32,8 @@ const gchar mkv_sub_base64[] =
     "AA2bggfQoYeBF3AAYmF6oAEAAAAAAAAOm4IH0KGIgScQAGbDtgCgAQAAAAAAABWbggfQoY+BMsgA"
     "PGk+YmFyPC9pPgCgAQAAAAAAAA6bggfQoYiBPoAAYuR6ABJUw2cBAAAAAAAACnNzAQAAAAAAAAA=";
 
+static const gsize MKV_SUB_CLUSTER_OFFSET = 382;
+
 const gchar mkv_toc_base64[] =
     "GkXfowEAAAAAAAAUQoKJbWF0cm9za2EAQoeBAUKFgQEYU4BnAQAAAAAABUoRTZt0AQAAAAAAAIxN"
     "uwEAAAAAAAASU6uEFUmpZlOsiAAAAAAAAACYTbsBAAAAAAAAElOrhBZUrmtTrIgAAAAAAAABGk27"
@@ -132,6 +134,118 @@ GST_START_TEST (test_sub_terminator)
   fail_unless (gst_harness_try_pull (h) == NULL);
 
   gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_upstream_time_segment_after_flush)
+{
+  GstHarness *h;
+  GstBuffer *buf;
+  GstEvent *event;
+  GstSegment segment;
+  const GstSegment *pushed_segment;
+  guint32 seqnum;
+  guchar *mkv_data;
+  gsize mkv_size;
+
+  h = gst_harness_new_with_padnames ("matroskademux", "sink", NULL);
+
+  g_signal_connect (h->element, "pad-added", G_CALLBACK (pad_added_cb), h);
+
+  mkv_data = g_base64_decode (mkv_sub_base64, &mkv_size);
+  fail_unless (mkv_data != NULL);
+
+  gst_harness_set_src_caps_str (h, "video/x-matroska");
+
+  buf = gst_buffer_new_memdup (mkv_data, mkv_size);
+  fail_unless_equals_int (gst_harness_push (h, buf), GST_FLOW_OK);
+  fail_unless_equals_int (gst_harness_buffers_received (h), 6);
+
+  fail_unless (gst_harness_push_event (h, gst_event_new_flush_start ()));
+  fail_unless (gst_harness_push_event (h, gst_event_new_flush_stop (TRUE)));
+
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.base = 10 * GST_SECOND;
+  event = gst_event_new_segment (&segment);
+  seqnum = gst_event_get_seqnum (event);
+  fail_unless (gst_harness_push_event (h, event));
+
+  buf = gst_buffer_new_wrapped (mkv_data, mkv_size);
+  gst_buffer_resize (buf, MKV_SUB_CLUSTER_OFFSET, -1);
+  fail_unless_equals_int (gst_harness_push (h, buf), GST_FLOW_OK);
+  fail_unless_equals_int (gst_harness_buffers_received (h), 12);
+
+  event = gst_pad_get_sticky_event (h->sinkpad, GST_EVENT_SEGMENT, 0);
+  fail_unless (event != NULL);
+  fail_unless_equals_int (gst_event_get_seqnum (event), seqnum);
+  gst_event_parse_segment (event, &pushed_segment);
+  fail_unless_equals_uint64 (pushed_segment->base, 10 * GST_SECOND);
+  gst_event_unref (event);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_flac_empty_seektable)
+{
+  /* One 16-sample silence frame, 44100 Hz, mono, 16 bits. */
+  const guint8 flac_frame[] = {
+    0xff, 0xf8, 0x69, 0x08, 0x00, 0x0f, 0x30, 0x00,
+    0x00, 0x00, 0x46, 0x80
+  };
+  const guint8 empty_seektable[] = { 0x83, 0x00, 0x00, 0x00 };
+  const gsize expected_sizes[] = { 4, 38, 12, 4, sizeof (flac_frame) };
+  GstHarness *mux =
+      gst_harness_new_with_padnames ("matroskamux", "audio_%u", "src");
+  GstHarness *demux =
+      gst_harness_new_with_padnames ("matroskademux", "sink", NULL);
+  GstBuffer *frame = gst_buffer_new_memdup (flac_frame, sizeof (flac_frame));
+
+  g_object_set (mux->element, "streamable", TRUE, NULL);
+  gst_harness_set_src_caps_str (mux,
+      "audio/x-flac, rate=(int)44100, channels=(int)1, streamheader=(buffer)<"
+      /* OggFLAC mapping header, fLaC marker and STREAMINFO. */
+      "7f464c414301000002664c614300000022"
+      "1000100000000c00000c0ac440f000000010" "70bc8f4b72a86921468bf8e8441dce51,"
+      /* Empty VORBISCOMMENT, then an empty final SEEKTABLE. */
+      "040000080000000000000000, 83000000>");
+
+  GST_BUFFER_PTS (frame) = 0;
+  GST_BUFFER_DURATION (frame) = gst_util_uint64_scale (16, GST_SECOND, 44100);
+  fail_unless_equals_int (gst_harness_push (mux, frame), GST_FLOW_OK);
+  fail_unless (gst_harness_push_event (mux, gst_event_new_eos ()));
+
+  g_signal_connect (demux->element, "pad-added", G_CALLBACK (pad_added_cb),
+      demux);
+  gst_harness_set_src_caps_str (demux, "audio/x-matroska");
+
+  while (TRUE) {
+    GstBuffer *buf = NULL;
+
+    fail_unless (gst_harness_pull_until_eos (mux, &buf));
+    if (buf == NULL)
+      break;
+    fail_unless_equals_int (gst_harness_push (demux, buf), GST_FLOW_OK);
+  }
+  fail_unless (gst_harness_push_event (demux, gst_event_new_eos ()));
+
+  fail_unless_equals_int (gst_harness_buffers_in_queue (demux),
+      G_N_ELEMENTS (expected_sizes));
+  for (guint i = 0; i < G_N_ELEMENTS (expected_sizes); i++) {
+    GstBuffer *buf = gst_harness_pull (demux);
+
+    fail_unless_equals_int (gst_buffer_get_size (buf), expected_sizes[i]);
+    if (i < 4)
+      fail_unless (GST_BUFFER_FLAG_IS_SET (buf, GST_BUFFER_FLAG_HEADER));
+    if (i == 3)
+      gst_check_buffer_data (buf, empty_seektable, sizeof (empty_seektable));
+    gst_buffer_unref (buf);
+  }
+
+  gst_harness_teardown (demux);
+  gst_harness_teardown (mux);
 }
 
 GST_END_TEST;
@@ -492,6 +606,8 @@ matroskademux_suite (void)
 
   suite_add_tcase (s, tc_chain);
   tcase_add_test (tc_chain, test_sub_terminator);
+  tcase_add_test (tc_chain, test_upstream_time_segment_after_flush);
+  tcase_add_test (tc_chain, test_flac_empty_seektable);
   tcase_add_test (tc_chain, test_toc_demux);
   tcase_add_test (tc_chain, test_segment_looping);
   tcase_add_test (tc_chain, test_segment_looping_middle_segment);

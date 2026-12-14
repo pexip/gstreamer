@@ -105,7 +105,6 @@ release_test_objects (struct TestData *td)
 }
 
 static gint bufcount = 0;
-static gint alloccount = 0;
 
 static GstFlowReturn
 chain_ok (G_GNUC_UNUSED GstPad * pad, G_GNUC_UNUSED GstObject * parent,
@@ -125,7 +124,6 @@ GST_START_TEST (test_funnel_simple)
   setup_test_objects (&td, chain_ok);
 
   bufcount = 0;
-  alloccount = 0;
 
   fail_unless (gst_pad_push (td.mysrc1, gst_buffer_new ()) == GST_FLOW_OK);
   fail_unless (gst_pad_push (td.mysrc2, gst_buffer_new ()) == GST_FLOW_OK);

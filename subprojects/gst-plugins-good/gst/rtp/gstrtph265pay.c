@@ -99,7 +99,6 @@ GST_STATIC_PAD_TEMPLATE ("src",
     GST_PAD_ALWAYS,
     GST_STATIC_CAPS ("application/x-rtp, "
         "media = (string) \"video\", "
-        "payload = (int) " GST_RTP_PAYLOAD_DYNAMIC_STRING ", "
         "clock-rate = (int) 90000, " "encoding-name = (string) \"H265\"")
     /* optional parameters */
     /* "profile-space = (int) [ 0, 3 ], " */
@@ -1179,6 +1178,8 @@ gst_rtp_h265_pay_payload_nal_single (GstRTPBasePayload * basepayload,
   GST_BUFFER_PTS (outbuf) = pts;
   GST_BUFFER_DTS (outbuf) = dts;
 
+  gst_rtp_buffer_unmap (&rtp);
+
   /* insert payload memory block */
   gst_rtp_copy_video_meta (basepayload, outbuf, paybuf);
   outbuf = gst_buffer_append (outbuf, paybuf);
@@ -1187,8 +1188,6 @@ gst_rtp_h265_pay_payload_nal_single (GstRTPBasePayload * basepayload,
 
   /* add the buffer to the buffer list */
   gst_buffer_list_add (outlist, outbuf);
-
-  gst_rtp_buffer_unmap (&rtp);
 
   /* push the list to the next element in the pipe */
   return gst_rtp_base_payload_push_list (basepayload, outlist);
@@ -1321,7 +1320,7 @@ gst_rtp_h265_pay_send_bundle (GstRtpH265Pay * rtph265pay, gboolean marker)
     GST_DEBUG_OBJECT (rtph265pay,
         "sending NAL Unit unaggregated: datasize=%u", bundle_size - 2);
   } else {
-    guint8 ap_header[2];
+    guint8 ap_header[2] = { 0, };
     guint i;
     guint8 layer_id = 0xFF;
     guint8 temporal_id = 0xFF;
@@ -1362,7 +1361,7 @@ gst_rtp_h265_pay_send_bundle (GstRtpH265Pay * rtph265pay, gboolean marker)
       outbuf = gst_buffer_append (outbuf, gst_buffer_ref (buf));
     }
 
-    ap_header[0] = (AP_TYPE_ID << 1) | (layer_id & 0x20);
+    ap_header[0] |= (AP_TYPE_ID << 1) | ((layer_id >> 5) & 0x01);
     ap_header[1] = ((layer_id & 0x1F) << 3) | (temporal_id & 0x07);
 
     gst_buffer_fill (outbuf, 0, &ap_header, sizeof ap_header);

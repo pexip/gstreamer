@@ -45,6 +45,9 @@
 #include "gstglutils.h"
 
 #include <stdio.h>
+#ifndef G_OS_WIN32
+#include <fcntl.h>
+#endif
 #include <stdlib.h>
 #if defined(_MSC_VER) || (defined (__MINGW64_VERSION_MAJOR) && __MINGW64_VERSION_MAJOR >= 6)
 #define HAVE_BOOLEAN
@@ -222,7 +225,7 @@ gst_gl_overlay_class_init (GstGLOverlayClass * klass)
       g_param_spec_string ("location", "location",
           "Location of image file to overlay", NULL, GST_PARAM_CONTROLLABLE
           | GST_PARAM_MUTABLE_PLAYING | G_PARAM_READWRITE
-          | G_PARAM_STATIC_STRINGS));
+          | G_PARAM_STATIC_STRINGS | GST_PARAM_UNTRUSTED_SENSITIVE));
   g_object_class_install_property (gobject_class, PROP_OFFSET_X,
       g_param_spec_int ("offset-x", "X Offset",
           "For positive value, horizontal offset of overlay image in pixels from"
@@ -271,6 +274,7 @@ gst_gl_overlay_class_init (GstGLOverlayClass * klass)
       "Overlay GL video texture with a JPEG/PNG image",
       "Filippo Argiolas <filippo.argiolas@gmail.com>, "
       "Matthew Waters <matthew@centricular.com>");
+  gst_element_class_mark_as_untrusted_aware (element_class);
 
   GST_GL_BASE_FILTER_CLASS (klass)->supported_gl_api =
       GST_GL_API_OPENGL | GST_GL_API_GLES2 | GST_GL_API_OPENGL3;
@@ -602,6 +606,10 @@ load_file (GstGLOverlay * overlay)
         ("File: %s", overlay->location));
     return FALSE;
   }
+#ifndef G_OS_WIN32
+  /* cannot be atomic, fopen() has no portable CLOEXEC mode */
+  fcntl (fileno (fp), F_SETFD, FD_CLOEXEC);
+#endif
 
   n_read = fread (buff, 1, sizeof (buff), fp);
   if (n_read != sizeof (buff)) {

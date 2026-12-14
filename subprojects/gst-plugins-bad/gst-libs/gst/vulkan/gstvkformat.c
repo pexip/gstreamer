@@ -23,6 +23,7 @@
 #endif
 
 #include "gstvkformat.h"
+#include "gstvkformat-private.h"
 #include "gstvkphysicaldevice-private.h"
 
 /**
@@ -34,6 +35,8 @@
 
 #define FORMAT(name, scaling) \
     G_PASTE(G_PASTE(VK_FORMAT_,name),G_PASTE(_,scaling)), G_STRINGIFY(G_PASTE(G_PASTE(name,_),scaling)), G_PASTE(GST_VULKAN_FORMAT_SCALING_, scaling)
+#define FORMAT_PACK(name, scaling, pack) \
+    G_PASTE(G_PASTE(G_PASTE(G_PASTE(VK_FORMAT_,name),_),scaling),G_PASTE(_,pack)), G_STRINGIFY(G_PASTE(G_PASTE(G_PASTE(G_PASTE(name,_),scaling),_),pack)), G_PASTE(GST_VULKAN_FORMAT_SCALING_, scaling)
 #define FLAG(v) \
     G_PASTE(GST_VULKAN_FORMAT_FLAG_,v)
 #if G_BYTE_ORDER == G_LITTLE_ENDIAN
@@ -128,6 +131,7 @@
 #define SUB4224           { 0, 1, 1, 0 }, { 0, 0, 0, 0 }
 
 #define ASPECT_2PLANE (VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT)
+#define ASPECT_3PLANE (VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT | VK_IMAGE_ASPECT_PLANE_2_BIT)
 
 /* *INDENT-OFF* */
 static GstVulkanFormatInfo formats[] = {
@@ -174,6 +178,8 @@ static GstVulkanFormatInfo formats[] = {
   {FORMAT (R8, SINT), FLAG (RGB) | NE, DPTH8, PSTR4, PLANE0, OFFS0, SUB4, VK_IMAGE_ASPECT_COLOR_BIT},
   {FORMAT (R8, SRGB), FLAG (RGB) | NE, DPTH8, PSTR4, PLANE0, OFFS0, SUB4, VK_IMAGE_ASPECT_COLOR_BIT},
   {FORMAT (G8_B8R8_2PLANE_420, UNORM), FLAG (YUV), DPTH888, PSTR122, PLANE011, OFFS001, SUB420, ASPECT_2PLANE},
+  {FORMAT (G8_B8_R8_3PLANE_420, UNORM), FLAG (YUV), DPTH888, PSTR111, PLANE012, OFFS0, SUB420, ASPECT_3PLANE},
+  {FORMAT_PACK (G10X6_B10X6R10X6_2PLANE_420, UNORM, 3PACK16), FLAG (YUV), DPTH10_10_10_HI, PSTR244, PLANE011, OFFS001, SUB420, ASPECT_2PLANE},
 #if 0
 FIXME: implement:
   {VK_FORMAT_R4G4_UNORM_PACK8, {0, 1, -1, -1}},
@@ -477,6 +483,7 @@ const static GstVulkanFormatMap vk_formats_map[] = {
   /* 2-planes 420 */
   { GST_VIDEO_FORMAT_NV21,                 VK_FORMAT_UNDEFINED,                                 { VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM } },
   { GST_VIDEO_FORMAT_NV12,                 VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,                  { VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM } },
+  { GST_VIDEO_FORMAT_AV12,                 VK_FORMAT_UNDEFINED,                                  { VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8_UNORM } },
   { GST_VIDEO_FORMAT_ENDIANNESS (P010_10), VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16, { VK_FORMAT_R10X6_UNORM_PACK16, VK_FORMAT_R10X6G10X6_UNORM_2PACK16 } },
   { GST_VIDEO_FORMAT_ENDIANNESS (P012_),   VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16, { VK_FORMAT_R12X4_UNORM_PACK16, VK_FORMAT_R12X4G12X4_UNORM_2PACK16 } },
   { GST_VIDEO_FORMAT_ENDIANNESS (P016_),   VK_FORMAT_G16_B16R16_2PLANE_420_UNORM,               { VK_FORMAT_R16_UNORM, VK_FORMAT_R16G16_UNORM } },
@@ -587,8 +594,8 @@ struct vkUsage
   VkImageUsageFlags usage;
 };
 
-static VkImageUsageFlags
-_get_usage (guint64 feature)
+VkImageUsageFlags
+gst_vulkan_format_features_to_usage (guint64 feature)
 {
   int i;
   VkImageUsageFlags usage = 0;
@@ -664,10 +671,12 @@ gst_vulkan_format_from_video_info_2 (GstVulkanDevice * device,
           vk_formats_map[i].vkfrmts[0], &props);
       feats_secondary = (tiling == VK_IMAGE_TILING_LINEAR) ?
           props.linear_tiling_feat : props.optimal_tiling_feat;
+    } else {
+      feats_secondary = feats_primary;
     }
 
     if (GST_VIDEO_INFO_IS_RGB (info)) {
-      usage = _get_usage (feats_primary);
+      usage = gst_vulkan_format_features_to_usage (feats_primary);
       if ((requested_usage & usage) == requested_usage) {
         if (fmts)
           fmts[0] = vk_formats_map[i].vkfrmt;
@@ -678,7 +687,7 @@ gst_vulkan_format_from_video_info_2 (GstVulkanDevice * device,
         return TRUE;
       }
 
-      usage = _get_usage (feats_secondary);
+      usage = gst_vulkan_format_features_to_usage (feats_secondary);
       if ((requested_usage & usage) == requested_usage) {
         if (fmts)
           fmts[0] = vk_formats_map[i].vkfrmts[0];
@@ -691,7 +700,7 @@ gst_vulkan_format_from_video_info_2 (GstVulkanDevice * device,
       return FALSE;
     } else {
       if (!no_multiplane && GST_VIDEO_INFO_N_PLANES (info) > 1) {
-        usage = _get_usage (feats_primary);
+        usage = gst_vulkan_format_features_to_usage (feats_primary);
         if ((requested_usage & usage) == requested_usage) {
           if (fmts)
             fmts[0] = vk_formats_map[i].vkfrmt;
@@ -703,7 +712,7 @@ gst_vulkan_format_from_video_info_2 (GstVulkanDevice * device,
         }
       }
 
-      usage = _get_usage (feats_secondary);
+      usage = gst_vulkan_format_features_to_usage (feats_secondary);
       if ((requested_usage & usage) == requested_usage) {
         if (fmts) {
           memcpy (fmts, vk_formats_map[i].vkfrmts,

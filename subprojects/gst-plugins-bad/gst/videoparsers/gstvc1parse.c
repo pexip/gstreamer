@@ -247,11 +247,6 @@ gst_vc1_parse_class_init (GstVC1ParseClass * klass)
 static void
 gst_vc1_parse_init (GstVC1Parse * vc1parse)
 {
-  /* Default values for stream-format=raw, i.e.
-   * raw VC1 frames with startcodes */
-  gst_base_parse_set_syncable (GST_BASE_PARSE (vc1parse), TRUE);
-  gst_base_parse_set_has_timing_info (GST_BASE_PARSE (vc1parse), FALSE);
-
   gst_vc1_parse_reset (vc1parse);
   GST_PAD_SET_ACCEPT_INTERSECT (GST_BASE_PARSE_SINK_PAD (vc1parse));
   GST_PAD_SET_ACCEPT_TEMPLATE (GST_BASE_PARSE_SINK_PAD (vc1parse));
@@ -259,6 +254,7 @@ gst_vc1_parse_init (GstVC1Parse * vc1parse)
   /* We have reordered frames - don't interpolate PTS */
   gst_base_parse_set_pts_interpolation (GST_BASE_PARSE (vc1parse), FALSE);
   gst_base_parse_set_infer_ts (GST_BASE_PARSE (vc1parse), FALSE);
+  gst_base_parse_set_allow_duplicated_pts (GST_BASE_PARSE (vc1parse), TRUE);
 }
 
 static void
@@ -294,6 +290,8 @@ gst_vc1_parse_reset (GstVC1Parse * vc1parse)
   gst_buffer_replace (&vc1parse->seq_layer_buffer, NULL);
   gst_buffer_replace (&vc1parse->seq_hdr_buffer, NULL);
   gst_buffer_replace (&vc1parse->entrypoint_buffer, NULL);
+  memset (&vc1parse->seq_layer, 0, sizeof (vc1parse->seq_layer));
+  memset (&vc1parse->seq_hdr, 0, sizeof (vc1parse->seq_hdr));
 
   vc1parse->seq_layer_sent = FALSE;
   vc1parse->frame_layer_first_frame_sent = FALSE;
@@ -306,6 +304,11 @@ gst_vc1_parse_start (GstBaseParse * parse)
 
   GST_DEBUG_OBJECT (parse, "start");
   gst_vc1_parse_reset (vc1parse);
+
+  /* Default values for stream-format=raw, i.e.
+   * raw VC1 frames with startcodes */
+  gst_base_parse_set_syncable (GST_BASE_PARSE (vc1parse), TRUE);
+  gst_base_parse_set_has_timing_info (GST_BASE_PARSE (vc1parse), FALSE);
 
   vc1parse->detecting_stream_format = TRUE;
 
@@ -1468,8 +1471,6 @@ gst_vc1_parse_handle_frame (GstBaseParse * parse, GstBaseParseFrame * frame,
       goto done;
     }
 
-    memset (&flayer, 0, sizeof (flayer));
-
     pres = gst_vc1_parse_frame_layer (data, size, &flayer);
 
     if (pres != GST_VC1_PARSER_OK) {
@@ -2075,7 +2076,6 @@ gst_vc1_parse_handle_seq_hdr (GstVC1Parse * vc1parse,
 
   g_assert (gst_buffer_get_size (buf) >= offset + size);
   gst_buffer_replace (&vc1parse->seq_hdr_buffer, NULL);
-  memset (&vc1parse->seq_hdr, 0, sizeof (vc1parse->seq_hdr));
 
   gst_buffer_map (buf, &minfo, GST_MAP_READ);
   pres =
@@ -2207,7 +2207,6 @@ gst_vc1_parse_handle_seq_layer (GstVC1Parse * vc1parse,
   g_assert (gst_buffer_get_size (buf) >= offset + size);
 
   gst_buffer_replace (&vc1parse->seq_layer_buffer, NULL);
-  memset (&vc1parse->seq_layer, 0, sizeof (vc1parse->seq_layer));
 
   gst_buffer_map (buf, &minfo, GST_MAP_READ);
   pres =

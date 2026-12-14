@@ -43,6 +43,10 @@
 #include "gstglelements.h"
 #include "gstglbumper.h"
 
+#ifndef G_OS_WIN32
+#include <fcntl.h>
+#endif
+
 #if PNG_LIBPNG_VER >= 10400
 #define int_p_NULL         NULL
 #define png_infopp_NULL    NULL
@@ -184,6 +188,11 @@ gst_gl_bumper_init_resources (GstGLFilter * filter)
   if ((fp = fopen (bumper->location, "rb")) == NULL)
     LOAD_ERROR (context, "file not found");
 
+#ifndef G_OS_WIN32
+  /* cannot be atomic, fopen() has no portable CLOEXEC mode */
+  fcntl (fileno (fp), F_SETFD, FD_CLOEXEC);
+#endif
+
   /* Read magic number */
   n_read = fread (magic, 1, sizeof (magic), fp);
   if (n_read != sizeof (magic)) {
@@ -298,12 +307,14 @@ gst_gl_bumper_class_init (GstGLBumperClass * klass)
       PROP_LOCATION, g_param_spec_string ("location",
           "Normal map location",
           "Normal map location", NULL,
-          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
+          GST_PARAM_UNTRUSTED_SENSITIVE));
 
   gst_element_class_set_static_metadata (element_class, "OpenGL bumper filter",
       "Filter/Effect/Video", "Bump mapping filter",
       "Cyril Comparon <cyril.comparon@gmail.com>, "
       "Julien Isorce <julien.isorce@gmail.com>");
+  gst_element_class_mark_as_untrusted_aware (element_class);
 
   GST_GL_BASE_FILTER_CLASS (klass)->supported_gl_api = GST_GL_API_OPENGL;
 }

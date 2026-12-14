@@ -292,7 +292,19 @@ gst_dp_payload_event (const GstEvent * event, GstDPHeaderFlag flags)
 
   structure = gst_event_get_structure ((GstEvent *) event);
   if (structure) {
+    GstStructure *copy = NULL;
+
+    /* GstStream can't be deserialized */
+    if (GST_EVENT_TYPE (event) == GST_EVENT_STREAM_START
+        && gst_structure_has_field (structure, "stream")) {
+      structure = copy = gst_structure_copy (structure);
+      gst_structure_remove_field (copy, "stream");
+    }
+
     string = (guchar *) gst_structure_to_string (structure);
+    if (copy)
+      gst_structure_free (copy);
+
     GST_LOG ("event %p has structure, string %s", event, string);
     pl_length = strlen ((gchar *) string) + 1;  /* include trailing 0 */
   } else {
@@ -581,6 +593,11 @@ gst_dp_event_from_packet_0_2 (guint header_length, const guint8 * header,
       gint64 start, stop;
 
       g_return_val_if_fail (payload != NULL, NULL);
+
+      if (GST_DP_HEADER_PAYLOAD_LENGTH (header) < 32) {
+        GST_WARNING ("GDP 0.2 SEEK event payload too short");
+        return NULL;
+      }
 
       /* FIXME, read rate */
       rate = 1.0;

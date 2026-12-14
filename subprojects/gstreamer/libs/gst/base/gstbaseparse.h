@@ -244,7 +244,9 @@ struct _GstBaseParseClass {
 
   /**
    * GstBaseParseClass::handle_frame:
-   * @skipsize: (out):
+   * @skipsize: (out): amount of bytes to skip from the start of the
+   *   frame if no frame could be parsed, 0 if no skipping is needed.
+   *   Negative values are invalid.
    *
    * Parses the input data into valid frames as defined by subclass
    * which should be passed to gst_base_parse_finish_frame().
@@ -346,6 +348,9 @@ void            gst_base_parse_set_pts_interpolation (GstBaseParse * parse,
 GST_BASE_API
 void            gst_base_parse_set_infer_ts (GstBaseParse * parse,
                                              gboolean infer_ts);
+GST_BASE_API
+void            gst_base_parse_set_allow_duplicated_pts (GstBaseParse * parse,
+                                                         gboolean allow_duplicated_pts);
 GST_BASE_API
 void            gst_base_parse_set_frame_rate  (GstBaseParse * parse,
                                                 guint          fps_num,

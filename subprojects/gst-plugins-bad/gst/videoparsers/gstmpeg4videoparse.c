@@ -190,6 +190,7 @@ gst_mpeg4vparse_init (GstMpeg4VParse * parse)
 
   gst_base_parse_set_pts_interpolation (GST_BASE_PARSE (parse), FALSE);
   gst_base_parse_set_infer_ts (GST_BASE_PARSE (parse), FALSE);
+  gst_base_parse_set_allow_duplicated_pts (GST_BASE_PARSE (parse), TRUE);
   GST_PAD_SET_ACCEPT_INTERSECT (GST_BASE_PARSE_SINK_PAD (parse));
   GST_PAD_SET_ACCEPT_TEMPLATE (GST_BASE_PARSE_SINK_PAD (parse));
 }
@@ -362,10 +363,26 @@ gst_mpeg4vparse_process_sc (GstMpeg4VParse * mp4vparse, GstMpeg4Packet * packet,
     case GST_MPEG4_VISUAL_OBJ_SEQ_START:
       GST_LOG_OBJECT (mp4vparse, "Visual Sequence Start");
       mp4vparse->config_found = TRUE;
-      mp4vparse->profile = gst_codec_utils_mpeg4video_get_profile (packet->data
-          + packet->offset + 1, packet->offset);
-      mp4vparse->level = gst_codec_utils_mpeg4video_get_level (packet->data
-          + packet->offset + 1, packet->offset);
+      {
+        /* packet->size is G_MAXUINT when no terminating start code was
+         * found, meaning the packet data runs to the end of the buffer.
+         * Clamp to what is actually readable: packet->offset is always
+         * <= size - 1, so avail cannot wrap. */
+        gsize avail = size - packet->offset - 1;
+        gsize len =
+            packet->size == G_MAXUINT ? avail : MIN (avail, packet->size - 1);
+        if (len > 0) {
+          mp4vparse->profile =
+              gst_codec_utils_mpeg4video_get_profile (packet->data +
+              packet->offset + 1, len);
+          mp4vparse->level =
+              gst_codec_utils_mpeg4video_get_level (packet->data +
+              packet->offset + 1, len);
+        } else {
+          GST_WARNING_OBJECT (mp4vparse,
+              "VOS packet too short to extract profile/level");
+        }
+      }
       break;
     case GST_MPEG4_VISUAL_OBJ:
       GST_LOG_OBJECT (mp4vparse, "Visual Object");
@@ -516,6 +533,7 @@ next:
 
   if (ret) {
     framesize = off - 3;
+    g_assert (framesize <= map.size);
   } else {
     goto next;
   }
@@ -526,7 +544,6 @@ out:
   if (ret) {
     GstFlowReturn res;
 
-    g_assert (framesize <= map.size);
     res = gst_mpeg4vparse_parse_frame (parse, frame);
     if (res == GST_BASE_PARSE_FLOW_DROPPED)
       frame->flags |= GST_BASE_PARSE_FRAME_FLAG_DROP;
@@ -869,8 +886,14 @@ gst_mpeg4vparse_set_caps (GstBaseParse * parse, GstCaps * caps)
         mp4vparse->vol_offset = packet.offset;
 
       else if (packet.type == GST_MPEG4_VISUAL_OBJ) {
+        /* packet.size is G_MAXUINT when no terminating start code was
+         * found, meaning the packet data runs to the end of the buffer.
+         * Clamp to what is actually readable: packet.offset is always
+         * <= size - 1, so avail cannot wrap. */
+        gsize avail = size - packet.offset;
+        gsize len = packet.size == G_MAXUINT ? avail : MIN (avail, packet.size);
         gst_mpeg4_parse_visual_object (&mp4vparse->vo, NULL,
-            data + packet.offset, MIN (packet.size, size));
+            data + packet.offset, len);
         mp4vparse->vo_found = TRUE;
       }
 

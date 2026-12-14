@@ -30,36 +30,6 @@ gi.require_version("Gst", "1.0")
 from gi.repository import Gst
 Gst.init(None)
 
-Gst.DoubleRange = Gst.DoubleRange
-
-
-class TestDoubleRange(TestCase):
-    def testConstructor(self):
-        Gst.init(None)
-
-        Gst.DoubleRange = Gst.DoubleRange(1.2, 3.4)
-        self.assertEqual(r.start, 1.2)
-        self.assertEqual(r.stop, 3.4)
-        self.assertRaises(TypeError, Gst.DoubleRange, {}, 2)
-        self.assertRaises(TypeError, Gst.DoubleRange, 2, ())
-        self.assertRaises(TypeError, Gst.DoubleRange, 2, 1)
-        self.assertRaises(TypeError, Gst.DoubleRange)
-
-    def testRepr(self):
-        Gst.init(None)
-
-        self.assertEqual(repr(Gst.DoubleRange(1, 2)), '<Gst.DoubleRange [1.0,2.0]>')
-
-    def testGetValue(self):
-        Gst.init(None)
-
-        st = Gst.Structure.new_empty("video/x-raw")
-        st["range"] = Gst.DoubleRange(1, 2)
-        value = st["range"]
-
-        self.assertEqual(value.start, 1.0)
-        self.assertEqual(value.stop, 2.0)
-
 
 class TestFraction(TestCase):
     def testConstructor(self):
@@ -166,6 +136,52 @@ class TestFraction(TestCase):
         self.assertEqual(value.num, 10)
         self.assertEqual(value.denom, 1)
 
+    def testSetFractionValue(self):
+        Gst.init(None)
+
+        class Int(int):
+            # int.is_integer() only exists since Python 3.12
+            @property
+            def is_integer(self):
+                raise AttributeError("is_integer")
+
+        class CustomInt:
+            def __init__(self, value):
+                self._value = value
+
+            def is_integer(self):
+                return True
+
+            def __int__(self):
+                return self._value
+
+        class NoInt:
+            def is_integer(self):
+                return True
+
+        def set_value(num, denom):
+            frac = Gst.Fraction(1)
+            frac.num = num
+            frac.denom = denom
+            st = Gst.Structure.new_empty("test")
+            st["framerate"] = frac
+            return st["framerate"]
+
+        self.assertEqual(set_value(Int(30000), Int(1001)), Gst.Fraction(30000, 1001))
+        self.assertEqual(set_value(30.0, 1.0), Gst.Fraction(30, 1))
+        self.assertEqual(set_value(2 ** 31 - 1, 1), Gst.Fraction(2 ** 31 - 1, 1))
+        self.assertEqual(set_value(float(2 ** 31 - 1), 1.0), Gst.Fraction(2 ** 31 - 1, 1))
+        self.assertEqual(set_value(CustomInt(30), CustomInt(1)), Gst.Fraction(30, 1))
+
+        for num, denom in [(1.5, 1), (float("nan"), 1), (float("inf"), 1), ("1", 1), (NoInt(), 1)]:
+            self.assertRaises(TypeError, set_value, num, denom)
+
+        for num, denom in [
+            (-2 ** 31, 1), (1, 2 ** 31), (2 ** 1024, 1),
+            (1e300, 1), (CustomInt(2 ** 1024), 1), (1, 0), (1, 0.0),
+        ]:
+            self.assertRaises(ValueError, set_value, num, denom)
+
 
 class TestFractionRange(TestCase):
     def testConstructor(self):
@@ -254,6 +270,16 @@ class TestInt64Range(TestCase):
         self.assertEqual(value, range(0, 10, 2))
 
 
+class TestParamSpec(TestCase):
+    def testParamSpecArray(self):
+        self.assertEqual(Gst.ParamSpecArray.__gtype__.name, 'GstParamSpecArray')
+        self.assertIs(Gst.ParamArray, Gst.ParamSpecArray)
+
+    def testParamSpecFraction(self):
+        self.assertEqual(Gst.ParamSpecFraction.__gtype__.name, 'GstParamSpecFraction')
+        self.assertIs(Gst.ParamFraction, Gst.ParamSpecFraction)
+
+
 class TestValueArray(TestCase):
     def testConstructor(self):
         Gst.init(None)
@@ -334,6 +360,11 @@ class TestValueArray(TestCase):
         self.assertEqual(Gst.ValueArray.get_value(array, 1), 1)
         self.assertEqual(Gst.ValueArray.get_value(array, 2), 2)
         self.assertEqual(Gst.ValueArray.get_value(array, 3), 3)
+
+    def testIterator(self):
+        array = Gst.ValueArray([1, 2, 3, 4, 5])
+        result = [i for i in array]
+        self.assertEqual(result, [1, 2, 3, 4, 5])
 
 
 class TestValueList(TestCase):

@@ -150,6 +150,9 @@ typedef enum
 
 #define TUNNELID_LEN   24
 
+/* Bound allocations from untrusted Content-Length headers by default. */
+#define DEFAULT_CONTENT_LENGTH_LIMIT (10 * 1024 * 1024)
+
 struct _GstRTSPConnection
 {
   /*< private > */
@@ -183,6 +186,7 @@ struct _GstRTSPConnection
   gchar tunnelid[TUNNELID_LEN];
   gboolean tunneled;
   gboolean ignore_x_server_reply;
+  GstRTSPBackchannelHttpMethod backchannel_method;
   GstRTSPTunnelState tstate;
 
   /* the remote and local ip */
@@ -207,6 +211,8 @@ struct _GstRTSPConnection
   gchar *username;
   gchar *passwd;
   GHashTable *auth_params;
+  gchar *digest_nonce;
+  guint digest_nc;
 
   guint content_length_limit;
 
@@ -443,7 +449,7 @@ gst_rtsp_connection_create (const GstRTSPUrl * url, GstRTSPConnection ** conn)
   newconn->auth_params = NULL;
   newconn->version = 0;
 
-  newconn->content_length_limit = G_MAXUINT;
+  newconn->content_length_limit = DEFAULT_CONTENT_LENGTH_LIMIT;
 
   newconn->extra_http_headers =
       g_array_new (FALSE, FALSE, sizeof (GstRTSPExtraHttpHeader));
@@ -1154,7 +1160,8 @@ gst_rtsp_connection_connect_with_response_usec (GstRTSPConnection * conn,
   GSocketConnection *connection;
   GSocket *socket;
   GError *error = NULL;
-  gchar *connection_uri, *request_uri, *remote_ip, *query = NULL, *path = NULL;
+  gchar *connection_uri, *request_uri = NULL, *remote_ip, *query = NULL, *path =
+      NULL;
   GstClockTime to;
   guint16 url_port;
   GstRTSPUrl *url;
@@ -1182,6 +1189,9 @@ gst_rtsp_connection_connect_with_response_usec (GstRTSPConnection * conn,
 
   while (res == GST_RTSP_OK) {
     cancellable = get_cancellable (conn);
+
+    g_free (request_uri);
+    request_uri = NULL;
 
     if (conn->proxy_host) {
       connection = g_socket_client_connect_to_host (conn->client,
@@ -1247,7 +1257,11 @@ gst_rtsp_connection_connect_with_response_usec (GstRTSPConnection * conn,
           GST_LOG ("redirect from %s to %s.", connection_uri, request_uri);
 
           stream0_reset (conn);
+
+          g_free (connection_uri);
           connection_uri = request_uri;
+          request_uri = NULL;
+
           gst_uri_unref (uri);
 
           uri = gst_uri_from_string (connection_uri);
@@ -1314,6 +1328,57 @@ tunneling_failed:
   }
 }
 
+static gboolean
+digest_qop_has_auth (const gchar * qop)
+{
+  gchar **tokens;
+  gboolean found = FALSE;
+
+  tokens = g_strsplit (qop, ",", -1);
+  for (gint i = 0; tokens[i] != NULL && !found; i++) {
+    gchar *token = g_strstrip (tokens[i]);
+
+    if (g_str_has_prefix (token, "\""))
+      token++;
+    if (g_str_has_suffix (token, "\""))
+      token[strlen (token) - 1] = '\0';
+    found = g_ascii_strcasecmp (g_strstrip (token), "auth") == 0;
+  }
+  g_strfreev (tokens);
+
+  return found;
+}
+
+/* RFC 2617 qop=auth response, required by servers that reject RFC 2069 */
+static gchar *
+digest_auth_string_qop (GstRTSPConnection * conn, const gchar * method,
+    const gchar * realm, const gchar * nonce, const gchar * uri)
+{
+  gchar nc[9];
+  gchar *cnonce, *response, *auth_string;
+
+  if (g_strcmp0 (conn->digest_nonce, nonce) != 0) {
+    g_free (conn->digest_nonce);
+    conn->digest_nonce = g_strdup (nonce);
+    conn->digest_nc = 0;
+  }
+  g_snprintf (nc, sizeof (nc), "%08x", ++conn->digest_nc);
+  cnonce = g_strdup_printf ("%08x%08x", g_random_int (), g_random_int ());
+
+  response = gst_rtsp_generate_digest_auth_response_with_qop (NULL, method,
+      realm, conn->username, conn->passwd, uri, nonce, "auth", nc, cnonce);
+
+  auth_string = g_strdup_printf ("Digest username=\"%s\", realm=\"%s\", "
+      "nonce=\"%s\", uri=\"%s\", qop=auth, nc=%s, cnonce=\"%s\", "
+      "response=\"%s\"", conn->username, realm, nonce, uri, nc, cnonce,
+      response);
+
+  g_free (cnonce);
+  g_free (response);
+
+  return auth_string;
+}
+
 static void
 add_auth_header (GstRTSPConnection * conn, GstRTSPMessage * message)
 {
@@ -1343,6 +1408,7 @@ add_auth_header (GstRTSPConnection * conn, GstRTSPMessage * message)
       gchar *realm;
       gchar *nonce;
       gchar *opaque;
+      gchar *qop;
       const gchar *uri;
       const gchar *method;
 
@@ -1360,14 +1426,19 @@ add_auth_header (GstRTSPConnection * conn, GstRTSPMessage * message)
       method = gst_rtsp_method_as_text (message->type_data.request.method);
       uri = message->type_data.request.uri;
 
-      response =
-          gst_rtsp_generate_digest_auth_response (NULL, method, realm,
-          conn->username, conn->passwd, uri, nonce);
-      auth_string =
-          g_strdup_printf ("Digest username=\"%s\", "
-          "realm=\"%s\", nonce=\"%s\", uri=\"%s\", response=\"%s\"",
-          conn->username, realm, nonce, uri, response);
-      g_free (response);
+      qop = (gchar *) g_hash_table_lookup (conn->auth_params, "qop");
+      if (qop != NULL && digest_qop_has_auth (qop)) {
+        auth_string = digest_auth_string_qop (conn, method, realm, nonce, uri);
+      } else {
+        response =
+            gst_rtsp_generate_digest_auth_response (NULL, method, realm,
+            conn->username, conn->passwd, uri, nonce);
+        auth_string =
+            g_strdup_printf ("Digest username=\"%s\", "
+            "realm=\"%s\", nonce=\"%s\", uri=\"%s\", response=\"%s\"",
+            conn->username, realm, nonce, uri, response);
+        g_free (response);
+      }
 
       opaque = (gchar *) g_hash_table_lookup (conn->auth_params, "opaque");
       if (opaque) {
@@ -1943,13 +2014,19 @@ serialize_message (GstRTSPConnection * conn, GstRTSPMessage * message,
     case GST_RTSP_MESSAGE_REQUEST:
       str = g_string_new ("");
 
-      /* create request string, add CSeq */
-      g_string_append_printf (str, "%s %s RTSP/%s\r\n"
-          "CSeq: %d\r\n",
+      /* create request line */
+      g_string_append_printf (str, "%s %s RTSP/%s\r\n",
           gst_rtsp_method_as_text (message->type_data.request.method),
           message->type_data.request.uri,
-          gst_rtsp_version_as_text (message->type_data.request.version),
-          conn->cseq++);
+          gst_rtsp_version_as_text (message->type_data.request.version));
+      /* add CSeq header; also exposes the assigned value on the message so
+       * callers can read it back via gst_rtsp_message_get_header() */
+      {
+        gchar cseq_str[16];
+        g_snprintf (cseq_str, sizeof (cseq_str), "%d", conn->cseq++);
+        gst_rtsp_message_remove_header (message, GST_RTSP_HDR_CSEQ, -1);
+        gst_rtsp_message_add_header (message, GST_RTSP_HDR_CSEQ, cseq_str);
+      }
       /* add session id if we have one */
       if (conn->session_id[0] != '\0') {
         gst_rtsp_message_remove_header (message, GST_RTSP_HDR_SESSION, -1);
@@ -2129,7 +2206,9 @@ gst_rtsp_connection_send_messages_usec (GstRTSPConnection * conn,
                 &serialized_messages[i])))
       goto no_message;
 
-    if (conn->tunneled) {
+    if (conn->tunneled
+        && !(conn->backchannel_method == GST_RTSP_BACKCHANNEL_HTTP_METHOD_GET
+            && serialized_messages[i].data_is_data_header)) {
       gint state = 0, save = 0;
       gchar *base64_buffer, *out_buffer;
       gsize written = 0;
@@ -2232,9 +2311,20 @@ gst_rtsp_connection_send_messages_usec (GstRTSPConnection * conn,
   set_write_socket_timeout (conn, timeout);
 
   cancellable = get_cancellable (conn);
-  res =
-      writev_bytes (conn->output_stream, vectors, n_vectors, &bytes_written,
-      TRUE, cancellable);
+
+  {
+    GOutputStream *target_stream = conn->output_stream;
+
+    if (conn->tunneled
+        && conn->backchannel_method == GST_RTSP_BACKCHANNEL_HTTP_METHOD_GET
+        && n_messages == 1 && messages[0].type == GST_RTSP_MESSAGE_DATA) {
+      target_stream = g_io_stream_get_output_stream (conn->stream0);
+    }
+
+    res =
+        writev_bytes (target_stream, vectors, n_vectors, &bytes_written,
+        TRUE, cancellable);
+  }
   g_clear_object (&cancellable);
 
   clear_write_socket_timeout (conn);
@@ -2734,7 +2824,9 @@ build_next (GstRTSPBuilder * builder, GstRTSPMessage * message,
             if (errno != 0 || content_length_parsed < 0) {
               res = GST_RTSP_EPARSE;
               goto invalid_body_len;
-            } else if (content_length_parsed > conn->content_length_limit) {
+            } else if (content_length_parsed > conn->content_length_limit ||
+                content_length_parsed >= G_MAXUINT) {
+              /* The body size, including its trailing NUL, must fit in guint. */
               res = GST_RTSP_ENOMEM;
               goto invalid_body_len;
             }
@@ -3092,6 +3184,9 @@ gst_rtsp_connection_close (GstRTSPConnection * conn)
   g_free (conn->passwd);
   conn->passwd = NULL;
   gst_rtsp_connection_clear_auth_params (conn);
+  g_free (conn->digest_nonce);
+  conn->digest_nonce = NULL;
+  conn->digest_nc = 0;
   conn->timeout = 60;
   conn->cseq = 0;
   conn->session_id[0] = '\0';
@@ -3574,8 +3669,12 @@ gst_rtsp_connection_set_qos_dscp (GstRTSPConnection * conn, guint qos_dscp)
  * @limit: Content-Length limit
  *
  * Configure @conn to use the specified Content-Length limit.
+ * The default is 10 MiB (10485760 bytes). Applications requiring larger bodies
+ * can explicitly increase this limit for trusted peers.
  * Both requests and responses are validated. If content-length is
- * exceeded, ENOMEM error will be returned.
+ * exceeded, #GST_RTSP_ENOMEM will be returned before allocating the body.
+ * Regardless of @limit, the body size including its trailing NUL must fit
+ * in a #guint.
  *
  * Since: 1.18
  */
@@ -3781,6 +3880,51 @@ gst_rtsp_connection_get_ignore_x_server_reply (const GstRTSPConnection * conn)
   g_return_val_if_fail (conn != NULL, FALSE);
 
   return conn->ignore_x_server_reply;
+}
+
+/**
+ * gst_rtsp_connection_set_backchannel_method:
+ * @conn: a #GstRTSPConnection
+ * @method: the #GstRTSPBackchannelHttpMethod to use
+ *
+ * Set the HTTP method for sending backchannel interleaved data in tunnel mode.
+ *
+ * %GST_RTSP_BACKCHANNEL_HTTP_METHOD_POST sends data base64-encoded via the POST
+ * connection (default). %GST_RTSP_BACKCHANNEL_HTTP_METHOD_GET sends data as raw
+ * binary on the GET connection, which is required for compatibility with
+ * some servers that only parse RTSP text commands from POST and cannot
+ * process interleaved RTP data there.
+ *
+ * This has no effect when not using HTTP tunneling.
+ *
+ * Since: 1.30
+ */
+void
+gst_rtsp_connection_set_backchannel_method (GstRTSPConnection * conn,
+    GstRTSPBackchannelHttpMethod method)
+{
+  g_return_if_fail (conn != NULL);
+
+  conn->backchannel_method = method;
+}
+
+/**
+ * gst_rtsp_connection_get_backchannel_method:
+ * @conn: a #GstRTSPConnection
+ *
+ * Get the HTTP method used for sending backchannel interleaved data in
+ * tunnel mode.
+ *
+ * Returns: the #GstRTSPBackchannelHttpMethod currently set.
+ *
+ * Since: 1.30
+ */
+GstRTSPBackchannelHttpMethod
+gst_rtsp_connection_get_backchannel_method (const GstRTSPConnection * conn)
+{
+  g_return_val_if_fail (conn != NULL, GST_RTSP_BACKCHANNEL_HTTP_METHOD_POST);
+
+  return conn->backchannel_method;
 }
 
 /**

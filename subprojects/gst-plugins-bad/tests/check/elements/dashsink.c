@@ -25,6 +25,7 @@
 #endif
 
 #include <glib/gstdio.h>
+#include <gio/gio.h>
 
 #include <gst/check/gstcheck.h>
 #include <gst/app/app.h>
@@ -107,8 +108,13 @@ run_pipeline (GstElement * pipeline, guint num_segments_expected,
   GstBus *bus = gst_element_get_bus (GST_ELEMENT (pipeline));
   GstMessage *msg;
   guint segments_seen = 0;
+  GstStateChangeReturn ret;
 
-  gst_element_set_state (pipeline, GST_STATE_PLAYING);
+  ret = gst_element_set_state (pipeline, GST_STATE_PLAYING);
+  if (ret == GST_STATE_CHANGE_ASYNC) {
+    ret = gst_element_get_state (pipeline, NULL, NULL, GST_CLOCK_TIME_NONE);
+    fail_unless (ret != GST_STATE_CHANGE_FAILURE);
+  }
   do {
     msg =
         gst_bus_poll (bus,
@@ -269,7 +275,7 @@ test_playback (const gchar * filename, GstClockTime exp_first_time,
 
   GST_DEBUG ("Playing back file %s", filename);
 
-  pipeline = gst_element_factory_make ("playbin", NULL);
+  pipeline = gst_element_factory_make ("playbin3", NULL);
   fail_if (pipeline == NULL);
 
   appsink = gst_element_factory_make ("appsink", NULL);
@@ -348,10 +354,107 @@ GST_START_TEST (test_dashsink_video_ts)
   fail_unless (count == 4, "Expected 4 output files, got %d", count);
 
   filename = g_build_filename (tmpdir, "dash.mpd", NULL);
-  // mpegtsmux generates a first PTS at 0.125 second and does not end at 3 seconds exactly.
-  test_playback (filename, 0.125 * GST_SECOND, 2.925 * GST_SECOND, 3,
-      durations);
+  test_playback (filename, 0, 2.8 * GST_SECOND, 3, durations);
   g_free (filename);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_dashsink_mpd_open_failure)
+{
+  GstMessage *msg;
+  GstElement *pipeline;
+  GstElement *sink;
+  GError *err = NULL;
+
+  pipeline =
+      gst_parse_launch
+      ("dashsink name=dashsink videotestsrc num-buffers=15 ! video/x-raw,width=80,height=64,framerate=5/1 ! openh264enc ! dashsink.video_0",
+      NULL);
+  fail_if (pipeline == NULL);
+  sink = gst_bin_get_by_name (GST_BIN (pipeline), "dashsink");
+  fail_if (sink == NULL);
+
+  /* The MPD cannot be created in a directory that does not exist */
+  g_object_set (G_OBJECT (sink), "mpd-root-path", tmpdir,
+      "mpd-filename", "missing/dash.mpd", "target-duration", 1, NULL);
+  g_object_unref (sink);
+
+  msg = run_pipeline (pipeline, 0, NULL);
+  fail_unless (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_ERROR);
+  gst_message_parse_error (msg, &err, NULL);
+  fail_unless (g_error_matches (err, GST_RESOURCE_ERROR,
+          GST_RESOURCE_ERROR_OPEN_WRITE));
+  g_error_free (err);
+  gst_message_unref (msg);
+
+  gst_object_unref (pipeline);
+}
+
+GST_END_TEST;
+
+typedef struct
+{
+  gint writers;
+  gint overlapped;
+  gint first_write;
+} MpdWriteCheck;
+
+static GOutputStream *
+playlist_stream_cb (GstElement * sink, const gchar * location,
+    MpdWriteCheck * check)
+{
+  gint64 deadline;
+
+  if (g_atomic_int_add (&check->writers, 1) > 0)
+    g_atomic_int_set (&check->overlapped, 1);
+
+  /* Hold the first write to give the other stream's writer time to come in */
+  if (g_atomic_int_compare_and_exchange (&check->first_write, 1, 0)) {
+    deadline = g_get_monotonic_time () + 500 * G_TIME_SPAN_MILLISECOND;
+    while (!g_atomic_int_get (&check->overlapped)
+        && g_get_monotonic_time () < deadline)
+      g_usleep (10 * G_TIME_SPAN_MILLISECOND);
+  }
+
+  g_atomic_int_add (&check->writers, -1);
+
+  /* Let the default handler open the file */
+  return NULL;
+}
+
+GST_START_TEST (test_dashsink_mpd_writes_serialized)
+{
+  GstMessage *msg;
+  GstElement *pipeline;
+  GstElement *sink;
+  MpdWriteCheck check = {.first_write = 1 };
+
+  /* Two streams close their fragments at the same running times */
+  pipeline =
+      gst_parse_launch
+      ("dashsink name=dashsink "
+      "videotestsrc num-buffers=10 ! video/x-raw,width=80,height=64,framerate=5/1 ! openh264enc ! dashsink.video_0 "
+      "videotestsrc num-buffers=10 ! video/x-raw,width=80,height=64,framerate=5/1 ! openh264enc ! dashsink.video_1",
+      NULL);
+  fail_if (pipeline == NULL);
+  sink = gst_bin_get_by_name (GST_BIN (pipeline), "dashsink");
+  fail_if (sink == NULL);
+
+  g_object_set (G_OBJECT (sink), "mpd-root-path", tmpdir,
+      "target-duration", 1, NULL);
+  g_signal_connect (sink, "get-playlist-stream",
+      G_CALLBACK (playlist_stream_cb), &check);
+  g_object_unref (sink);
+
+  msg = run_pipeline (pipeline, 0, NULL);
+  fail_unless (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_EOS);
+  gst_message_unref (msg);
+
+  gst_object_unref (pipeline);
+
+  fail_if (g_atomic_int_get (&check.overlapped),
+      "Two threads wrote the MPD at the same time");
 }
 
 GST_END_TEST;
@@ -374,6 +477,8 @@ dashsink_suite (void)
   if (have_h264) {
     tcase_add_checked_fixture (tc_chain, tempdir_setup, tempdir_cleanup);
     tcase_add_test (tc_chain, test_dashsink_video_ts);
+    tcase_add_test (tc_chain, test_dashsink_mpd_open_failure);
+    tcase_add_test (tc_chain, test_dashsink_mpd_writes_serialized);
   } else {
     GST_INFO ("Skipping tests, missing plugins: openh264enc");
   }
@@ -381,4 +486,4 @@ dashsink_suite (void)
   return s;
 }
 
-GST_CHECK_MAIN (dashsink);
+GST_CHECK_MAIN_WITH_PLATFORM_MAIN_LOOP (dashsink);

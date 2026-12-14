@@ -76,6 +76,7 @@
 #include <glib/gstdio.h>
 #include <gst/video/video.h>
 #include "gstsplitmuxsink.h"
+#include "location-utils.h"
 
 GST_DEBUG_CATEGORY_STATIC (splitmux_debug);
 #define GST_CAT_DEFAULT splitmux_debug
@@ -237,7 +238,8 @@ static GstStateChangeReturn gst_splitmux_sink_change_state (GstElement *
     element, GstStateChange transition);
 
 static void bus_handler (GstBin * bin, GstMessage * msg);
-static void set_next_filename (GstSplitMuxSink * splitmux, MqStreamCtx * ctx);
+static gboolean set_next_filename (GstSplitMuxSink * splitmux,
+    MqStreamCtx * ctx);
 static GstFlowReturn start_next_fragment (GstSplitMuxSink * splitmux,
     MqStreamCtx * ctx);
 static void mq_stream_ctx_free (MqStreamCtx * ctx);
@@ -248,6 +250,9 @@ static GstElement *create_element (GstSplitMuxSink * splitmux,
     const gchar * factory, const gchar * name, gboolean locked);
 
 static void do_async_done (GstSplitMuxSink * splitmux);
+
+static void video_time_code_replace (GstVideoTimeCode ** old_tc,
+    GstVideoTimeCode * new_tc);
 
 static GstClockTime calculate_next_max_timecode (GstSplitMuxSink * splitmux,
     const GstVideoTimeCode * cur_tc, GstClockTime running_time,
@@ -262,6 +267,7 @@ mq_stream_buf_new (void)
 static void
 mq_stream_buf_free (MqStreamBuf * data)
 {
+  g_clear_pointer (&data->tc, gst_video_time_code_free);
   g_free (data);
 }
 
@@ -296,6 +302,14 @@ input_gop_free (InputGop * gop)
 {
   g_clear_pointer (&gop->start_tc, gst_video_time_code_free);
   g_free (gop);
+}
+
+static void
+output_fragment_info_free (OutputFragmentInfo * info)
+{
+  g_clear_pointer (&info->start_tc, gst_video_time_code_free);
+  g_clear_pointer (&info->end_tc, gst_video_time_code_free);
+  g_free (info);
 }
 
 static void
@@ -1081,12 +1095,27 @@ my_segment_to_running_time (GstSegment * segment, GstClockTime val)
 static void
 mq_stream_ctx_reset (MqStreamCtx * ctx)
 {
+  ctx->flushing = FALSE;
+  ctx->in_eos = FALSE;
+  ctx->out_eos = FALSE;
+  ctx->out_eos_async_done = FALSE;
+  ctx->need_unblock = FALSE;
+  ctx->caps_change = FALSE;
+  ctx->cur_out_buffer = NULL;
+
+  ctx->out_fragment_start_runts = GST_CLOCK_STIME_NONE;
+  ctx->in_running_time = GST_CLOCK_STIME_NONE;
+  ctx->out_running_time = GST_CLOCK_STIME_NONE;
+  ctx->out_running_time_end = GST_CLOCK_STIME_NONE;
+
   gst_segment_init (&ctx->in_segment, GST_FORMAT_UNDEFINED);
   gst_segment_init (&ctx->out_segment, GST_FORMAT_UNDEFINED);
-  ctx->out_fragment_start_runts = ctx->in_running_time = ctx->out_running_time =
-      GST_CLOCK_STIME_NONE;
+
+  g_clear_pointer (&ctx->out_fragment_start_tc, gst_video_time_code_free);
+  g_clear_pointer (&ctx->out_tc, gst_video_time_code_free);
   g_queue_foreach (&ctx->queued_bufs, (GFunc) mq_stream_buf_free, NULL);
   g_queue_clear (&ctx->queued_bufs);
+  gst_clear_event (&ctx->pending_gap);
 }
 
 static MqStreamCtx *
@@ -1122,6 +1151,9 @@ mq_stream_ctx_free (MqStreamCtx * ctx)
   gst_object_unref (ctx->srcpad);
   g_queue_foreach (&ctx->queued_bufs, (GFunc) mq_stream_buf_free, NULL);
   g_queue_clear (&ctx->queued_bufs);
+  g_clear_pointer (&ctx->out_fragment_start_tc, gst_video_time_code_free);
+  g_clear_pointer (&ctx->out_tc, gst_video_time_code_free);
+  gst_clear_event (&ctx->pending_gap);
   g_free (ctx);
 }
 
@@ -1162,13 +1194,23 @@ send_fragment_opened_closed_msg (GstSplitMuxSink * splitmux, gboolean opened,
         out_fragment_info->last_running_time, "sink", GST_TYPE_ELEMENT,
         sink, NULL);
 
+    if (out_fragment_info->start_tc)
+      gst_structure_set (s, "start-timecode", GST_TYPE_VIDEO_TIME_CODE,
+          out_fragment_info->start_tc, NULL);
+
     if (!opened) {
       GstClockTime offset = out_fragment_info->fragment_offset;
       GstClockTime duration = out_fragment_info->fragment_duration;
+      GstClockTime reference_duration = out_fragment_info->reference_duration;
 
       gst_structure_set (s,
           "fragment-offset", GST_TYPE_CLOCK_TIME, offset,
-          "fragment-duration", GST_TYPE_CLOCK_TIME, duration, NULL);
+          "fragment-duration", GST_TYPE_CLOCK_TIME, duration,
+          "reference-duration", GST_TYPE_CLOCK_TIME, reference_duration, NULL);
+
+      if (out_fragment_info->end_tc)
+        gst_structure_set (s, "end-timecode", GST_TYPE_VIDEO_TIME_CODE,
+            out_fragment_info->end_tc, NULL);
     }
     GstMessage *msg = gst_message_new_element (GST_OBJECT (splitmux), s);
     gst_element_post_message (GST_ELEMENT_CAST (splitmux), msg);
@@ -1280,6 +1322,8 @@ update_output_fragment_info (GstSplitMuxSink * splitmux)
       splitmux->out_fragment_start_runts - splitmux->out_start_runts;
 
   GstClockTime duration = GST_CLOCK_TIME_NONE;
+  GstClockTime reference_duration = GST_CLOCK_TIME_NONE;
+  MqStreamCtx *ref = splitmux->reference_ctx;
 
   /* Look for the largest duration across all streams */
   for (GList * item = splitmux->contexts; item; item = item->next) {
@@ -1293,18 +1337,53 @@ update_output_fragment_info (GstSplitMuxSink * splitmux)
     }
   }
 
+  if (ref && GST_CLOCK_STIME_IS_VALID (ref->out_fragment_start_runts)
+      && GST_CLOCK_STIME_IS_VALID (ref->out_running_time_end)
+      && ref->out_running_time_end > ref->out_fragment_start_runts) {
+    reference_duration =
+        ref->out_running_time_end - ref->out_fragment_start_runts;
+  }
+
   GST_LOG_OBJECT (splitmux,
-      "Updating fragment info with reference TS %" GST_STIME_FORMAT
-      " with fragment-offset %" GST_TIMEP_FORMAT
-      " and fragment-duration %" GST_TIMEP_FORMAT,
-      GST_STIME_ARGS (splitmux->reference_ctx->out_running_time),
-      &offset, &duration);
+      "Updating fragment info for fragment %u with reference TS %"
+      GST_STIME_FORMAT " with fragment-offset %" GST_TIMEP_FORMAT
+      " and fragment-duration %" GST_TIMEP_FORMAT
+      " and reference-duration %" GST_TIMEP_FORMAT, splitmux->cur_fragment_id,
+      GST_STIME_ARGS (splitmux->reference_ctx->out_running_time), &offset,
+      &duration, &reference_duration);
+
+#ifndef GST_DISABLE_GST_DEBUG
+  {
+    gchar *start_tc = NULL, *end_tc = NULL;
+
+    if (splitmux->reference_ctx->out_fragment_start_tc)
+      start_tc =
+          gst_video_time_code_to_string (splitmux->
+          reference_ctx->out_fragment_start_tc);
+
+    if (splitmux->reference_ctx->out_tc)
+      end_tc = gst_video_time_code_to_string (splitmux->reference_ctx->out_tc);
+
+    GST_LOG_OBJECT (splitmux,
+        "Have start timecode %s and end timecode %s",
+        GST_STR_NULL (start_tc), GST_STR_NULL (end_tc));
+
+    g_free (start_tc);
+    g_free (end_tc);
+  }
+#endif
 
   splitmux->out_fragment_info.fragment_id = splitmux->cur_fragment_id;
   splitmux->out_fragment_info.last_running_time =
       splitmux->reference_ctx->out_running_time;
   splitmux->out_fragment_info.fragment_offset = offset;
   splitmux->out_fragment_info.fragment_duration = duration;
+  splitmux->out_fragment_info.reference_duration = reference_duration;
+
+  video_time_code_replace (&splitmux->out_fragment_info.start_tc,
+      splitmux->reference_ctx->out_fragment_start_tc);
+  video_time_code_replace (&splitmux->out_fragment_info.end_tc,
+      splitmux->reference_ctx->out_tc);
 }
 
 /* Called with splitmux lock held to check if this output
@@ -1372,8 +1451,15 @@ complete_or_wait_on_out (GstSplitMuxSink * splitmux, MqStreamCtx * ctx)
               OutputFragmentInfo *sink_fragment_info =
                   g_new (OutputFragmentInfo, 1);
               *sink_fragment_info = splitmux->out_fragment_info;
+              if (sink_fragment_info->start_tc)
+                sink_fragment_info->start_tc =
+                    gst_video_time_code_copy (sink_fragment_info->start_tc);
+              if (sink_fragment_info->end_tc)
+                sink_fragment_info->end_tc =
+                    gst_video_time_code_copy (sink_fragment_info->end_tc);
               g_object_set_qdata_full (G_OBJECT (splitmux->sink),
-                  SINK_FRAGMENT_INFO, sink_fragment_info, g_free);
+                  SINK_FRAGMENT_INFO, sink_fragment_info,
+                  (GDestroyNotify) output_fragment_info_free);
 
               /* We must set EOS asynchronously at this point. We cannot defer
                * it, because we need all contexts to wake up, for the
@@ -1888,6 +1974,9 @@ handle_mq_output (GstPad * pad, GstPadProbeInfo * info, MqStreamCtx * ctx)
         }
         /* This is in the case the muxer doesn't allow this change of caps */
         GST_SPLITMUX_LOCK (splitmux);
+        if (splitmux->output_state == SPLITMUX_OUTPUT_STATE_STOPPED)
+          goto beach;
+
         locked = TRUE;
         ctx->caps_change = TRUE;
 
@@ -1996,7 +2085,7 @@ handle_mq_output (GstPad * pad, GstPadProbeInfo * info, MqStreamCtx * ctx)
     if (GST_CLOCK_TIME_IS_VALID (buf_info->duration)) {
       end_run_ts += buf_info->duration;
     }
-    if (!GST_CLOCK_TIME_IS_VALID (ctx->out_running_time_end) ||
+    if (!GST_CLOCK_STIME_IS_VALID (ctx->out_running_time_end) ||
         end_run_ts > ctx->out_running_time_end) {
       ctx->out_running_time_end = end_run_ts;
 
@@ -2004,6 +2093,49 @@ handle_mq_output (GstPad * pad, GstPadProbeInfo * info, MqStreamCtx * ctx)
       GST_LOG_OBJECT (splitmux,
           "Pad %" GST_PTR_FORMAT " fragment duration now %" GST_STIMEP_FORMAT,
           pad, &duration);
+    }
+  }
+
+  if (buf_info->tc) {
+    if (!ctx->out_fragment_start_tc) {
+      ctx->out_fragment_start_tc = gst_video_time_code_copy (buf_info->tc);
+    } else if (gst_video_time_code_compare (ctx->out_fragment_start_tc,
+            buf_info->tc) > 0) {
+      guint64 frames_old, frames_new;
+
+      frames_old =
+          gst_video_time_code_nsec_since_daily_jam (ctx->out_fragment_start_tc);
+      frames_new = gst_video_time_code_nsec_since_daily_jam (buf_info->tc);
+
+      // Only consider it an earlier timecode if it is less than 100 frames in the
+      // past, otherwise this is going to be a timecode wraparound or some other
+      // kind of discontinuity.
+      if (frames_old - frames_new < 100) {
+        g_clear_pointer (&ctx->out_fragment_start_tc, gst_video_time_code_free);
+        ctx->out_fragment_start_tc = gst_video_time_code_copy (buf_info->tc);
+      }
+    }
+
+    if (!ctx->out_tc) {
+      ctx->out_tc = gst_video_time_code_copy (buf_info->tc);
+    } else if (gst_video_time_code_compare (ctx->out_tc, buf_info->tc) < 0) {
+      g_clear_pointer (&ctx->out_tc, gst_video_time_code_free);
+      ctx->out_tc = gst_video_time_code_copy (buf_info->tc);
+    } else if (gst_video_time_code_compare (ctx->out_tc, buf_info->tc) > 0) {
+      gdouble fps;
+      guint64 frames_old, frames_new;
+
+      frames_old = gst_video_time_code_nsec_since_daily_jam (ctx->out_tc);
+      frames_new = gst_video_time_code_nsec_since_daily_jam (buf_info->tc);
+      gst_util_fraction_to_double (ctx->out_tc->config.fps_n,
+          ctx->out_tc->config.fps_d, &fps);
+
+      // Only consider it a later timecode if it is more than 23h58m in the
+      // past (wraparound), otherwise this is probably just frame reordering.
+      if (frames_old - frames_new > (23 * 60 + 58) * 60 * fps) {
+        g_clear_pointer (&ctx->out_tc, gst_video_time_code_free);
+        ctx->out_tc = gst_video_time_code_copy (buf_info->tc);
+      }
     }
   }
 #ifndef GST_DISABLE_GST_DEBUG
@@ -2071,6 +2203,9 @@ restart_context (MqStreamCtx * ctx, GstSplitMuxSink * splitmux)
   ctx->out_eos = GST_PAD_IS_EOS (ctx->srcpad);
   ctx->out_eos_async_done = ctx->out_eos;
   ctx->out_fragment_start_runts = GST_CLOCK_STIME_NONE;
+  video_time_code_replace (&ctx->out_fragment_start_tc,
+      splitmux->fragment_start_tc);
+  g_clear_pointer (&ctx->out_tc, gst_video_time_code_free);
 
   gst_object_unref (peer);
 }
@@ -2199,6 +2334,7 @@ start_next_fragment (GstSplitMuxSink * splitmux, MqStreamCtx * ctx)
         || splitmux->cur_fragment_id != splitmux->start_index) {
       gchar *newname;
       GstElement *new_sink, *new_muxer;
+      gint eos_from_us;
 
       GST_DEBUG_OBJECT (splitmux, "Starting fragment %u",
           splitmux->next_fragment_id);
@@ -2243,15 +2379,16 @@ start_next_fragment (GstSplitMuxSink * splitmux, MqStreamCtx * ctx)
       g_list_foreach (splitmux->contexts, (GFunc) relink_context, splitmux);
       gst_element_link (new_muxer, new_sink);
 
-      if (g_object_get_qdata ((GObject *) sink, EOS_FROM_US)) {
-        if (GPOINTER_TO_INT (g_object_get_qdata ((GObject *) sink,
-                    EOS_FROM_US)) == 2) {
-          _lock_and_set_to_null (muxer, splitmux);
-          _lock_and_set_to_null (sink, splitmux);
-        } else {
-          g_object_set_qdata ((GObject *) sink, EOS_FROM_US,
-              GINT_TO_POINTER (2));
-        }
+      GST_SPLITMUX_LOCK (splitmux);
+      eos_from_us =
+          GPOINTER_TO_INT (g_object_get_qdata ((GObject *) sink, EOS_FROM_US));
+      if (eos_from_us == 1)
+        g_object_set_qdata ((GObject *) sink, EOS_FROM_US, GINT_TO_POINTER (2));
+      GST_SPLITMUX_UNLOCK (splitmux);
+
+      if (eos_from_us == 2) {
+        _lock_and_set_to_null (muxer, splitmux);
+        _lock_and_set_to_null (sink, splitmux);
       }
       gst_object_unref (muxer);
       gst_object_unref (sink);
@@ -2290,7 +2427,9 @@ start_next_fragment (GstSplitMuxSink * splitmux, MqStreamCtx * ctx)
   }
 
   GST_SPLITMUX_LOCK (splitmux);
-  set_next_filename (splitmux, ctx);
+  if (!set_next_filename (splitmux, ctx))
+    goto fail_next_filename_with_lock_held;
+
   splitmux->next_fragment_id++;
   splitmux->muxed_out_bytes = 0;
   splitmux->out_fragment_start_runts = GST_CLOCK_STIME_NONE;
@@ -2334,6 +2473,11 @@ start_next_fragment (GstSplitMuxSink * splitmux, MqStreamCtx * ctx)
   g_object_set_qdata ((GObject *) sink, SENT_FRAGMENT_CLOSED, NULL);
   send_fragment_opened_closed_msg (splitmux, TRUE, sink);
 
+  /* We released the splitmux lock above - need to re-check that we didn't get shut down
+   * before updating the state */
+  if (splitmux->output_state == SPLITMUX_OUTPUT_STATE_STOPPED)
+    return GST_FLOW_FLUSHING;
+
   /* FIXME: Is this always the correct next state? */
   GST_LOG_OBJECT (splitmux, "Resetting state to AWAITING_COMMAND");
   splitmux->output_state = SPLITMUX_OUTPUT_STATE_AWAITING_COMMAND;
@@ -2348,6 +2492,14 @@ fail:
   GST_SPLITMUX_STATE_UNLOCK (splitmux);
   GST_ELEMENT_ERROR (splitmux, RESOURCE, SETTINGS,
       ("Could not create the new muxer/sink"), NULL);
+  return GST_FLOW_ERROR;
+
+fail_next_filename_with_lock_held:
+  gst_object_unref (sink);
+  gst_object_unref (muxer);
+
+  GST_SPLITMUX_STATE_UNLOCK (splitmux);
+  splitmux->switching_fragment = FALSE;
   return GST_FLOW_ERROR;
 
 fail_output:
@@ -2430,7 +2582,7 @@ bus_handler (GstBin * bin, GstMessage * message)
             "Passing EOS message. Output state %d max_out_running_time %"
             GST_STIME_FORMAT, splitmux->output_state,
             GST_STIME_ARGS (splitmux->max_out_running_time));
-      } else {
+      } else if (splitmux->output_state != SPLITMUX_OUTPUT_STATE_STOPPED) {
         GST_DEBUG_OBJECT (splitmux, "Caught EOS at end of fragment, dropping");
         splitmux->output_state = SPLITMUX_OUTPUT_STATE_START_NEXT_FILE;
         GST_SPLITMUX_BROADCAST_OUTPUT (splitmux);
@@ -2587,7 +2739,8 @@ need_new_fragment (GstSplitMuxSink * splitmux,
 
   if (splitmux->tc_interval) {
     GstClockTimeDiff next_gop_start_time =
-        next_gop ? next_gop->start_time : splitmux->max_in_running_time;
+        next_gop ? next_gop->start_time :
+        MAX (splitmux->max_in_running_time_end, splitmux->max_in_running_time);
 
     if (GST_CLOCK_TIME_IS_VALID (splitmux->next_fragment_start_tc_time) &&
         GST_CLOCK_STIME_IS_VALID (next_gop_start_time) &&
@@ -2650,11 +2803,11 @@ video_time_code_replace (GstVideoTimeCode ** old_tc, GstVideoTimeCode * new_tc)
  * Assess if mq contents overflowed the current file
  *   -> If yes, need to switch to new file
  *   -> if no, set max_out_running_time to let this GOP in and
- *      go to COLLECTING_GOP_START state
+ *      move to the next input state
  */
 static void
 handle_gathered_gop (GstSplitMuxSink * splitmux, const InputGop * gop,
-    GstClockTimeDiff next_gop_start_time, GstClockTimeDiff max_out_running_time)
+    GstClockTimeDiff gop_end_time, GstClockTimeDiff max_out_running_time)
 {
   guint64 queued_bytes;
   GstClockTimeDiff queued_time = 0;
@@ -2668,7 +2821,7 @@ handle_gathered_gop (GstSplitMuxSink * splitmux, const InputGop * gop,
    * but extra pieces won't be released to the muxer beyond the reference
    * stream cut-off anyway - so it forms the limit. */
   queued_bytes = splitmux->fragment_total_bytes + gop->total_bytes;
-  queued_time = next_gop_start_time;
+  queued_time = gop_end_time;
   /* queued_gop_time tracks how much unwritten data there is waiting to
    * be written to this fragment including this GOP */
   if (splitmux->reference_ctx->out_running_time != GST_CLOCK_STIME_NONE)
@@ -2678,10 +2831,10 @@ handle_gathered_gop (GstSplitMuxSink * splitmux, const InputGop * gop,
 
   GST_LOG_OBJECT (splitmux, " queued_bytes %" G_GUINT64_FORMAT, queued_bytes);
   GST_LOG_OBJECT (splitmux, "mq at TS %" GST_STIME_FORMAT
-      " bytes %" G_GUINT64_FORMAT " in next gop start time %" GST_STIME_FORMAT
+      " bytes %" G_GUINT64_FORMAT " in gop end time %" GST_STIME_FORMAT
       " gop start time %" GST_STIME_FORMAT,
       GST_STIME_ARGS (queued_time), queued_bytes,
-      GST_STIME_ARGS (next_gop_start_time), GST_STIME_ARGS (gop->start_time));
+      GST_STIME_ARGS (gop_end_time), GST_STIME_ARGS (gop->start_time));
 
   if (queued_gop_time < 0) {
     GST_WARNING_OBJECT (splitmux,
@@ -2734,11 +2887,11 @@ handle_gathered_gop (GstSplitMuxSink * splitmux, const InputGop * gop,
   }
 
   /* And set up to collect the next GOP */
-  if (max_out_running_time != G_MAXINT64) {
-    splitmux->input_state = SPLITMUX_INPUT_STATE_COLLECTING_GOP_START;
-  } else {
+  if (max_out_running_time == G_MAXINT64) {
     /* This is probably already the current state, but just in case: */
     splitmux->input_state = SPLITMUX_INPUT_STATE_FINISHING_UP;
+  } else if (!splitmux->reference_ctx->in_eos) {
+    splitmux->input_state = SPLITMUX_INPUT_STATE_COLLECTING_GOP_START;
   }
 
   /* And wake all input contexts to send a wake-up event */
@@ -2808,6 +2961,7 @@ check_completed_gop (GstSplitMuxSink * splitmux, MqStreamCtx * ctx)
     GstClockTimeDiff next_gop_start = GST_CLOCK_STIME_NONE;
 
     if (splitmux->input_state == SPLITMUX_INPUT_STATE_WAITING_GOP_COLLECT) {
+      GstClockTimeDiff gop_end_time;
       GstClockTimeDiff max_out_running_time;
       gboolean ready = TRUE;
       InputGop *gop;
@@ -2838,11 +2992,14 @@ check_completed_gop (GstSplitMuxSink * splitmux, MqStreamCtx * ctx)
             GST_STIME_ARGS (gop->start_time),
             GST_STIME_ARGS (next_gop->start_time));
         next_gop_start = next_gop->start_time;
-        max_out_running_time =
-            splitmux->reference_ctx->in_eos ? G_MAXINT64 : next_gop->start_time;
+        gop_end_time = next_gop->start_time;
+        max_out_running_time = next_gop->start_time;
       } else if (!next_gop) {
         GST_LOG_OBJECT (splitmux, "Reference context is EOS");
         next_gop_start = splitmux->max_in_running_time;
+        gop_end_time =
+            MAX (splitmux->max_in_running_time_end,
+            splitmux->max_in_running_time);
         max_out_running_time = G_MAXINT64;
       } else if (!gop) {
         GST_LOG_OBJECT (splitmux, "No further GOPs finished collecting");
@@ -2880,8 +3037,7 @@ check_completed_gop (GstSplitMuxSink * splitmux, MqStreamCtx * ctx)
         GST_DEBUG_OBJECT (splitmux,
             "Collected GOP is complete. Processing (ctx %p)", ctx);
         /* All pads have a complete GOP, release it into the multiqueue */
-        handle_gathered_gop (splitmux, gop, next_gop_start,
-            max_out_running_time);
+        handle_gathered_gop (splitmux, gop, gop_end_time, max_out_running_time);
 
         g_queue_pop_head (&splitmux->pending_input_gops);
         input_gop_free (gop);
@@ -2892,6 +3048,8 @@ check_completed_gop (GstSplitMuxSink * splitmux, MqStreamCtx * ctx)
                 TRUE, FALSE)) {
           g_atomic_int_set (&(splitmux->do_split_next_gop), TRUE);
         }
+
+        continue;
       }
     }
 
@@ -2925,6 +3083,7 @@ handle_mq_input (GstPad * pad, GstPadProbeInfo * info, MqStreamCtx * ctx)
   GstBuffer *buf;
   MqStreamBuf *buf_info = NULL;
   GstClockTime ts, pts, dts;
+  GstVideoTimeCodeMeta *tc_meta;
   GstClockTimeDiff running_time, running_time_pts, running_time_dts;
   gboolean loop_again;
   gboolean keyframe = FALSE;
@@ -3124,10 +3283,15 @@ handle_mq_input (GstPad * pad, GstPadProbeInfo * info, MqStreamCtx * ctx)
     running_time = ctx->in_running_time;
   }
 
-  if (GST_CLOCK_TIME_IS_VALID (pts))
-    running_time_pts = my_segment_to_running_time (&ctx->in_segment, pts);
-  else
-    running_time_pts = GST_CLOCK_STIME_NONE;
+  running_time_pts = my_segment_to_running_time (&ctx->in_segment, pts);
+  if (!GST_CLOCK_STIME_IS_VALID (running_time_pts)
+      && ctx->is_reference
+      && GST_CLOCK_STIME_IS_VALID (splitmux->max_in_running_time_dts)) {
+    GST_ELEMENT_ERROR (splitmux, STREAM, FAILED, (NULL),
+        ("%" GST_PTR_FORMAT "has no valid PTS. Bailing.", buf));
+    ret = GST_FLOW_ERROR;
+    goto beach;
+  }
 
   if (GST_CLOCK_TIME_IS_VALID (dts)) {
     running_time_dts = my_segment_to_running_time (&ctx->in_segment, dts);
@@ -3149,13 +3313,16 @@ handle_mq_input (GstPad * pad, GstPadProbeInfo * info, MqStreamCtx * ctx)
   GST_LOG_OBJECT (pad, "in running time now %" GST_STIME_FORMAT,
       GST_STIME_ARGS (ctx->in_running_time));
 
+  tc_meta = gst_buffer_get_video_time_code_meta (buf);
+
   buf_info->run_ts = ctx->in_running_time;
   buf_info->buf_size = gst_buffer_get_size (buf);
   buf_info->duration = GST_BUFFER_DURATION (buf);
+  if (tc_meta)
+    buf_info->tc = gst_video_time_code_copy (&tc_meta->tc);
 
   if (ctx->is_reference) {
     InputGop *gop = NULL;
-    GstVideoTimeCodeMeta *tc_meta = gst_buffer_get_video_time_code_meta (buf);
 
     /* initialize fragment_start_time if it was not set yet (i.e. for the
      * first fragment), or otherwise set it to the minimum observed time */
@@ -3314,6 +3481,14 @@ handle_mq_input (GstPad * pad, GstPadProbeInfo * info, MqStreamCtx * ctx)
 
           if (ctx->in_running_time > splitmux->max_in_running_time)
             splitmux->max_in_running_time = ctx->in_running_time;
+          if (GST_CLOCK_STIME_IS_VALID (running_time)) {
+            GstClockTimeDiff end_running_time = running_time;
+
+            if (GST_CLOCK_TIME_IS_VALID (buf_info->duration))
+              end_running_time += buf_info->duration;
+            splitmux->max_in_running_time_end =
+                MAX (splitmux->max_in_running_time_end, end_running_time);
+          }
           if (running_time_dts > splitmux->max_in_running_time_dts)
             splitmux->max_in_running_time_dts = running_time_dts;
 
@@ -4055,12 +4230,13 @@ fail:
 #ifdef __GNUC__
 #pragma GCC diagnostic ignored "-Wformat-nonliteral"
 #endif
-static void
+static gboolean
 set_next_filename (GstSplitMuxSink * splitmux, MqStreamCtx * ctx)
 {
   gchar *fname = NULL;
   GstSample *sample;
   GstCaps *caps;
+  gboolean res = TRUE;
 
   gst_splitmux_sink_ensure_max_files (splitmux);
 
@@ -4082,9 +4258,15 @@ set_next_filename (GstSplitMuxSink * splitmux, MqStreamCtx * ctx)
         splitmux->next_fragment_id, &fname);
   }
 
-  if (!fname) {
-    fname = splitmux->location ?
-        g_strdup_printf (splitmux->location, splitmux->next_fragment_id) : NULL;
+  if (fname == NULL && splitmux->location != NULL) {
+    fname = multifile_utils_printf_string_from_template (splitmux,
+        splitmux->location, splitmux->next_fragment_id);
+
+    if (fname == NULL) {
+      GST_ELEMENT_ERROR (splitmux, RESOURCE, SETTINGS,
+          ("Invalid location"), ("%s", splitmux->location));
+      res = FALSE;
+    }
   }
 
   if (fname) {
@@ -4096,6 +4278,8 @@ set_next_filename (GstSplitMuxSink * splitmux, MqStreamCtx * ctx)
     g_free (fname);
   }
   splitmux->cur_fragment_id = splitmux->next_fragment_id;
+
+  return res;
 }
 
 /* called with GST_SPLITMUX_LOCK */
@@ -4146,11 +4330,13 @@ static void
 gst_splitmux_sink_reset (GstSplitMuxSink * splitmux)
 {
   splitmux->max_in_running_time = GST_CLOCK_STIME_NONE;
+  splitmux->max_in_running_time_end = GST_CLOCK_STIME_NONE;
   splitmux->max_in_running_time_dts = GST_CLOCK_STIME_NONE;
 
   splitmux->fragment_start_time = GST_CLOCK_STIME_NONE;
   splitmux->fragment_start_time_pts = GST_CLOCK_STIME_NONE;
   g_clear_pointer (&splitmux->fragment_start_tc, gst_video_time_code_free);
+  splitmux->next_fragment_start_tc_time = GST_CLOCK_TIME_NONE;
 
   g_queue_foreach (&splitmux->pending_input_gops, (GFunc) input_gop_free, NULL);
   g_queue_clear (&splitmux->pending_input_gops);
@@ -4160,6 +4346,7 @@ gst_splitmux_sink_reset (GstSplitMuxSink * splitmux)
   splitmux->fragment_reference_bytes = 0;
   splitmux->muxed_out_bytes = 0;
   splitmux->ready_for_output = FALSE;
+  splitmux->switching_fragment = FALSE;
 
   g_atomic_int_set (&(splitmux->split_requested), FALSE);
   g_atomic_int_set (&(splitmux->do_split_next_gop), FALSE);
@@ -4175,6 +4362,11 @@ gst_splitmux_sink_reset (GstSplitMuxSink * splitmux)
 
   splitmux->out_fragment_start_runts = splitmux->out_start_runts =
       GST_CLOCK_STIME_NONE;
+
+  g_clear_pointer (&splitmux->out_fragment_info.start_tc,
+      gst_video_time_code_free);
+  g_clear_pointer (&splitmux->out_fragment_info.end_tc,
+      gst_video_time_code_free);
 }
 
 static GstStateChangeReturn
@@ -4223,7 +4415,6 @@ gst_splitmux_sink_change_state (GstElement * element, GstStateChange transition)
       GST_SPLITMUX_STATE_UNLOCK (splitmux);
 
       GST_SPLITMUX_LOCK (splitmux);
-      gst_splitmux_sink_reset (splitmux);
       splitmux->output_state = SPLITMUX_OUTPUT_STATE_STOPPED;
       splitmux->input_state = SPLITMUX_INPUT_STATE_STOPPED;
       /* Wake up any blocked threads */
@@ -4260,6 +4451,7 @@ gst_splitmux_sink_change_state (GstElement * element, GstStateChange transition)
     }
     case GST_STATE_CHANGE_READY_TO_NULL:
       GST_SPLITMUX_LOCK (splitmux);
+      gst_splitmux_sink_reset (splitmux);
       splitmux->cur_fragment_id = splitmux->next_fragment_id = 0;
       /* Reset internal elements only if no pad contexts are using them */
       if (splitmux->contexts == NULL)

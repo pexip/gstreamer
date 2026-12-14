@@ -41,10 +41,8 @@ static GtkAdjustment *sadjustment;
 static GtkWidget *shscale;
 static gboolean verbose = FALSE;
 
-static guint bus_watch = 0;
 static guint update_id = 0;
 static guint changed_id = 0;
-static guint schanged_id = 0;
 
 #define SOURCE "filesrc"
 #define ASINK   "autoaudiosink"
@@ -53,8 +51,6 @@ static guint schanged_id = 0;
 #define VSINK   "autovideosink"
 //#define VSINK "xvimagesink"
 //#define VSINK "ximagesink"
-//#define VSINK "aasink"
-//#define VSINK "cacasink"
 
 #define RANGE_PREC 10000
 #define SEGMENT_LEN 100
@@ -497,9 +493,7 @@ main (int argc, char **argv)
   shscale = gtk_scale_new (GTK_ORIENTATION_HORIZONTAL, sadjustment);
   gtk_scale_set_digits (GTK_SCALE (shscale), 2);
 
-  schanged_id =
-      g_signal_connect (shscale, "value_changed", G_CALLBACK (speed_cb),
-      pipeline);
+  g_signal_connect (shscale, "value_changed", G_CALLBACK (speed_cb), pipeline);
 
   g_signal_connect (hscale, "button_press_event", G_CALLBACK (start_seek),
       pipeline);
@@ -537,14 +531,14 @@ main (int argc, char **argv)
   bus = gst_pipeline_get_bus (GST_PIPELINE (pipeline));
   g_assert (bus);
 
-  bus_watch = gst_bus_add_watch_full (bus,
-      G_PRIORITY_HIGH, bus_message, pipeline, NULL);
+  gst_bus_add_watch_full (bus, G_PRIORITY_HIGH, bus_message, pipeline, NULL);
 
   gtk_main ();
 
   g_print ("NULL pipeline\n");
   gst_element_set_state (pipeline, GST_STATE_NULL);
 
+  gst_bus_remove_watch (bus);
   gst_object_unref (bus);
 
   g_print ("free pipeline\n");

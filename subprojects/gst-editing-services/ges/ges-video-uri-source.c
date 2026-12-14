@@ -27,9 +27,7 @@
 #include "config.h"
 #endif
 
-#include <stdio.h>
 
-#include <gst/pbutils/missing-plugins.h>
 #include "ges-utils.h"
 #include "ges-internal.h"
 #include "ges-track-element.h"
@@ -106,8 +104,9 @@ ges_video_uri_source_get_natural_size (GESVideoSource * source, gint * width,
     gint * height)
 {
   const GstTagList *tags = NULL;
-  gchar *rotation_info = NULL;
-  gint videoflip_method, rotate_angle;
+  GstVideoOrientationMethod videoflip_method;
+  GParamSpec *pspec = NULL;
+  gboolean is_orientation;
   guint par_n, par_d;
   GstDiscovererVideoInfo *info =
       _get_video_stream_info (GES_VIDEO_URI_SOURCE (source));
@@ -130,38 +129,43 @@ ges_video_uri_source_get_natural_size (GESVideoSource * source, gint * width,
     }
   }
 
+  /* Not prefixed with a type name: the flip can be any element implementing
+   * video-direction (videoflip, glvideoflip, ...) */
   if (!ges_timeline_element_lookup_child (GES_TIMELINE_ELEMENT (source),
-          "GstVideoFlip::video-direction", NULL, NULL))
+          "video-direction", NULL, &pspec))
+    goto done;
+
+  is_orientation =
+      G_PARAM_SPEC_VALUE_TYPE (pspec) == GST_TYPE_VIDEO_ORIENTATION_METHOD;
+  g_param_spec_unref (pspec);
+  if (!is_orientation)
     goto done;
 
   ges_timeline_element_get_child_properties (GES_TIMELINE_ELEMENT (source),
-      "GstVideoFlip::video-direction", &videoflip_method, NULL);
-
-  /* Rotating 90 degrees, either way, rotate */
-  if (videoflip_method == 1 || videoflip_method == 3)
-    goto rotate;
-
-  if (videoflip_method != 8)
-    goto done;
+      "video-direction", &videoflip_method, NULL);
 
   /* Rotation is automatic, we need to check if the media file is naturally
      rotated */
-  tags =
-      gst_discoverer_stream_info_get_tags (GST_DISCOVERER_STREAM_INFO (info));
-  if (!tags)
-    goto done;
+  if (videoflip_method == GST_VIDEO_ORIENTATION_AUTO) {
+    tags =
+        gst_discoverer_stream_info_get_tags (GST_DISCOVERER_STREAM_INFO (info));
+    if (!tags || !gst_video_orientation_from_tag ((GstTagList *) tags,
+            &videoflip_method))
+      goto done;
+  }
 
-  if (!gst_tag_list_get_string (tags, GST_TAG_IMAGE_ORIENTATION,
-          &rotation_info))
-    goto done;
-
-  if (sscanf (rotation_info, "rotate-%d", &rotate_angle) == 1) {
-    if (rotate_angle == 90 || rotate_angle == 270)
+  /* Rotating 90 degrees or transposing, either way, rotate */
+  switch (videoflip_method) {
+    case GST_VIDEO_ORIENTATION_90R:
+    case GST_VIDEO_ORIENTATION_90L:
+    case GST_VIDEO_ORIENTATION_UL_LR:
+    case GST_VIDEO_ORIENTATION_UR_LL:
       goto rotate;
+    default:
+      break;
   }
 
 done:
-  g_free (rotation_info);
   return TRUE;
 
 rotate:
@@ -204,15 +208,6 @@ _find_positioner (GstElement * a, GstElement * b)
       "framepositioner");
 }
 
-static void
-post_missing_element_message (GstElement * element, const gchar * name)
-{
-  GstMessage *msg;
-
-  msg = gst_missing_element_message_new (element, name);
-  gst_element_post_message (element, msg);
-}
-
 /* GObject VMethods */
 static gboolean
 ges_video_uri_source_create_filters (GESVideoSource * source,
@@ -230,26 +225,18 @@ ges_video_uri_source_create_filters (GESVideoSource * source,
 
   if (gst_discoverer_video_info_is_interlaced (info)) {
     const gchar *deinterlace_props[] = { "mode", "fields", "tff", NULL };
+    GstElement *deinterlace_core = NULL;
     GstElement *deinterlace =
-        gst_element_factory_make ("deinterlace", "deinterlace");
+        ges_video_element_selector_make_deinterlace
+        (ges_video_element_selector (), "deinterlace", &deinterlace_core);
 
-    if (deinterlace == NULL) {
-      post_missing_element_message (ges_track_element_get_nleobject
-          (GES_TRACK_ELEMENT (source)), "deinterlace");
-
-      GST_ELEMENT_WARNING (ges_track_element_get_nleobject (GES_TRACK_ELEMENT
-              (source)), CORE, MISSING_PLUGIN,
-          ("Missing element '%s' - check your GStreamer installation.",
-              "deinterlace"), ("deinterlacing won't work"));
-    } else {
-      /* Right after the queue */
-      g_ptr_array_insert (elements, 1, gst_element_factory_make ("videoconvert",
-              NULL));
-      g_ptr_array_insert (elements, 2, deinterlace);
-      ges_track_element_add_children_props (GES_TRACK_ELEMENT (source),
-          deinterlace, NULL, NULL, deinterlace_props);
-    }
-
+    /* Right after the queue */
+    g_ptr_array_insert (elements, 1,
+        ges_video_element_selector_make_colorconvert
+        (ges_video_element_selector (), "deinterlace-convert", NULL));
+    g_ptr_array_insert (elements, 2, deinterlace);
+    ges_track_element_add_children_props (GES_TRACK_ELEMENT (source),
+        deinterlace_core, NULL, NULL, deinterlace_props);
   }
 
   if (ges_uri_source_asset_is_image (GES_URI_SOURCE_ASSET (asset))) {

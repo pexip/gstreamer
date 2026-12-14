@@ -683,7 +683,8 @@ GST_START_TEST (test_qtdemux_stream_change)
   fail_unless_equals_int (data.num_srcpad, 1);
 
   /* Check stream-id */
-  event = gst_pad_get_sticky_event (data.sinkpad, GST_EVENT_STREAM_START, 0);
+  event =
+      gst_pad_get_sticky_event (data.pending_pad, GST_EVENT_STREAM_START, 0);
   fail_unless (event != NULL);
   gst_event_parse_stream_start (event, &stream_id);
   fail_unless_equals_string (stream_id, expected_stream_id);
@@ -720,7 +721,8 @@ GST_START_TEST (test_qtdemux_stream_change)
   upstream_id = "TEST-GROUP-1"; /* upstream-id does not changed from GROUP 1 */
   track_id = 1;                 /* track-id is changed from 2 to 1 */
   expected_stream_id = g_strdup_printf ("%s/%03u", upstream_id, track_id);
-  event = gst_pad_get_sticky_event (data.sinkpad, GST_EVENT_STREAM_START, 0);
+  event =
+      gst_pad_get_sticky_event (data.pending_pad, GST_EVENT_STREAM_START, 0);
   fail_unless (event != NULL);
   gst_event_parse_stream_start (event, &stream_id);
   fail_unless_equals_string (stream_id, expected_stream_id);
@@ -766,7 +768,8 @@ GST_START_TEST (test_qtdemux_stream_change)
   fail_unless_equals_int (data.num_srcpad, 3);
 
   /* Check stream-id */
-  event = gst_pad_get_sticky_event (data.sinkpad, GST_EVENT_STREAM_START, 0);
+  event =
+      gst_pad_get_sticky_event (data.pending_pad, GST_EVENT_STREAM_START, 0);
   fail_unless (event != NULL);
   gst_event_parse_stream_start (event, &stream_id);
   fail_unless_equals_string (stream_id, expected_stream_id);
@@ -812,7 +815,8 @@ GST_START_TEST (test_qtdemux_stream_change)
   fail_unless_equals_int (data.num_srcpad, 4);
 
   /* Check stream-id */
-  event = gst_pad_get_sticky_event (data.sinkpad, GST_EVENT_STREAM_START, 0);
+  event =
+      gst_pad_get_sticky_event (data.pending_pad, GST_EVENT_STREAM_START, 0);
   fail_unless (event != NULL);
   gst_event_parse_stream_start (event, &stream_id);
   fail_unless_equals_string (stream_id, expected_stream_id);
@@ -1742,6 +1746,332 @@ GST_START_TEST (test_qtdemux_editlist)
 
 GST_END_TEST;
 
+static GstFlowReturn
+check_delta_new_sample_cb (GstAppSink * appsink, void *user_data)
+{
+  gint64 *prev_global_pts = (gint64 *) user_data;
+  GstClockTime unsigned_global_pts;
+
+  GstSample *sample = gst_app_sink_pull_sample (appsink);
+  fail_unless (sample != NULL);
+  GstSegment *segment = gst_sample_get_segment (sample);
+  fail_unless (segment != NULL);
+  GstBuffer *buffer = gst_sample_get_buffer (sample);
+  fail_unless (buffer != NULL);
+  GST_TRACE ("Received on %" GST_PTR_FORMAT ": %" GST_PTR_FORMAT " with %"
+      GST_SEGMENT_FORMAT, appsink, buffer, segment);
+
+  gint sign =
+      gst_segment_to_stream_time_full (segment, GST_FORMAT_TIME, buffer->pts,
+      &unsigned_global_pts);
+  fail_unless (sign == 1 || sign == -1);
+  if (unsigned_global_pts != GST_CLOCK_TIME_NONE) {
+    gint64 global_pts = sign * unsigned_global_pts;
+    if (*prev_global_pts != GST_CLOCK_STIME_NONE) {
+      gint64 delta = ABS (global_pts - *prev_global_pts);
+      GST_TRACE ("global_pts=%" GST_STIME_FORMAT " prev_global_pts=%"
+          GST_STIME_FORMAT, GST_STIME_ARGS (global_pts),
+          GST_STIME_ARGS (*prev_global_pts));
+      ck_assert_int_le (delta, GST_SECOND);
+    }
+    *prev_global_pts = global_pts;
+  }
+
+  gst_sample_unref (sample);
+  return GST_FLOW_OK;
+}
+
+GST_START_TEST (test_qtdemux_sample_interleaving)
+{
+  GstElement *pipeline, *src, *video, *audio;
+  gint64 prev_global_pts = GST_CLOCK_STIME_NONE;
+  GstAppSinkCallbacks callbacks;
+
+  pipeline = gst_parse_launch ("filesrc name=src ! qtdemux name=demux"
+      " demux. ! video/x-h264 ! appsink name=video async=false sync=false"
+      " demux. ! audio/mpeg ! appsink name=audio async=false sync=false", NULL);
+  fail_unless (pipeline != NULL);
+
+  src = gst_bin_get_by_name (GST_BIN (pipeline), "src");
+  fail_unless (src != NULL);
+  g_object_set (src, "location",
+      TEST_FILE_PREFIX "explosion-large-composition-offset.mp4", NULL);
+
+  video = gst_bin_get_by_name (GST_BIN (pipeline), "video");
+  fail_unless (video != NULL);
+  audio = gst_bin_get_by_name (GST_BIN (pipeline), "audio");
+  fail_unless (audio != NULL);
+
+  /* qtdemux must reasonably interleave the two tracks. The calculated stream
+   * time PTS (i.e. global PTS) of the different tracks shouldn't drift apart
+   * by a large amount.
+   * Global PTS must be used instead of global DTS used so that both edit lists
+   * and files with very large composition offsets can be handled correctly. */
+  memset (&callbacks, 0, sizeof (GstAppSinkCallbacks));
+  callbacks.new_sample = check_delta_new_sample_cb;
+  gst_app_sink_set_callbacks (GST_APP_SINK (video), &callbacks,
+      &prev_global_pts, NULL);
+  gst_app_sink_set_callbacks (GST_APP_SINK (audio), &callbacks,
+      &prev_global_pts, NULL);
+
+  gst_element_set_state (GST_ELEMENT (pipeline), GST_STATE_PLAYING);
+
+  /* Wait for EOS. */
+  {
+    GstMessage *msg;
+    msg =
+        gst_bus_timed_pop_filtered (GST_ELEMENT_BUS (pipeline), -1,
+        GST_MESSAGE_EOS);
+    gst_message_unref (msg);
+  }
+  fail_unless (prev_global_pts != GST_CLOCK_STIME_NONE);
+  gst_element_set_state (GST_ELEMENT (pipeline), GST_STATE_NULL);
+
+  gst_object_unref (src);
+  gst_object_unref (video);
+  gst_object_unref (audio);
+  gst_object_unref (pipeline);
+}
+
+GST_END_TEST;
+
+static void
+qtdemux_pad_added_cb_for_push_mode (GstElement * demux, GstPad * pad,
+    GstElement * appsink)
+{
+  GstPad *appsink_pad;
+  GstPadLinkReturn ret;
+
+  appsink_pad = gst_element_get_static_pad (appsink, "sink");
+
+  if (gst_pad_is_linked (appsink_pad))
+    goto finish;
+
+  ret = gst_pad_link (pad, appsink_pad);
+  if (GST_PAD_LINK_FAILED (ret)) {
+    GST_ERROR ("Could not link qtdemux and appsink: %s",
+        gst_pad_link_get_name (ret));
+  }
+
+finish:
+  gst_object_unref (GST_OBJECT (appsink_pad));
+}
+
+static void
+check_start_of_segment (GstElement * appsink, GstClockTime first_pts)
+{
+  GstMiniObject *object;
+  gboolean have_segment_event = FALSE;
+  gboolean have_buffer = FALSE;
+
+  while (!have_buffer
+      && (object = gst_app_sink_pull_object (GST_APP_SINK (appsink)))) {
+    if (GST_IS_SAMPLE (object)) {
+      GstSample *sample = GST_SAMPLE (object);
+      GstBuffer *buffer = gst_sample_get_buffer (sample);
+      GstSegment *segment = gst_sample_get_segment (sample);
+
+      fail_unless (have_segment_event);
+      fail_unless (GST_IS_SAMPLE (sample));
+      fail_unless (GST_IS_BUFFER (buffer));
+      fail_unless (segment != NULL);
+
+      GST_TRACE ("Sample: %" GST_PTR_FORMAT " with %" GST_SEGMENT_FORMAT,
+          buffer, segment);
+
+      fail_unless (GST_BUFFER_PTS (buffer) == first_pts);
+
+      have_buffer = TRUE;
+    } else if (GST_IS_EVENT (object)) {
+      GstEvent *event = GST_EVENT (object);
+      if (GST_EVENT_TYPE (event) == GST_EVENT_SEGMENT) {
+        have_segment_event = TRUE;
+      }
+
+      GST_TRACE ("Event: %" GST_PTR_FORMAT, event);
+    } else {
+      fail ("Unexpected object received");
+    }
+
+    gst_clear_mini_object (&object);
+  }
+
+  fail_unless (have_segment_event);
+  if (first_pts == GST_CLOCK_TIME_NONE) {
+    fail_if (have_buffer);
+    fail_unless (gst_app_sink_is_eos (GST_APP_SINK (appsink)));
+  } else {
+    fail_unless (have_buffer);
+    fail_if (gst_app_sink_is_eos (GST_APP_SINK (appsink)));
+  }
+}
+
+GST_START_TEST (test_qtdemux_seek_push_mode)
+{
+  GstElement *source, *queue, *demux, *appsink, *pipeline;
+
+  pipeline = gst_pipeline_new (NULL);
+  source = gst_element_factory_make ("filesrc", NULL);
+  /* Adding a queue to the pipeline forces qtdemux into push mode */
+  queue = gst_element_factory_make ("queue", NULL);
+  demux = gst_element_factory_make ("qtdemux", NULL);
+  appsink = gst_element_factory_make ("appsink", NULL);
+
+  g_signal_connect (demux, "pad-added", (GCallback)
+      qtdemux_pad_added_cb_for_push_mode, appsink);
+
+  gst_bin_add_many (GST_BIN (pipeline), source, queue, demux, appsink, NULL);
+  gst_element_link_many (source, queue, demux, NULL);
+
+  {
+    char *full_filename = g_build_filename (GST_TEST_FILES_PATH,
+        "sine-1kHztone-48kHzrate-mono-s32le-200000samples-itunes.m4a", NULL);
+    g_object_set (G_OBJECT (source), "location", full_filename, NULL);
+    g_free (full_filename);
+  }
+
+  g_object_set (G_OBJECT (appsink), "sync", FALSE, NULL);
+
+  switch_state_with_async_wait (pipeline, GST_STATE_PLAYING);
+  check_start_of_segment (appsink, 0 * GST_SECOND);
+
+  GST_DEBUG ("Seeking 2 seconds into the file");
+  switch_state_with_async_wait (pipeline, GST_STATE_PAUSED);
+  gst_element_seek_simple (pipeline, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH,
+      2 * GST_SECOND);
+  switch_state_with_async_wait (pipeline, GST_STATE_PLAYING);
+  check_start_of_segment (appsink, 1982666666);
+
+  GST_DEBUG ("Seeking beyond the end of file");
+  switch_state_with_async_wait (pipeline, GST_STATE_PAUSED);
+  gst_element_seek_simple (pipeline, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH,
+      50 * GST_SECOND);
+  switch_state_with_async_wait (pipeline, GST_STATE_PLAYING);
+  check_start_of_segment (appsink, GST_CLOCK_TIME_NONE);
+
+  gst_element_set_state (pipeline, GST_STATE_NULL);
+  gst_object_unref (pipeline);
+}
+
+GST_END_TEST;
+
+/* Sample taken from
+ * https://storage.googleapis.com/wvmedia/cenc/h264/tears/tears_audio_eng.mp4
+ * - deleted 'sidx' for size
+ * - deleted all but the second 'moof' + 'mdat' pair
+ * - renamed 'saiz' and 'saio' to 'skip', effectively disabling them
+ */
+#define SENC_FILE TEST_FILE_PREFIX "qtdemux-test-audio-senc.mp4"
+static guint8 *senc_mp4;
+static const guint senc_mp4_len = 167507;
+
+GST_START_TEST (test_qtdemux_parse_senc)
+{
+  GstHarness *h;
+  GstPluginFeature *feature;
+  GstElement *bin;
+  GstElement *element;
+  GstPad *pad;
+  GstBuffer *buf;
+  guint64 iv;
+
+  /* The goal of this test is to check that qtdemux can properly create
+   * GstProtectionMeta from information contained in 'senc' box. */
+
+  feature = gst_registry_find_feature (gst_registry_get (), "mockdecryptor",
+      GST_TYPE_ELEMENT_FACTORY);
+  gst_plugin_feature_set_rank (feature, GST_RANK_PRIMARY + 100);
+
+  bin =
+      gst_parse_bin_from_description
+      ("qtdemux name=demux ! mockdecryptor name=decrypt", FALSE, NULL);
+
+  /* Automatic ghost pads can expose wrong sink and src; create them manually. */
+  element = gst_bin_get_by_name (GST_BIN (bin), "demux");
+  pad = gst_element_get_static_pad (element, "sink");
+  gst_element_add_pad (bin, gst_ghost_pad_new ("sink", pad));
+  gst_clear_object (&pad);
+  gst_clear_object (&element);
+
+  element = gst_bin_get_by_name (GST_BIN (bin), "decrypt");
+  pad = gst_element_get_static_pad (element, "src");
+  gst_element_add_pad (bin, gst_ghost_pad_new ("src", pad));
+  gst_clear_object (&pad);
+  gst_clear_object (&element);
+
+  h = gst_harness_new_with_element (bin, "sink", "src");
+  gst_harness_set_src_caps_str (h, "video/quicktime");
+  gst_clear_object (&bin);
+
+  g_assert_true (load_file (SENC_FILE, &senc_mp4, senc_mp4_len));
+
+  buf = gst_buffer_new_and_alloc (senc_mp4_len);
+  gst_buffer_fill (buf, 0, senc_mp4, senc_mp4_len);
+  fail_unless_equals_int (gst_harness_push (h, buf), GST_FLOW_OK);
+
+  fail_unless (gst_harness_buffers_in_queue (h) == 431);
+
+  static const guint8 KID[16] = "0000000000000000";
+
+  iv = 0x0568209f828d85f4;
+
+  while ((buf = gst_harness_try_pull (h))) {
+    const GstStructure *s;
+    const GValue *val;
+    GstBuffer *b;
+    guint iv_size, subsample_count;
+    gboolean encrypted;
+    const gchar *cipher_mode;
+    guint8 expected[sizeof (iv)];
+
+    fail_unless_equals_int (gst_buffer_get_n_meta (buf,
+            GST_PROTECTION_META_API_TYPE), 1);
+
+    s = ((GstProtectionMeta *) gst_buffer_get_meta (buf,
+            GST_PROTECTION_META_API_TYPE))->info;
+
+    fail_unless_equals_string (gst_structure_get_name (s),
+        "application/x-cenc");
+
+    fail_unless (gst_structure_get_uint (s, "iv_size", &iv_size));
+    fail_unless_equals_uint64 (iv_size, 8);
+
+    fail_unless (gst_structure_get_boolean (s, "encrypted", &encrypted));
+    fail_unless (encrypted);
+
+    val = gst_structure_get_value (s, "kid");
+    fail_unless (val && GST_VALUE_HOLDS_BUFFER (val));
+    fail_unless_equals_int (gst_buffer_memcmp (gst_value_get_buffer (val), 0,
+            KID, sizeof (KID)), 0);
+
+    cipher_mode = gst_structure_get_string (s, "cipher-mode");
+    fail_unless_equals_string (cipher_mode, "cenc");
+
+    val = gst_structure_get_value (s, "iv");
+    fail_unless (val && GST_VALUE_HOLDS_BUFFER (val));
+    b = gst_value_get_buffer (val);
+    fail_unless_equals_int (gst_buffer_get_size (b), iv_size);
+    GST_WRITE_UINT64_BE (expected, iv);
+    fail_unless_equals_int (gst_buffer_memcmp (b, 0, &expected, iv_size), 0);
+
+    fail_unless (gst_structure_get_uint (s, "subsample_count",
+            &subsample_count));
+    fail_unless_equals_uint64 (subsample_count, 0);
+
+    ++iv;
+
+    gst_clear_buffer (&buf);
+  }
+
+  gst_plugin_feature_set_rank (feature, GST_RANK_NONE);
+
+  g_clear_pointer (&senc_mp4, g_free);
+  gst_harness_teardown (h);
+  gst_clear_object (&feature);
+}
+
+GST_END_TEST;
+
 static Suite *
 qtdemux_suite (void)
 {
@@ -1761,6 +2091,9 @@ qtdemux_suite (void)
   tcase_add_test (tc_chain, test_qtdemux_gapless_nero_data_with_itunsmpb);
   tcase_add_test (tc_chain, test_qtdemux_gapless_nero_data_without_itunsmpb);
   tcase_add_test (tc_chain, test_qtdemux_editlist);
+  tcase_add_test (tc_chain, test_qtdemux_sample_interleaving);
+  tcase_add_test (tc_chain, test_qtdemux_seek_push_mode);
+  tcase_add_test (tc_chain, test_qtdemux_parse_senc);
 
   return s;
 }

@@ -31,9 +31,19 @@
 #include <gst/analytics/gstanalyticsobjectdetectionmtd.h>
 #include <gst/analytics/gstanalyticsobjecttrackingmtd.h>
 #include <gst/analytics/gstanalyticssegmentationmtd.h>
+#include <gst/analytics/gstanalyticsgroupmtd.h>
+#include <gst/analytics/gstanalyticskeypointmtd.h>
+#include <gst/analytics/gstanalyticstensorprovenancemtd.h>
+#include <gst/analytics/gstanalyticsorientationmtd.h>
 #include <gst/analytics/gstanalyticstensormtd.h>
+#include <gst/analytics/gstanalyticstextmtd.h>
+#include <gst/analytics/gstanalyticspropertiesmtd.h>
+#include <gst/analytics/gsttensorlistmeta.h>
 #include <gst/analytics/gsttensormeta.h>
 #include <gst/analytics/gstanalyticsbatchmeta.h>
 #include <gst/analytics/gstanalytics_image_util.h>
+#include <gst/analytics/modelinfo.h>
+#include <gst/analytics/gstanalyticsvideoutils.h>
+#include <gst/analytics/gstanalyticsinferenceutils.h>
 
 #endif /* __ANALYTICS_H__ */

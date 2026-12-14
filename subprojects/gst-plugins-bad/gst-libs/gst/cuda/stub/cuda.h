@@ -39,6 +39,11 @@ typedef guint64  CUtexObject;
 typedef guintptr CUdeviceptr;
 typedef gint CUdevice;
 
+typedef struct CUuuid_st
+{
+  char bytes[16];
+} CUuuid;
+
 typedef enum
 {
   CUDA_SUCCESS = 0,
@@ -46,6 +51,14 @@ typedef enum
   CUDA_ERROR_ALREADY_MAPPED = 208,
   CUDA_ERROR_NOT_SUPPORTED = 801,
 } CUresult;
+
+typedef enum
+{
+  CU_CTX_SCHED_AUTO = 0x00,
+  CU_CTX_SCHED_SPIN = 0x01,
+  CU_CTX_SCHED_YIELD = 0x02,
+  CU_CTX_SCHED_BLOCKING_SYNC = 0x04,
+} CUctx_flags;
 
 typedef enum
 {
@@ -59,6 +72,7 @@ typedef enum
 {
   CU_DEVICE_ATTRIBUTE_TEXTURE_ALIGNMENT = 14,
   CU_DEVICE_ATTRIBUTE_UNIFIED_ADDRESSING = 41,
+  CU_DEVICE_ATTRIBUTE_TEXTURE_PITCH_ALIGNMENT = 51,
   CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75,
   CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76,
   CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED = 102,

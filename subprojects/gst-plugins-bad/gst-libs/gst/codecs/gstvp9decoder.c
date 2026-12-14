@@ -48,7 +48,7 @@
  */
 /**
  * SECTION:gstvp9decoder
- * @title: Gstvp9Decoder
+ * @title: GstVp9Decoder
  * @short_description: Base class to implement stateless VP9 decoders
  * @sources:
  * - gstvp9picture.h
@@ -74,7 +74,7 @@ struct _GstVp9DecoderPrivate
 
   gboolean had_sequence;
 
-  GstVp9StatefulParser *parser;
+  GstVp9Parser *parser;
   GstVp9Dpb *dpb;
 
   gboolean support_non_kf_change;
@@ -154,7 +154,7 @@ gst_vp9_decoder_start (GstVideoDecoder * decoder)
   GstVp9Decoder *self = GST_VP9_DECODER (decoder);
   GstVp9DecoderPrivate *priv = self->priv;
 
-  priv->parser = gst_vp9_stateful_parser_new ();
+  priv->parser = gst_vp9_parser_new ();
   priv->dpb = gst_vp9_dpb_new ();
   priv->wait_keyframe = TRUE;
   priv->profile = GST_VP9_PROFILE_UNDEFINED;
@@ -178,7 +178,7 @@ gst_vp9_decoder_stop (GstVideoDecoder * decoder)
   GstVp9DecoderPrivate *priv = self->priv;
 
   g_clear_pointer (&self->input_state, gst_video_codec_state_unref);
-  g_clear_pointer (&priv->parser, gst_vp9_stateful_parser_free);
+  g_clear_pointer (&priv->parser, gst_vp9_parser_free);
   g_clear_pointer (&priv->dpb, gst_vp9_dpb_free);
   gst_vec_deque_free (priv->output_queue);
 
@@ -381,6 +381,7 @@ gst_vp9_decoder_handle_frame (GstVideoDecoder * decoder,
   gboolean intra_only = FALSE;
   gboolean check_codec_change = FALSE;
   GstVp9DecoderOutputFrame output_frame;
+  guint32 parsing_offet = 0;
 
   GST_LOG_OBJECT (self, "handle frame %" GST_PTR_FORMAT, in_buf);
 
@@ -391,7 +392,7 @@ gst_vp9_decoder_handle_frame (GstVideoDecoder * decoder,
   }
 
   pres =
-      gst_vp9_stateful_parser_parse_uncompressed_frame_header (priv->parser,
+      gst_vp9_parser_parse_uncompressed_frame_header (priv->parser,
       &frame_hdr, map.data, map.size);
 
   if (pres != GST_VP9_PARSER_OK) {
@@ -401,13 +402,22 @@ gst_vp9_decoder_handle_frame (GstVideoDecoder * decoder,
   }
 
   if (self->parse_compressed_headers && !frame_hdr.show_existing_frame) {
+    parsing_offet = frame_hdr.frame_header_length_in_bytes;
     pres =
-        gst_vp9_stateful_parser_parse_compressed_frame_header (priv->parser,
-        &frame_hdr, map.data + frame_hdr.frame_header_length_in_bytes,
-        map.size);
+        gst_vp9_parser_parse_compressed_frame_header (priv->parser,
+        &frame_hdr, map.data + parsing_offet, map.size - parsing_offet);
 
     if (pres != GST_VP9_PARSER_OK) {
       GST_ERROR_OBJECT (self, "Failed to parse the compressed frame header");
+      goto unmap_and_error;
+    }
+
+    parsing_offet += frame_hdr.compressed_header_size;
+    pres = gst_vp9_parser_parse_tile_info (priv->parser,
+        &frame_hdr, map.data + parsing_offet, map.size - parsing_offet);
+
+    if (pres != GST_VP9_PARSER_OK) {
+      GST_ERROR_OBJECT (self, "Failed to parse tile info");
       goto unmap_and_error;
     }
   }

@@ -260,7 +260,7 @@ output_overlap_s16 (GstScaletempo * st, gpointer buf_out, guint bytes_off)
   gint16 *pin = (gint16 *) (st->buf_queue + bytes_off);
   gint i;
   for (i = 0; i < st->samples_overlap; i++) {
-    *pout++ = *po - ((*pb++ * (*po - *pin++)) >> 16);
+    *pout++ = *po - (gint32) (((gint64) (*pb++) * (*po - *pin++)) >> 16);
     po++;
   }
 }
@@ -615,6 +615,24 @@ gst_scaletempo_transform (GstBaseTransform * trans,
     gst_buffer_unref (tmpbuf);
 
   return GST_FLOW_OK;
+}
+
+static GstFlowReturn
+gst_scaletempo_generate_output (GstBaseTransform * trans, GstBuffer ** outbuf)
+{
+  GstFlowReturn ret;
+
+  ret = GST_BASE_TRANSFORM_CLASS (parent_class)->generate_output (trans,
+      outbuf);
+
+  /* Empty output carries no audio, the input (if any) was only queued.
+   * Returning GST_BASE_TRANSFORM_FLOW_DROPPED from transform instead would
+   * mark the next output DISCONT. */
+  if (ret == GST_FLOW_OK && *outbuf && gst_buffer_get_size (*outbuf) == 0
+      && !gst_base_transform_is_passthrough (trans))
+    gst_clear_buffer (outbuf);
+
+  return ret;
 }
 
 static GstFlowReturn
@@ -1052,6 +1070,7 @@ gst_scaletempo_class_init (GstScaletempoClass * klass)
       "Filter/Effect/Rate/Audio",
       "Sync audio tempo with playback rate",
       "Rov Juvano <rovjuvano@users.sourceforge.net>");
+  gst_element_class_mark_as_untrusted_aware (gstelement_class);
 
   basetransform_class->sink_event =
       GST_DEBUG_FUNCPTR (gst_scaletempo_sink_event);
@@ -1060,6 +1079,8 @@ gst_scaletempo_class_init (GstScaletempoClass * klass)
   basetransform_class->transform_size =
       GST_DEBUG_FUNCPTR (gst_scaletempo_transform_size);
   basetransform_class->transform = GST_DEBUG_FUNCPTR (gst_scaletempo_transform);
+  basetransform_class->generate_output =
+      GST_DEBUG_FUNCPTR (gst_scaletempo_generate_output);
   basetransform_class->query = GST_DEBUG_FUNCPTR (gst_scaletempo_query);
   basetransform_class->start = GST_DEBUG_FUNCPTR (gst_scaletempo_start);
   basetransform_class->stop = GST_DEBUG_FUNCPTR (gst_scaletempo_stop);

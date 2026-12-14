@@ -368,7 +368,7 @@ update_uniform (GstVulkanViewConvert * conv, GstVulkanImageView ** in_views,
   GstVulkanVideoFilter *vfilter = GST_VULKAN_VIDEO_FILTER (conv);
   GstVideoMultiviewMode in_mode, out_mode;
   GstVideoMultiviewFlags in_flags, out_flags;
-  struct ViewUpdate data;
+  struct ViewUpdate data = { 0 };
   GstMapInfo map_info;
   guint l_index, r_index;
   gboolean mono_input = FALSE;
@@ -613,6 +613,7 @@ gst_vulkan_view_convert_class_init (GstVulkanViewConvertClass * klass)
   gst_element_class_set_static_metadata (gstelement_class,
       "Vulkan View Convert", "Filter/Video/Convert", "A Vulkan View Convert",
       "Matthew Waters <matthew@centricular.com>");
+  gst_element_class_mark_as_untrusted_aware (gstelement_class);
 
   gst_type_mark_as_plugin_api (GST_TYPE_VULKAN_STEREO_DOWNMIX, 0);
   gst_element_class_add_static_pad_template (gstelement_class,
@@ -1353,344 +1354,6 @@ out:
 }
 
 static GstCaps *
-fixate_size (GstVulkanViewConvert * viewconvert,
-    GstPadDirection direction, GstCaps * caps, GstCaps * othercaps)
-{
-  GstStructure *ins, *outs;
-  const GValue *from_par, *to_par;
-  GValue fpar = { 0, }, tpar = {
-    0,
-  };
-
-  othercaps = gst_caps_make_writable (othercaps);
-  othercaps = gst_caps_truncate (othercaps);
-
-  GST_DEBUG_OBJECT (viewconvert, "trying to fixate othercaps %" GST_PTR_FORMAT
-      " based on caps %" GST_PTR_FORMAT, othercaps, caps);
-
-  ins = gst_caps_get_structure (caps, 0);
-  outs = gst_caps_get_structure (othercaps, 0);
-
-  from_par = gst_structure_get_value (ins, "pixel-aspect-ratio");
-  to_par = gst_structure_get_value (outs, "pixel-aspect-ratio");
-
-  /* If we're fixating from the sinkpad we always set the PAR and
-   * assume that missing PAR on the sinkpad means 1/1 and
-   * missing PAR on the srcpad means undefined
-   */
-  if (direction == GST_PAD_SINK) {
-    if (!from_par) {
-      g_value_init (&fpar, GST_TYPE_FRACTION);
-      gst_value_set_fraction (&fpar, 1, 1);
-      from_par = &fpar;
-    }
-    if (!to_par) {
-      g_value_init (&tpar, GST_TYPE_FRACTION);
-      gst_value_set_fraction (&tpar, 1, 1);
-      to_par = &tpar;
-    }
-  } else {
-    if (!to_par) {
-      g_value_init (&tpar, GST_TYPE_FRACTION);
-      gst_value_set_fraction (&tpar, 1, 1);
-      to_par = &tpar;
-
-      gst_structure_set (outs, "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
-          NULL);
-    }
-    if (!from_par) {
-      g_value_init (&fpar, GST_TYPE_FRACTION);
-      gst_value_set_fraction (&fpar, 1, 1);
-      from_par = &fpar;
-    }
-  }
-
-  /* we have both PAR but they might not be fixated */
-  {
-    gint from_w, from_h, from_par_n, from_par_d, to_par_n, to_par_d;
-    gint w = 0, h = 0;
-    gint from_dar_n, from_dar_d;
-    gint num, den;
-
-    /* from_par should be fixed */
-    g_return_val_if_fail (gst_value_is_fixed (from_par), othercaps);
-
-    from_par_n = gst_value_get_fraction_numerator (from_par);
-    from_par_d = gst_value_get_fraction_denominator (from_par);
-
-    gst_structure_get_int (ins, "width", &from_w);
-    gst_structure_get_int (ins, "height", &from_h);
-
-    gst_structure_get_int (outs, "width", &w);
-    gst_structure_get_int (outs, "height", &h);
-
-    /* if both width and height are already fixed, we can't do anything
-     * about it anymore */
-    if (w && h) {
-      GST_DEBUG_OBJECT (viewconvert,
-          "dimensions already set to %dx%d, not fixating", w, h);
-      if (!gst_value_is_fixed (to_par)) {
-        GST_DEBUG_OBJECT (viewconvert, "fixating to_par to %dx%d", 1, 1);
-        if (gst_structure_has_field (outs, "pixel-aspect-ratio"))
-          gst_structure_fixate_field_nearest_fraction (outs,
-              "pixel-aspect-ratio", 1, 1);
-      }
-      goto done;
-    }
-
-    /* Calculate input DAR */
-    if (!gst_util_fraction_multiply (from_w, from_h, from_par_n, from_par_d,
-            &from_dar_n, &from_dar_d)) {
-      GST_ELEMENT_ERROR (viewconvert, CORE, NEGOTIATION, (NULL),
-          ("Error calculating the output scaled size - integer overflow"));
-      goto done;
-    }
-
-    GST_DEBUG_OBJECT (viewconvert, "Input DAR is %d/%d", from_dar_n,
-        from_dar_d);
-
-    /* If either width or height are fixed there's not much we
-     * can do either except choosing a height or width and PAR
-     * that matches the DAR as good as possible
-     */
-    if (h) {
-      gint num, den;
-
-      GST_DEBUG_OBJECT (viewconvert, "height is fixed (%d)", h);
-
-      if (!gst_value_is_fixed (to_par)) {
-        /* (shortcut) copy-paste (??) of videoscale seems to aim for 1/1,
-         * so let's make it so ...
-         * especially if following code assumes fixed */
-        GST_DEBUG_OBJECT (viewconvert, "fixating to_par to 1x1");
-        gst_structure_fixate_field_nearest_fraction (outs,
-            "pixel-aspect-ratio", 1, 1);
-        to_par = gst_structure_get_value (outs, "pixel-aspect-ratio");
-      }
-
-      /* PAR is fixed, choose the height that is nearest to the
-       * height with the same DAR */
-      to_par_n = gst_value_get_fraction_numerator (to_par);
-      to_par_d = gst_value_get_fraction_denominator (to_par);
-
-      GST_DEBUG_OBJECT (viewconvert, "PAR is fixed %d/%d", to_par_n, to_par_d);
-
-      if (!gst_util_fraction_multiply (from_dar_n, from_dar_d, to_par_d,
-              to_par_n, &num, &den)) {
-        GST_ELEMENT_ERROR (viewconvert, CORE, NEGOTIATION, (NULL),
-            ("Error calculating the output scaled size - integer overflow"));
-        goto done;
-      }
-
-      w = (guint) gst_util_uint64_scale_int (h, num, den);
-      gst_structure_fixate_field_nearest_int (outs, "width", w);
-
-      goto done;
-    } else if (w) {
-      gint num, den;
-
-      GST_DEBUG_OBJECT (viewconvert, "width is fixed (%d)", w);
-
-      if (!gst_value_is_fixed (to_par)) {
-        /* (shortcut) copy-paste (??) of videoscale seems to aim for 1/1,
-         * so let's make it so ...
-         * especially if following code assumes fixed */
-        GST_DEBUG_OBJECT (viewconvert, "fixating to_par to 1x1");
-        gst_structure_fixate_field_nearest_fraction (outs,
-            "pixel-aspect-ratio", 1, 1);
-        to_par = gst_structure_get_value (outs, "pixel-aspect-ratio");
-      }
-
-      /* PAR is fixed, choose the height that is nearest to the
-       * height with the same DAR */
-      to_par_n = gst_value_get_fraction_numerator (to_par);
-      to_par_d = gst_value_get_fraction_denominator (to_par);
-
-      GST_DEBUG_OBJECT (viewconvert, "PAR is fixed %d/%d", to_par_n, to_par_d);
-
-      if (!gst_util_fraction_multiply (from_dar_n, from_dar_d, to_par_d,
-              to_par_n, &num, &den)) {
-        GST_ELEMENT_ERROR (viewconvert, CORE, NEGOTIATION, (NULL),
-            ("Error calculating the output scaled size - integer overflow"));
-        goto done;
-      }
-
-      h = (guint) gst_util_uint64_scale_int (w, den, num);
-      gst_structure_fixate_field_nearest_int (outs, "height", h);
-
-      goto done;
-    } else if (gst_value_is_fixed (to_par)) {
-      GstStructure *tmp;
-      gint set_h, set_w, f_h, f_w;
-
-      to_par_n = gst_value_get_fraction_numerator (to_par);
-      to_par_d = gst_value_get_fraction_denominator (to_par);
-
-      /* Calculate scale factor for the PAR change */
-      if (!gst_util_fraction_multiply (from_dar_n, from_dar_d, to_par_n,
-              to_par_d, &num, &den)) {
-        GST_ELEMENT_ERROR (viewconvert, CORE, NEGOTIATION, (NULL),
-            ("Error calculating the output scaled size - integer overflow"));
-        goto done;
-      }
-
-      /* Try to keep the input height */
-      tmp = gst_structure_copy (outs);
-      gst_structure_fixate_field_nearest_int (tmp, "height", from_h);
-      gst_structure_get_int (tmp, "height", &set_h);
-
-      /* This might have failed but try to scale the width
-       * to keep the DAR nonetheless */
-      w = (guint) gst_util_uint64_scale_int (set_h, num, den);
-      gst_structure_fixate_field_nearest_int (tmp, "width", w);
-      gst_structure_get_int (tmp, "width", &set_w);
-      gst_structure_free (tmp);
-
-      /* We kept the DAR and the height is nearest to the original height */
-      if (set_w == w) {
-        gst_structure_set (outs, "width", G_TYPE_INT, set_w, "height",
-            G_TYPE_INT, set_h, NULL);
-        goto done;
-      }
-
-      f_h = set_h;
-      f_w = set_w;
-
-      /* If the former failed, try to keep the input width at least */
-      tmp = gst_structure_copy (outs);
-      gst_structure_fixate_field_nearest_int (tmp, "width", from_w);
-      gst_structure_get_int (tmp, "width", &set_w);
-
-      /* This might have failed but try to scale the width
-       * to keep the DAR nonetheless */
-      h = (guint) gst_util_uint64_scale_int (set_w, den, num);
-      gst_structure_fixate_field_nearest_int (tmp, "height", h);
-      gst_structure_get_int (tmp, "height", &set_h);
-      gst_structure_free (tmp);
-
-      /* We kept the DAR and the width is nearest to the original width */
-      if (set_h == h) {
-        gst_structure_set (outs, "width", G_TYPE_INT, set_w, "height",
-            G_TYPE_INT, set_h, NULL);
-        goto done;
-      }
-
-      /* If all this failed, keep the height that was nearest to the original
-       * height and the nearest possible width. This changes the DAR but
-       * there's not much else to do here.
-       */
-      gst_structure_set (outs, "width", G_TYPE_INT, f_w, "height", G_TYPE_INT,
-          f_h, NULL);
-      goto done;
-    } else {
-      GstStructure *tmp;
-      gint set_h, set_w, set_par_n, set_par_d, tmp2;
-
-      /* width, height and PAR are not fixed */
-
-      /* First try to keep the height and width as good as possible
-       * and scale PAR */
-      tmp = gst_structure_copy (outs);
-      gst_structure_fixate_field_nearest_int (tmp, "height", from_h);
-      gst_structure_get_int (tmp, "height", &set_h);
-      gst_structure_fixate_field_nearest_int (tmp, "width", from_w);
-      gst_structure_get_int (tmp, "width", &set_w);
-
-      if (!gst_util_fraction_multiply (from_dar_n, from_dar_d, set_h, set_w,
-              &to_par_n, &to_par_d)) {
-        GST_ELEMENT_ERROR (viewconvert, CORE, NEGOTIATION, (NULL),
-            ("Error calculating the output scaled size - integer overflow"));
-        gst_structure_free (tmp);
-        goto done;
-      }
-
-      if (!gst_structure_has_field (tmp, "pixel-aspect-ratio"))
-        gst_structure_set_value (tmp, "pixel-aspect-ratio", to_par);
-      gst_structure_fixate_field_nearest_fraction (tmp, "pixel-aspect-ratio",
-          to_par_n, to_par_d);
-      gst_structure_get_fraction (tmp, "pixel-aspect-ratio", &set_par_n,
-          &set_par_d);
-      gst_structure_free (tmp);
-
-      if (set_par_n == to_par_n && set_par_d == to_par_d) {
-        gst_structure_set (outs, "width", G_TYPE_INT, set_w, "height",
-            G_TYPE_INT, set_h, NULL);
-
-        if (gst_structure_has_field (outs, "pixel-aspect-ratio") ||
-            set_par_n != set_par_d)
-          gst_structure_set (outs, "pixel-aspect-ratio", GST_TYPE_FRACTION,
-              set_par_n, set_par_d, NULL);
-        goto done;
-      }
-
-      /* Otherwise try to scale width to keep the DAR with the set
-       * PAR and height */
-      if (!gst_util_fraction_multiply (from_dar_n, from_dar_d, set_par_d,
-              set_par_n, &num, &den)) {
-        GST_ELEMENT_ERROR (viewconvert, CORE, NEGOTIATION, (NULL),
-            ("Error calculating the output scaled size - integer overflow"));
-        goto done;
-      }
-
-      w = (guint) gst_util_uint64_scale_int (set_h, num, den);
-      tmp = gst_structure_copy (outs);
-      gst_structure_fixate_field_nearest_int (tmp, "width", w);
-      gst_structure_get_int (tmp, "width", &tmp2);
-      gst_structure_free (tmp);
-
-      if (tmp2 == w) {
-        gst_structure_set (outs, "width", G_TYPE_INT, tmp2, "height",
-            G_TYPE_INT, set_h, NULL);
-        if (gst_structure_has_field (outs, "pixel-aspect-ratio") ||
-            set_par_n != set_par_d)
-          gst_structure_set (outs, "pixel-aspect-ratio", GST_TYPE_FRACTION,
-              set_par_n, set_par_d, NULL);
-        goto done;
-      }
-
-      /* ... or try the same with the height */
-      h = (guint) gst_util_uint64_scale_int (set_w, den, num);
-      tmp = gst_structure_copy (outs);
-      gst_structure_fixate_field_nearest_int (tmp, "height", h);
-      gst_structure_get_int (tmp, "height", &tmp2);
-      gst_structure_free (tmp);
-
-      if (tmp2 == h) {
-        gst_structure_set (outs, "width", G_TYPE_INT, set_w, "height",
-            G_TYPE_INT, tmp2, NULL);
-        if (gst_structure_has_field (outs, "pixel-aspect-ratio") ||
-            set_par_n != set_par_d)
-          gst_structure_set (outs, "pixel-aspect-ratio", GST_TYPE_FRACTION,
-              set_par_n, set_par_d, NULL);
-        goto done;
-      }
-
-      /* If all fails we can't keep the DAR and take the nearest values
-       * for everything from the first try */
-      gst_structure_set (outs, "width", G_TYPE_INT, set_w, "height",
-          G_TYPE_INT, set_h, NULL);
-      if (gst_structure_has_field (outs, "pixel-aspect-ratio") ||
-          set_par_n != set_par_d)
-        gst_structure_set (outs, "pixel-aspect-ratio", GST_TYPE_FRACTION,
-            set_par_n, set_par_d, NULL);
-    }
-  }
-
-done:
-  othercaps = gst_caps_fixate (othercaps);
-
-  GST_DEBUG_OBJECT (viewconvert, "fixated othercaps to %" GST_PTR_FORMAT,
-      othercaps);
-
-  if (from_par == &fpar)
-    g_value_unset (&fpar);
-  if (to_par == &tpar)
-    g_value_unset (&tpar);
-
-  return othercaps;
-}
-
-static GstCaps *
 gst_vulkan_view_convert_fixate_caps (GstBaseTransform * bt,
     GstPadDirection direction, GstCaps * caps, GstCaps * othercaps)
 {
@@ -1698,6 +1361,7 @@ gst_vulkan_view_convert_fixate_caps (GstBaseTransform * bt,
   GstVideoMultiviewMode mode = viewconvert->output_mode_override;
   GstVideoMultiviewFlags flags = viewconvert->output_flags_override;
   GstCaps *tmp;
+  GstCaps *result;
 
   othercaps = gst_caps_make_writable (othercaps);
   GST_LOG_OBJECT (viewconvert, "dir %s fixating %" GST_PTR_FORMAT
@@ -1768,13 +1432,21 @@ gst_vulkan_view_convert_fixate_caps (GstBaseTransform * bt,
   }
 
 done:
-  othercaps = fixate_size (viewconvert, direction, caps, othercaps);
-  othercaps = gst_caps_fixate (othercaps);
 
-  GST_DEBUG_OBJECT (viewconvert, "dir %s fixated to %" GST_PTR_FORMAT
-      " against caps %" GST_PTR_FORMAT,
-      direction == GST_PAD_SINK ? "sink" : "src", othercaps, caps);
-  return othercaps;
+  result =
+      gst_video_convertscale_fixate_caps (GST_OBJECT (viewconvert), direction,
+      GST_VIDEO_ORIENTATION_IDENTITY, NULL,
+      GST_VIDEO_CONVERTSCALE_FIXATE_FLAG_SIZE, caps, othercaps, NULL);
+  if (!result)
+    return othercaps;
+
+  gst_clear_caps (&othercaps);
+
+  GST_DEBUG_OBJECT (viewconvert,
+      "dir %s fixated to %" GST_PTR_FORMAT " against caps %" GST_PTR_FORMAT,
+      direction == GST_PAD_SINK ? "sink" : "src", result, caps);
+
+  return result;
 }
 
 static gboolean
@@ -1907,16 +1579,16 @@ static GstFlowReturn
 gst_vulkan_view_convert_transform (GstBaseTransform * bt, GstBuffer * inbuf,
     GstBuffer * outbuf)
 {
-  GstVulkanVideoFilter *vfilter = GST_VULKAN_VIDEO_FILTER (bt);
   GstVulkanViewConvert *conv = GST_VULKAN_VIEW_CONVERT (bt);
   GstVulkanImageView *in_img_views[GST_VIDEO_MAX_PLANES] = { NULL, };
   GstVulkanImageView *out_img_views[GST_VIDEO_MAX_PLANES] = { NULL, };
   GstVulkanCommandBuffer *cmd_buf = NULL;
-  GstVulkanFence *fence = NULL;
   GError *error = NULL;
-  VkResult err;
   guint in_n_mems, out_n_mems;
   int i;
+
+  in_n_mems = gst_buffer_n_memory (inbuf);
+  out_n_mems = gst_buffer_n_memory (outbuf);
 
   if (!gst_vulkan_full_screen_quad_set_input_buffer (conv->quad, inbuf, &error))
     goto error;
@@ -1924,11 +1596,6 @@ gst_vulkan_view_convert_transform (GstBaseTransform * bt, GstBuffer * inbuf,
           &error))
     goto error;
 
-  fence = gst_vulkan_device_create_fence (vfilter->device, &error);
-  if (!fence)
-    goto error;
-
-  in_n_mems = gst_buffer_n_memory (inbuf);
   for (i = 0; i < in_n_mems; i++) {
     GstMemory *img_mem = gst_buffer_peek_memory (inbuf, i);
     if (!gst_is_vulkan_image_memory (img_mem)) {
@@ -1938,12 +1605,7 @@ gst_vulkan_view_convert_transform (GstBaseTransform * bt, GstBuffer * inbuf,
     }
     in_img_views[i] =
         gst_vulkan_get_or_create_image_view ((GstVulkanImageMemory *) img_mem);
-    gst_vulkan_trash_list_add (conv->quad->trash_list,
-        gst_vulkan_trash_list_acquire (conv->quad->trash_list, fence,
-            gst_vulkan_trash_mini_object_unref,
-            (GstMiniObject *) in_img_views[i]));
   }
-  out_n_mems = gst_buffer_n_memory (outbuf);
   for (i = 0; i < out_n_mems; i++) {
     GstMemory *mem = gst_buffer_peek_memory (outbuf, i);
     if (!gst_is_vulkan_image_memory (mem)) {
@@ -1953,10 +1615,6 @@ gst_vulkan_view_convert_transform (GstBaseTransform * bt, GstBuffer * inbuf,
     }
     out_img_views[i] =
         gst_vulkan_get_or_create_image_view ((GstVulkanImageMemory *) mem);
-    gst_vulkan_trash_list_add (conv->quad->trash_list,
-        gst_vulkan_trash_list_acquire (conv->quad->trash_list, fence,
-            gst_vulkan_trash_mini_object_unref,
-            (GstMiniObject *) out_img_views[i]));
   }
 
   {
@@ -1971,56 +1629,44 @@ gst_vulkan_view_convert_transform (GstBaseTransform * bt, GstBuffer * inbuf,
     if (!create_descriptor_set_layout (conv, in_n_mems, &error))
       goto error;
 
-  if (!gst_vulkan_full_screen_quad_prepare_draw (conv->quad, fence, &error))
-    goto error;
-
+again:
   if (!(cmd_buf =
-          gst_vulkan_command_pool_create (conv->quad->cmd_pool, &error)))
+          gst_vulkan_full_screen_quad_prepare_draw (conv->quad, &error)))
     goto error;
-
-  {
-    VkCommandBufferBeginInfo cmd_buf_info = { 0, };
-
-    /* *INDENT-OFF* */
-    cmd_buf_info = (VkCommandBufferBeginInfo) {
-        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-        .pNext = NULL,
-        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-        .pInheritanceInfo = NULL
-    };
-    /* *INDENT-ON* */
-
-    gst_vulkan_command_buffer_lock (cmd_buf);
-    err = vkBeginCommandBuffer (cmd_buf->cmd, &cmd_buf_info);
-    if (gst_vulkan_error_to_g_error (err, &error, "vkBeginCommandBuffer") < 0)
-      goto error;
-  }
 
   update_descriptor_set (conv, in_img_views, in_n_mems);
+  gst_vulkan_command_buffer_lock (cmd_buf);
   if (!gst_vulkan_full_screen_quad_fill_command_buffer (conv->quad, cmd_buf,
-          fence, &error))
-    goto unlock_error;
-
-  err = vkEndCommandBuffer (cmd_buf->cmd);
+          &error)) {
+    gst_vulkan_command_buffer_unlock (cmd_buf);
+    goto error;
+  }
   gst_vulkan_command_buffer_unlock (cmd_buf);
-  if (gst_vulkan_error_to_g_error (err, &error, "vkEndCommandBuffer") < 0)
-    goto error;
 
-  if (!gst_vulkan_full_screen_quad_submit (conv->quad, cmd_buf, fence, &error))
+  if (!gst_vulkan_full_screen_quad_submit (conv->quad, &error)) {
+    if (g_error_matches (error, GST_VULKAN_ERROR, VK_ERROR_OUT_OF_DATE_KHR)) {
+      GST_DEBUG_OBJECT (conv, "Detected a synchronisation hazard, retrying");
+      g_clear_error (&error);
+      gst_clear_vulkan_command_buffer (&cmd_buf);
+      goto again;
+    }
     goto error;
+  }
 
-  gst_vulkan_fence_unref (fence);
+  for (i = 0; i < in_n_mems; i++)
+    gst_clear_vulkan_image_view (&in_img_views[i]);
+  for (i = 0; i < out_n_mems; i++)
+    gst_clear_vulkan_image_view (&out_img_views[i]);
+  gst_clear_vulkan_command_buffer (&cmd_buf);
 
   return GST_FLOW_OK;
 
-unlock_error:
-  if (cmd_buf) {
-    gst_vulkan_command_buffer_unlock (cmd_buf);
-    gst_vulkan_command_buffer_unref (cmd_buf);
-  }
-
 error:
-  gst_clear_mini_object ((GstMiniObject **) & fence);
+  for (i = 0; i < in_n_mems; i++)
+    gst_clear_vulkan_image_view (&in_img_views[i]);
+  for (i = 0; i < out_n_mems; i++)
+    gst_clear_vulkan_image_view (&out_img_views[i]);
+  gst_clear_vulkan_command_buffer (&cmd_buf);
 
   GST_ELEMENT_ERROR (bt, LIBRARY, FAILED, ("%s", error->message), (NULL));
   g_clear_error (&error);

@@ -304,11 +304,16 @@ GST_DEBUG_CATEGORY (videodecoder_debug);
 
 /* properties */
 #define DEFAULT_QOS                 TRUE
+/* Catch-up per QoS message is the reported lateness plus this limit.
+ * The default matches the fixed cap this property replaces, and
+ * basesink's threshold for rendering late frames anyway. */
+#define DEFAULT_QOS_MAX_SKIP        GST_SECOND
 #define DEFAULT_MAX_ERRORS          GST_VIDEO_DECODER_MAX_ERRORS
 #define DEFAULT_MIN_FORCE_KEY_UNIT_INTERVAL 0
 #define DEFAULT_DISCARD_CORRUPTED_FRAMES FALSE
 #define DEFAULT_AUTOMATIC_REQUEST_SYNC_POINTS FALSE
 #define DEFAULT_AUTOMATIC_REQUEST_SYNC_POINT_FLAGS (GST_VIDEO_DECODER_REQUEST_SYNC_POINT_DISCARD_INPUT | GST_VIDEO_DECODER_REQUEST_SYNC_POINT_CORRUPT_OUTPUT)
+#define DEFAULT_ERROR_NO_VALID_FRAMES    TRUE
 
 /* Used for request_sync_point_frame_number. These are out of range for the
  * frame numbers and can be given special meaning */
@@ -320,12 +325,14 @@ enum
 {
   PROP_0,
   PROP_QOS,
+  PROP_QOS_MAX_SKIP,
   PROP_MAX_ERRORS,
   PROP_MIN_FORCE_KEY_UNIT_INTERVAL,
   PROP_DISCARD_CORRUPTED_FRAMES,
   PROP_AUTOMATIC_REQUEST_SYNC_POINTS,
   PROP_AUTOMATIC_REQUEST_SYNC_POINT_FLAGS,
   PROP_DETECT_REORDERING,
+  PROP_ERROR_NO_VALID_FRAMES,
   PROP_LAST
 };
 
@@ -359,6 +366,10 @@ struct _GstVideoDecoderPrivate
   gboolean had_output_data;
   gboolean had_input_data;
 
+  /* Whether to post ERROR or WARNING message when no valid frames were
+   * produced */
+  gboolean error_no_valid_frames;
+
   gboolean needs_format;
   /* input_segment are output_segment identical */
   gboolean in_out_segment_sync;
@@ -389,6 +400,9 @@ struct _GstVideoDecoderPrivate
   /* incoming pts - dts */
   GstClockTime pts_delta;
   gboolean reordered_output;
+  /* If reordered_output, counts the number of output frames which have ordered
+   * pts. This is to be able to recover from temporary glitches.  */
+  guint consecutive_orderered_output;
   gboolean detect_reordering;
 
   /* FIXME: Consider using a GQueue or other better fitting data structure */
@@ -432,6 +446,9 @@ struct _GstVideoDecoderPrivate
   gdouble proportion;           /* OBJECT_LOCK */
   GstClockTime earliest_time;   /* OBJECT_LOCK */
   GstClockTime qos_frame_duration;      /* OBJECT_LOCK */
+
+  GstClockTime qos_max_skip_time;       /* OBJECT_LOCK */
+
   gboolean discont;
   /* qos messages: frames dropped/processed */
   guint dropped;
@@ -468,10 +485,6 @@ struct _GstVideoDecoderPrivate
 
 static GstElementClass *parent_class = NULL;
 static gint private_offset = 0;
-
-/* cached quark to avoid contention on the global quark table lock */
-#define META_TAG_VIDEO meta_tag_video_quark
-static GQuark meta_tag_video_quark;
 
 static void gst_video_decoder_class_init (GstVideoDecoderClass * klass);
 static void gst_video_decoder_init (GstVideoDecoder * dec,
@@ -638,6 +651,24 @@ gst_video_decoder_class_init (GstVideoDecoderClass * klass)
           DEFAULT_QOS, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
   /**
+   * GstVideoDecoder:qos-max-skip:
+   *
+   * When downstream reports that frames are arriving late and
+   * #GstVideoDecoder:qos handling is enabled, the decoder will skip
+   * decoding or output of some video frames to catch up based on how
+   * late things are.
+   * This property places an upper limit on the length of time that
+   * will be skipped before sending at least 1 frame downstream.
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (gobject_class, PROP_QOS_MAX_SKIP,
+      g_param_spec_uint64 ("qos-max-skip", "QoS Maximum Skip Time",
+          "When skipping decode for QoS, maximum amount of video to skip (ns)",
+          0, G_MAXUINT64, DEFAULT_QOS_MAX_SKIP,
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | GST_PARAM_CONTROLLABLE));
+
+  /**
    * GstVideoDecoder:max-errors:
    *
    * Maximum number of tolerated consecutive decode errors. See
@@ -735,7 +766,23 @@ gst_video_decoder_class_init (GstVideoDecoderClass * klass)
           DEFAULT_DETECT_REORDERING,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
-  meta_tag_video_quark = g_quark_from_static_string (GST_META_TAG_VIDEO_STR);
+  /**
+   * GstVideoDecoder:error-no-valid-frames:
+   *
+   * If set to %TRUE, the element will post an error on the bus if no valid
+   * frames were produced on EOS. This is the default legacy behaviour. If set
+   * to %FALSE, a warning message will be posted instead, the user will have to
+   * ensure it properly handles the fact that a decoder might potentially push
+   * EOS without any data.
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (gobject_class, PROP_ERROR_NO_VALID_FRAMES,
+      g_param_spec_boolean ("error-no-valid-frames",
+          "Post ERROR message if no valid frames before EOS",
+          "Post ERROR message if no valid frames were produced before EOS (FALSE: Post a WARNING message instead)",
+          DEFAULT_ERROR_NO_VALID_FRAMES,
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 }
 
 static void
@@ -790,6 +837,8 @@ gst_video_decoder_init (GstVideoDecoder * decoder, GstVideoDecoderClass * klass)
   decoder->priv->do_qos = DEFAULT_QOS;
   decoder->priv->max_errors = GST_VIDEO_DECODER_MAX_ERRORS;
   decoder->priv->detect_reordering = DEFAULT_DETECT_REORDERING;
+  decoder->priv->error_no_valid_frames = DEFAULT_ERROR_NO_VALID_FRAMES;
+  decoder->priv->qos_max_skip_time = DEFAULT_QOS_MAX_SKIP;
 
   decoder->priv->min_latency = 0;
   decoder->priv->max_latency = 0;
@@ -810,7 +859,7 @@ _new_input_state (GstCaps * caps)
   const GValue *codec_data;
 
   state = g_new0 (GstVideoCodecState, 1);
-  state->ref_count = 1;
+  g_atomic_ref_count_init ((gatomicrefcount *) & state->ref_count);
   gst_video_info_init (&state->info);
   if (G_UNLIKELY (!gst_video_info_from_caps (&state->info, caps)))
     goto parse_fail;
@@ -839,7 +888,7 @@ _new_output_state (GstVideoFormat fmt, GstVideoInterlaceMode interlace_mode,
   GstVideoCodecState *state;
 
   state = g_new0 (GstVideoCodecState, 1);
-  state->ref_count = 1;
+  g_atomic_ref_count_init ((gatomicrefcount *) & state->ref_count);
   gst_video_info_init (&state->info);
   if (!gst_video_info_set_interlaced_format (&state->info, fmt, interlace_mode,
           width, height)) {
@@ -1000,6 +1049,11 @@ gst_video_decoder_get_property (GObject * object, guint property_id,
     case PROP_QOS:
       g_value_set_boolean (value, priv->do_qos);
       break;
+    case PROP_QOS_MAX_SKIP:
+      GST_OBJECT_LOCK (object);
+      g_value_set_uint64 (value, priv->qos_max_skip_time);
+      GST_OBJECT_UNLOCK (object);
+      break;
     case PROP_MAX_ERRORS:
       g_value_set_int (value, gst_video_decoder_get_max_errors (dec));
       break;
@@ -1018,6 +1072,9 @@ gst_video_decoder_get_property (GObject * object, guint property_id,
     case PROP_DETECT_REORDERING:
       g_value_set_boolean (value, priv->detect_reordering);
       break;
+    case PROP_ERROR_NO_VALID_FRAMES:
+      g_value_set_boolean (value, priv->error_no_valid_frames);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
       break;
@@ -1034,6 +1091,11 @@ gst_video_decoder_set_property (GObject * object, guint property_id,
   switch (property_id) {
     case PROP_QOS:
       priv->do_qos = g_value_get_boolean (value);
+      break;
+    case PROP_QOS_MAX_SKIP:
+      GST_OBJECT_LOCK (object);
+      priv->qos_max_skip_time = g_value_get_uint64 (value);
+      GST_OBJECT_UNLOCK (object);
       break;
     case PROP_MAX_ERRORS:
       gst_video_decoder_set_max_errors (dec, g_value_get_int (value));
@@ -1052,6 +1114,9 @@ gst_video_decoder_set_property (GObject * object, guint property_id,
       break;
     case PROP_DETECT_REORDERING:
       priv->detect_reordering = g_value_get_boolean (value);
+      break;
+    case PROP_ERROR_NO_VALID_FRAMES:
+      priv->error_no_valid_frames = g_value_get_boolean (value);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
@@ -1277,14 +1342,17 @@ gst_video_decoder_negotiate_default_caps (GstVideoDecoder * decoder)
     GstStructure *structure = gst_caps_get_structure (sinkcaps, 0);
     gint width, height;
 
-    if (gst_structure_get_int (structure, "width", &width)) {
+    /* A zero width or height means the dimensions are not known yet, e.g.
+     * because the codec headers were not parsed. Don't propagate them to the
+     * default output caps, otherwise negotiation would fail later. */
+    if (gst_structure_get_int (structure, "width", &width) && width > 0) {
       for (i = 0; i < caps_size; i++) {
         gst_structure_set (gst_caps_get_structure (caps, i), "width",
             G_TYPE_INT, width, NULL);
       }
     }
 
-    if (gst_structure_get_int (structure, "height", &height)) {
+    if (gst_structure_get_int (structure, "height", &height) && height > 0) {
       for (i = 0; i < caps_size; i++) {
         gst_structure_set (gst_caps_get_structure (caps, i), "height",
             G_TYPE_INT, height, NULL);
@@ -1312,7 +1380,8 @@ gst_video_decoder_negotiate_default_caps (GstVideoDecoder * decoder)
   }
   caps = gst_caps_fixate (caps);
 
-  if (!caps || !gst_video_info_from_caps (&info, caps))
+  if (!caps || !gst_video_info_from_caps (&info, caps)
+      || info.width == 0 || info.height == 0)
     goto caps_error;
 
   GST_INFO_OBJECT (decoder,
@@ -1331,6 +1400,17 @@ caps_error:
       gst_caps_unref (caps);
     return FALSE;
   }
+}
+
+/* Must be called holding the GST_VIDEO_DECODER_STREAM_LOCK */
+static gboolean
+gst_video_decoder_output_state_is_configured (GstVideoDecoder * decoder)
+{
+  GstVideoCodecState *state = decoder->priv->output_state;
+
+  return state != NULL
+      && GST_VIDEO_INFO_WIDTH (&state->info) != 0
+      && GST_VIDEO_INFO_HEIGHT (&state->info) != 0;
 }
 
 /* Must be called holding the GST_VIDEO_DECODER_STREAM_LOCK */
@@ -1367,16 +1447,258 @@ gst_video_decoder_handle_missing_data_default (GstVideoDecoder * decoder,
   return TRUE;
 }
 
+/* Must be called after holding the GST_VIDEO_DECODER_STREAM_LOCK
+ * and the function will release the lock before returning */
+static gboolean
+gst_video_decoder_store_gap_event (GstVideoDecoder * decoder, GstEvent * event)
+{
+  GstClockTime current_pos = GST_CLOCK_TIME_NONE;
+  GList *send_list = NULL;
+
+  /* Queue up gap events if we didn't actually drain and frames are pending,
+   * and forward them later before the next frame */
+  decoder->priv->current_frame_events =
+      g_list_prepend (decoder->priv->current_frame_events, event);
+
+  /* For some streams, video track is very sparse and video decoder may not
+   * output decoded frame immediately to sink to finish pre-roll and demuxer
+   * will send gap event instead. Create a new gap event based on current
+   * position and send it immediately if the received gap event is cached. */
+  const GstSegment *segment;
+  GstVideoCodecFrame *frame = NULL;
+  if (decoder->output_segment.format == GST_FORMAT_TIME) {
+    segment = &decoder->output_segment;
+  } else if (decoder->input_segment.format == GST_FORMAT_TIME) {
+    frame =
+        decoder->priv->frames.head ? decoder->priv->frames.head->data : NULL;
+    if (!frame) {
+      goto no_output_segment;
+    }
+
+    /* Events are stored in reverse order. Extract pending segment event
+     * and all the events received before it.*/
+    GList **events = &frame->events;
+    gboolean found_initial_segment = FALSE;
+    for (GList * walk = g_list_first (*events); walk;) {
+      GList *cur = walk;
+      GstEvent *pending_event = GST_EVENT_CAST (walk->data);
+      walk = g_list_next (walk);
+
+      /* Get the segment information from the latest pending segment event */
+      if (!found_initial_segment
+          && GST_EVENT_TYPE (pending_event) == GST_EVENT_SEGMENT) {
+        gst_event_parse_segment (pending_event, &segment);
+        if (segment->format != GST_FORMAT_TIME) {
+          GST_WARNING_OBJECT (decoder, "Segment format is not TIME");
+          break;
+        }
+        found_initial_segment = TRUE;
+      }
+
+      if (found_initial_segment) {
+        send_list = g_list_append (send_list, pending_event);
+        *events = g_list_delete_link (*events, cur);
+      }
+    }
+
+    if (!found_initial_segment) {
+      goto no_output_segment;
+    }
+  } else {
+    goto no_output_segment;
+  }
+
+  /* Get current position from output segment */
+  current_pos = decoder->priv->last_timestamp_out;
+  if (segment->rate >= 0 && (!GST_CLOCK_TIME_IS_VALID (current_pos)
+          || current_pos < segment->start))
+    current_pos = segment->start;
+  else if (segment->rate < 0 && (!GST_CLOCK_TIME_IS_VALID (current_pos)
+          || current_pos > segment->stop))
+    current_pos = segment->stop;
+
+  if (!GST_CLOCK_TIME_IS_VALID (current_pos)) {
+    goto invalid_position;
+  }
+
+  /* Ensure we have caps before forwarding the segment event */
+  if (send_list) {
+    gboolean needs_reconfigure = FALSE;
+
+    if (!decoder->priv->output_state) {
+      if (!gst_video_decoder_negotiate_default_caps (decoder)) {
+        goto not_negotiated;
+      }
+      needs_reconfigure = TRUE;
+    }
+
+    if (!gst_video_decoder_output_state_is_configured (decoder)) {
+      GST_DEBUG_OBJECT (decoder,
+          "Output state not configured yet, forwarding gap event later");
+      goto not_configured;
+    }
+
+    needs_reconfigure = gst_pad_check_reconfigure (decoder->srcpad)
+        || needs_reconfigure;
+    if (decoder->priv->output_state_changed || needs_reconfigure) {
+      if (!gst_video_decoder_negotiate_unlocked (decoder)) {
+        GST_WARNING_OBJECT (decoder, "Failed to negotiate with downstream");
+        gst_pad_mark_reconfigure (decoder->srcpad);
+        if (!gst_video_decoder_output_state_is_configured (decoder))
+          goto not_configured;
+        goto not_negotiated;
+      }
+    }
+
+    if (!gst_video_decoder_output_state_is_configured (decoder))
+      goto not_configured;
+  }
+
+  GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+  if (send_list) {
+    GST_DEBUG_OBJECT (decoder, "Pushing pending segment event"
+        " and all the events received before it in order");
+    gst_video_decoder_push_event_list (decoder, send_list);
+  }
+
+  event = gst_event_new_gap (current_pos, GST_CLOCK_TIME_NONE);
+  GST_DEBUG_OBJECT (decoder,
+      "Sending new gap event, position: %" GST_TIME_FORMAT,
+      GST_TIME_ARGS (current_pos));
+  return gst_video_decoder_push_event (decoder, event);
+
+no_output_segment:
+  GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+  GST_DEBUG_OBJECT (decoder,
+      "No valid output segment, forwarding gap event later");
+  return TRUE;
+
+invalid_position:
+  if (frame)
+    frame->events = g_list_concat (frame->events, send_list);
+  GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+  GST_DEBUG_OBJECT (decoder,
+      "Can not get current position, forwarding gap event later");
+  return TRUE;
+
+not_configured:
+  if (frame)
+    frame->events = g_list_concat (frame->events, send_list);
+  GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+  GST_DEBUG_OBJECT (decoder,
+      "Output state not configured, forwarding gap event later");
+  return TRUE;
+
+not_negotiated:
+  frame->events = g_list_concat (frame->events, send_list);
+  GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+  GST_ELEMENT_ERROR (decoder, STREAM, FORMAT, (NULL),
+      ("Decoder output not negotiated before segment event."));
+  return TRUE;
+}
+
+static gboolean
+gst_video_decoder_handle_gap (GstVideoDecoder * decoder, GstEvent * event)
+{
+  GstVideoDecoderClass *decoder_class;
+  GstClockTime timestamp, duration;
+  GstGapFlags gap_flags = 0;
+  gboolean ret = FALSE;
+
+  decoder_class = GST_VIDEO_DECODER_GET_CLASS (decoder);
+
+  gst_event_parse_gap (event, &timestamp, &duration);
+  gst_event_parse_gap_flags (event, &gap_flags);
+
+  GST_VIDEO_DECODER_STREAM_LOCK (decoder);
+  /* If this is not missing data, or the subclass does not handle it
+   * specifically, then drain out the decoder and forward the event
+   * directly. */
+  if ((gap_flags & GST_GAP_FLAG_MISSING_DATA) == 0
+      || !decoder_class->handle_missing_data
+      || decoder_class->handle_missing_data (decoder, timestamp, duration)) {
+    GstFlowReturn flow_ret = GST_FLOW_OK;
+    gboolean needs_reconfigure = FALSE;
+    GList *events;
+    GList *frame_events;
+
+    if (decoder->input_segment.flags & GST_SEEK_FLAG_TRICKMODE_KEY_UNITS) {
+      flow_ret = gst_video_decoder_drain_out (decoder, FALSE);
+    } else if (decoder->priv->frames.length > 0) {
+      return gst_video_decoder_store_gap_event (decoder, event);
+    }
+    ret = (flow_ret == GST_FLOW_OK);
+
+    /* Ensure we have caps before forwarding the event */
+    if (!decoder->priv->output_state) {
+      if (!gst_video_decoder_negotiate_default_caps (decoder)) {
+        GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+        GST_ELEMENT_ERROR (decoder, STREAM, FORMAT, (NULL),
+            ("Decoder output not negotiated before GAP event."));
+        return gst_video_decoder_push_event (decoder, event);
+      }
+      needs_reconfigure = TRUE;
+    }
+
+    if (!gst_video_decoder_output_state_is_configured (decoder)) {
+      GST_DEBUG_OBJECT (decoder,
+          "Output state not configured yet, storing GAP event");
+      decoder->priv->current_frame_events =
+          g_list_prepend (decoder->priv->current_frame_events, event);
+      GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+      return TRUE;
+    }
+
+    needs_reconfigure = gst_pad_check_reconfigure (decoder->srcpad)
+        || needs_reconfigure;
+    if (decoder->priv->output_state_changed || needs_reconfigure) {
+      if (!gst_video_decoder_negotiate_unlocked (decoder)) {
+        GST_WARNING_OBJECT (decoder, "Failed to negotiate with downstream");
+        gst_pad_mark_reconfigure (decoder->srcpad);
+      }
+    }
+
+    if (!gst_video_decoder_output_state_is_configured (decoder)) {
+      GST_DEBUG_OBJECT (decoder,
+          "Output state not configured after negotiation, storing GAP event");
+      decoder->priv->current_frame_events =
+          g_list_prepend (decoder->priv->current_frame_events, event);
+      GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+      return TRUE;
+    }
+
+    GST_DEBUG_OBJECT (decoder, "Pushing all pending serialized events"
+        " before the gap");
+    events = decoder->priv->pending_events;
+    frame_events = decoder->priv->current_frame_events;
+    decoder->priv->pending_events = NULL;
+    decoder->priv->current_frame_events = NULL;
+
+    GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+
+    gst_video_decoder_push_event_list (decoder, events);
+    gst_video_decoder_push_event_list (decoder, frame_events);
+
+    /* Forward GAP immediately. Everything is drained after
+     * the GAP event and we can forward this event immediately
+     * now without having buffers out of order.
+     */
+    ret = gst_video_decoder_push_event (decoder, event);
+  } else {
+    GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
+    gst_clear_event (&event);
+  }
+
+  return ret;
+}
+
 static gboolean
 gst_video_decoder_sink_event_default (GstVideoDecoder * decoder,
     GstEvent * event)
 {
-  GstVideoDecoderClass *decoder_class;
   GstVideoDecoderPrivate *priv;
   gboolean ret = FALSE;
   gboolean forward_immediate = FALSE;
-
-  decoder_class = GST_VIDEO_DECODER_GET_CLASS (decoder);
 
   priv = decoder->priv;
 
@@ -1447,9 +1769,15 @@ gst_video_decoder_sink_event_default (GstVideoDecoder * decoder,
 
       /* Error out even if EOS was ok when we had input, but no output */
       if (ret && priv->had_input_data && !priv->had_output_data) {
-        GST_ELEMENT_ERROR (decoder, STREAM, DECODE,
-            ("No valid frames decoded before end of stream"),
-            ("no valid frames found"));
+        if (priv->error_no_valid_frames) {
+          GST_ELEMENT_ERROR (decoder, STREAM, DECODE,
+              ("No valid frames decoded before end of stream"),
+              ("no valid frames found"));
+        } else {
+          GST_ELEMENT_WARNING (decoder, STREAM, DECODE,
+              ("No valid frames decoded before end of stream"),
+              ("no valid frames found"));
+        }
       }
 
       /* Forward EOS immediately. This is required because no
@@ -1465,70 +1793,8 @@ gst_video_decoder_sink_event_default (GstVideoDecoder * decoder,
     }
     case GST_EVENT_GAP:
     {
-      GstClockTime timestamp, duration;
-      GstGapFlags gap_flags = 0;
-      GstFlowReturn flow_ret = GST_FLOW_OK;
-      gboolean needs_reconfigure = FALSE;
-      GList *events;
-      GList *frame_events;
-
-      gst_event_parse_gap (event, &timestamp, &duration);
-      gst_event_parse_gap_flags (event, &gap_flags);
-
-      GST_VIDEO_DECODER_STREAM_LOCK (decoder);
-      /* If this is not missing data, or the subclass does not handle it
-       * specifically, then drain out the decoder and forward the event
-       * directly. */
-      if ((gap_flags & GST_GAP_FLAG_MISSING_DATA) == 0
-          || !decoder_class->handle_missing_data
-          || decoder_class->handle_missing_data (decoder, timestamp,
-              duration)) {
-        if (decoder->input_segment.flags & GST_SEEK_FLAG_TRICKMODE_KEY_UNITS)
-          flow_ret = gst_video_decoder_drain_out (decoder, FALSE);
-        ret = (flow_ret == GST_FLOW_OK);
-
-        /* Ensure we have caps before forwarding the event */
-        if (!decoder->priv->output_state) {
-          if (!gst_video_decoder_negotiate_default_caps (decoder)) {
-            GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
-            GST_ELEMENT_ERROR (decoder, STREAM, FORMAT, (NULL),
-                ("Decoder output not negotiated before GAP event."));
-            forward_immediate = TRUE;
-            break;
-          }
-          needs_reconfigure = TRUE;
-        }
-
-        needs_reconfigure = gst_pad_check_reconfigure (decoder->srcpad)
-            || needs_reconfigure;
-        if (decoder->priv->output_state_changed || needs_reconfigure) {
-          if (!gst_video_decoder_negotiate_unlocked (decoder)) {
-            GST_WARNING_OBJECT (decoder, "Failed to negotiate with downstream");
-            gst_pad_mark_reconfigure (decoder->srcpad);
-          }
-        }
-
-        GST_DEBUG_OBJECT (decoder, "Pushing all pending serialized events"
-            " before the gap");
-        events = decoder->priv->pending_events;
-        frame_events = decoder->priv->current_frame_events;
-        decoder->priv->pending_events = NULL;
-        decoder->priv->current_frame_events = NULL;
-
-        GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
-
-        gst_video_decoder_push_event_list (decoder, events);
-        gst_video_decoder_push_event_list (decoder, frame_events);
-
-        /* Forward GAP immediately. Everything is drained after
-         * the GAP event and we can forward this event immediately
-         * now without having buffers out of order.
-         */
-        forward_immediate = TRUE;
-      } else {
-        GST_VIDEO_DECODER_STREAM_UNLOCK (decoder);
-        gst_clear_event (&event);
-      }
+      ret = gst_video_decoder_handle_gap (decoder, event);
+      event = NULL;
       break;
     }
     case GST_EVENT_CUSTOM_DOWNSTREAM:
@@ -1555,8 +1821,10 @@ gst_video_decoder_sink_event_default (GstVideoDecoder * decoder,
     case GST_EVENT_SEGMENT:
     {
       GstSegment segment;
+      guint32 seqnum;
 
       gst_event_copy_segment (event, &segment);
+      seqnum = gst_event_get_seqnum (event);
 
       if (segment.format == GST_FORMAT_TIME) {
         GST_DEBUG_OBJECT (decoder,
@@ -1584,6 +1852,7 @@ gst_video_decoder_sink_event_default (GstVideoDecoder * decoder,
           /* replace event */
           gst_event_unref (event);
           event = gst_event_new_segment (&segment);
+          gst_event_set_seqnum (event, seqnum);
         } else {
           goto newseg_wrong_format;
         }
@@ -1869,7 +2138,8 @@ gst_video_decoder_src_event_default (GstVideoDecoder * decoder,
       if (G_LIKELY (GST_CLOCK_TIME_IS_VALID (timestamp))) {
         if (G_UNLIKELY (diff > 0)) {
           priv->earliest_time =
-              timestamp + MIN (2 * diff, GST_SECOND) + priv->qos_frame_duration;
+              timestamp + MIN (2 * diff, priv->qos_max_skip_time) +
+              priv->qos_frame_duration;
         } else {
           priv->earliest_time = timestamp + diff;
         }
@@ -2400,6 +2670,7 @@ gst_video_decoder_reset (GstVideoDecoder * decoder, gboolean full,
     }
     priv->tags_changed = FALSE;
     priv->reordered_output = FALSE;
+    priv->consecutive_orderered_output = 0;
 
     priv->dropped = 0;
     priv->processed = 0;
@@ -2963,7 +3234,7 @@ gst_video_decoder_new_frame (GstVideoDecoder * decoder)
 
   frame = g_new0 (GstVideoCodecFrame, 1);
 
-  frame->ref_count = 1;
+  g_atomic_ref_count_init ((gatomicrefcount *) & frame->ref_count);
 
   GST_VIDEO_DECODER_STREAM_LOCK (decoder);
   frame->system_frame_number = priv->system_frame_number;
@@ -3056,6 +3327,23 @@ gst_video_decoder_prepare_finish_frame (GstVideoDecoder *
    * we have a problem :) */
   if (G_UNLIKELY ((frame->output_buffer == NULL) && !dropping))
     goto no_output_buffer;
+
+  /* If we were in reordered output, check if it was just temporary and we can
+   * resume normal output */
+  if (priv->reordered_output && GST_CLOCK_TIME_IS_VALID (frame->pts)) {
+    if (frame->pts > priv->last_timestamp_out) {
+      priv->consecutive_orderered_output += 1;
+      /* FIXME : Make this tolerance a configurable property. */
+      if (priv->consecutive_orderered_output >= 30) {
+        GST_DEBUG_OBJECT (decoder,
+            "Saw enough increasing timestamps from decoder, resuming normal timestamp handling");
+        priv->reordered_output = FALSE;
+        priv->consecutive_orderered_output = 0;
+      }
+    } else {
+      priv->consecutive_orderered_output = 0;
+    }
+  }
 
   if (frame->duration == GST_CLOCK_TIME_NONE) {
     frame->duration = gst_video_decoder_get_frame_duration (decoder, frame);
@@ -3230,7 +3518,8 @@ gst_video_decoder_release_frame (GstVideoDecoder * dec,
 
 /* called with STREAM_LOCK */
 static void
-gst_video_decoder_post_qos_drop (GstVideoDecoder * dec, GstClockTime timestamp)
+gst_video_decoder_post_qos_drop (GstVideoDecoder * dec, GstClockTime timestamp,
+    GstClockTime duration)
 {
   GstClockTime stream_time, jitter, earliest_time, qostime;
   GstSegment *segment;
@@ -3253,7 +3542,7 @@ gst_video_decoder_post_qos_drop (GstVideoDecoder * dec, GstClockTime timestamp)
   jitter = GST_CLOCK_DIFF (qostime, earliest_time);
   qos_msg =
       gst_message_new_qos (GST_OBJECT_CAST (dec), FALSE, qostime, stream_time,
-      timestamp, GST_CLOCK_TIME_NONE);
+      timestamp, duration);
   gst_message_set_qos_values (qos_msg, jitter, proportion, 1000000);
   gst_message_set_qos_stats (qos_msg, GST_FORMAT_BUFFERS,
       dec->priv->processed, dec->priv->dropped);
@@ -3287,7 +3576,7 @@ gst_video_decoder_drop_frame (GstVideoDecoder * dec, GstVideoCodecFrame * frame)
   GST_DEBUG_OBJECT (dec, "dropping frame %" GST_TIME_FORMAT,
       GST_TIME_ARGS (frame->pts));
 
-  gst_video_decoder_post_qos_drop (dec, frame->pts);
+  gst_video_decoder_post_qos_drop (dec, frame->pts, frame->duration);
 
   /* now free the frame */
   gst_video_decoder_release_frame (dec, frame);
@@ -3710,7 +3999,8 @@ gst_video_decoder_clip_and_push_buf (GstVideoDecoder * decoder, GstBuffer * buf)
           GST_TIME_FORMAT " earliest_time:%" GST_TIME_FORMAT,
           GST_TIME_ARGS (start), GST_TIME_ARGS (deadline),
           GST_TIME_ARGS (priv->earliest_time));
-      gst_video_decoder_post_qos_drop (decoder, cstart);
+      gst_video_decoder_post_qos_drop (decoder, cstart,
+          GST_BUFFER_DURATION (buf));
       gst_buffer_unref (buf);
       priv->discont = TRUE;
       goto done;
@@ -4316,22 +4606,27 @@ gst_video_decoder_decide_allocation_default (GstVideoDecoder * decoder,
     /* If change are not acceptable, fallback to generic pool */
     if (!gst_buffer_pool_config_validate_params (config, outcaps, size, min,
             max)) {
-      GST_DEBUG_OBJECT (decoder, "unsupported pool, making new pool");
-
-      gst_object_unref (pool);
-      pool = gst_video_buffer_pool_new ();
-      {
-        gchar *name =
-            g_strdup_printf ("%s-fallback-pool", GST_OBJECT_NAME (decoder));
-        g_object_set (pool, "name", name, NULL);
-        g_free (name);
-      }
-      gst_buffer_pool_config_set_params (config, outcaps, size, min, max);
-      gst_buffer_pool_config_set_allocator (config, allocator, &params);
+      gst_structure_free (config);
+      gst_clear_object (&pool);
+    } else if (!gst_buffer_pool_set_config (pool, config)) {
+      gst_clear_object (&pool);
     }
 
-    if (!gst_buffer_pool_set_config (pool, config))
-      goto config_failed;
+    if (!pool) {
+      GST_DEBUG_OBJECT (decoder, "unsupported pool, making new pool");
+      gchar *name =
+          g_strdup_printf ("%s-fallback-pool", GST_OBJECT_NAME (decoder));
+      pool = gst_video_buffer_pool_new ();
+      g_object_set (pool, "name", name, NULL);
+      g_free (name);
+
+      config = gst_buffer_pool_get_config (pool);
+      gst_buffer_pool_config_set_params (config, outcaps, size, min, max);
+      gst_buffer_pool_config_set_allocator (config, allocator, &params);
+
+      if (!gst_buffer_pool_set_config (pool, config))
+        goto config_failed;
+    }
   }
 
   if (update_allocator)
@@ -4434,9 +4729,11 @@ gst_video_decoder_negotiate_pool (GstVideoDecoder * decoder, GstCaps * caps)
   }
   decoder->priv->pool = pool;
 
-  /* and activate */
-  GST_DEBUG_OBJECT (decoder, "activate pool %" GST_PTR_FORMAT, pool);
-  gst_buffer_pool_set_active (pool, TRUE);
+  if (pool) {
+    /* and activate */
+    GST_DEBUG_OBJECT (decoder, "activate pool %" GST_PTR_FORMAT, pool);
+    gst_buffer_pool_set_active (pool, TRUE);
+  }
 
 done:
   if (query)
@@ -4468,8 +4765,13 @@ gst_video_decoder_negotiate_default (GstVideoDecoder * decoder)
     goto done;
   }
 
-  g_return_val_if_fail (GST_VIDEO_INFO_WIDTH (&state->info) != 0, FALSE);
-  g_return_val_if_fail (GST_VIDEO_INFO_HEIGHT (&state->info) != 0, FALSE);
+  if (GST_VIDEO_INFO_WIDTH (&state->info) == 0
+      || GST_VIDEO_INFO_HEIGHT (&state->info) == 0) {
+    GST_DEBUG_OBJECT (decoder,
+        "Output state has no valid dimensions yet, not negotiating");
+    ret = FALSE;
+    goto done;
+  }
 
   /* If the base class didn't set any multiview params, assume mono
    * now */
@@ -4507,6 +4809,14 @@ gst_video_decoder_negotiate_default (GstVideoDecoder * decoder)
       if ((s = gst_structure_get_string (in_struct, "content-light-level"))) {
         gst_caps_set_simple (state->caps,
             "content-light-level", G_TYPE_STRING, s, NULL);
+      }
+    }
+    if (gst_structure_has_field (in_struct, "hdr-format")) {
+      const gchar *s;
+      state->caps = gst_caps_make_writable (state->caps);
+
+      if ((s = gst_structure_get_string (in_struct, "hdr-format"))) {
+        gst_caps_set_simple (state->caps, "hdr-format", G_TYPE_STRING, s, NULL);
       }
     }
 
@@ -4650,6 +4960,9 @@ gst_video_decoder_allocate_output_buffer (GstVideoDecoder * decoder)
       }
     }
   }
+
+  if (!decoder->priv->pool)
+    goto fallback;
 
   flow = gst_buffer_pool_acquire_buffer (decoder->priv->pool, &buffer, NULL);
 

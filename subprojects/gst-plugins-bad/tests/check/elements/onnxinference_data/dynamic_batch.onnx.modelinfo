@@ -1,0 +1,18 @@
+# This file is generated. Modify generate_models.py instead.
+
+[modelinfo]
+version=1.0
+group-id=dynamic_batch-group
+
+[input_dyn]
+id=input-0
+type=float32
+dims=-1,4,4,3
+dir=input
+ranges=0.0,255.0;0.0,255.0;0.0,255.0
+
+[output_dyn]
+id=output-0
+type=float32
+dims=-1,48
+dir=output

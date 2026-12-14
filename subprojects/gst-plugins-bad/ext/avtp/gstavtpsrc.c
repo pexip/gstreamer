@@ -118,7 +118,7 @@ gst_avtp_src_class_init (GstAvtpSrcClass * klass)
 
   gst_element_class_set_static_metadata (element_class,
       "Audio/Video Transport Protocol (AVTP) Source",
-      "Src/Network", "Receive AVTPDUs from the network",
+      "Source/Network", "Receive AVTPDUs from the network",
       "Andre Guedes <andre.guedes@intel.com>");
 
   basesrc_class->start = GST_DEBUG_FUNCPTR (gst_avtp_src_start);
@@ -217,7 +217,7 @@ gst_avtp_src_start (GstBaseSrc * basesrc)
     return FALSE;
   }
 
-  fd = socket (AF_PACKET, SOCK_DGRAM, htons (ETH_P_TSN));
+  fd = socket (AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, htons (ETH_P_TSN));
   if (fd < 0) {
     GST_ELEMENT_ERROR (avtpsrc, RESOURCE, OPEN_READ, (NULL),
         ("Failed to open socket: %s", g_strerror (errno)));

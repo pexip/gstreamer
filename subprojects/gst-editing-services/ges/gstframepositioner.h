@@ -26,6 +26,28 @@
 
 G_BEGIN_DECLS
 
+static const gchar *gst_frame_positioner_ignore_proxied_properties_names[] G_GNUC_UNUSED = {
+  "name",
+  "parent",
+  "offset",
+  "alpha",
+  "posx",
+  "fposx",
+  "posy",
+  "fposy",
+  "width",
+  "fwidth",
+  "height",
+  "fheight",
+  "zorder",
+  "operator",
+  "max-last-buffer-repeat",
+  "direction",
+  "emit-signals",
+  "template",
+  NULL,
+};
+
 #define GST_TYPE_FRAME_POSITIONNER   (gst_frame_positioner_get_type())
 #define GST_FRAME_POSITIONNER(obj)   (G_TYPE_CHECK_INSTANCE_CAST((obj),GST_TYPE_FRAME_POSITIONNER,GstFramePositioner))
 #define GST_FRAME_POSITIONNER_CLASS(klass)   (G_TYPE_CHECK_CLASS_CAST((klass),GST_TYPE_FRAME_POSITIONNER,GstFramePositionerClass))
@@ -38,6 +60,8 @@ typedef struct _GstFramePositionerClass GstFramePositionerClass;
 struct _GstFramePositioner
 {
   GstBaseTransform base_framepositioner;
+
+  GstPad *proxied_pad;
 
   GstElement *capsfilter;
 
@@ -74,6 +98,13 @@ struct _GstFramePositionerClass
 
 G_GNUC_INTERNAL gboolean gst_frame_positioner_check_can_add_binding (GstFramePositioner *self, const gchar *property_name);
 G_GNUC_INTERNAL GType gst_compositor_operator_get_type_and_default_value (int *default_operator_value);
+/* Invalidate the cached compositor-pad `operator` enum type + default
+ * value. Called when the selected compositor changes at runtime so the
+ * next _get_type_and_default_value() re-queries the new compositor. */
+G_GNUC_INTERNAL void gst_compositor_operator_reset_cache (void);
+G_GNUC_INTERNAL void ges_frame_positioner_set_natural_size (GstFramePositioner *pos,
+                                                            gint width,
+                                                            gint height);
 G_GNUC_INTERNAL void ges_frame_positioner_set_source_and_filter (GstFramePositioner *pos,
 						  GESTrackElement *trksrc,
 						  GstElement *capsfilter);

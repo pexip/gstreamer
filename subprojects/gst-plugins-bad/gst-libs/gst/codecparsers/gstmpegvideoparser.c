@@ -28,6 +28,8 @@
  * @title: GstMpegvideoParser
  * @short_description: Convenience library for mpeg1 and 2 video
  * bitstream parsing.
+ * @sources:
+ * - gstmpegvideometa.h
  *
  * Provides useful functions for mpeg videos bitstream parsing.
  *
@@ -582,12 +584,19 @@ gst_mpeg_video_finalise_mpeg2_sequence_header (GstMpegVideoSequenceHdr * seqhdr,
   guint32 h;
 
   if (seqext) {
+    guint64 bitrate;
+
     seqhdr->fps_n = seqhdr->fps_n * (seqext->fps_n_ext + 1);
     seqhdr->fps_d = seqhdr->fps_d * (seqext->fps_d_ext + 1);
     /* Extend width and height to 14 bits by adding the extension bits */
     seqhdr->width |= (seqext->horiz_size_ext << 12);
     seqhdr->height |= (seqext->vert_size_ext << 12);
-    seqhdr->bitrate += (seqext->bitrate_ext << 18) * 400;
+    /* bit_rate_extension extends the 18 bit bit_rate_value to 30 bits, so
+     * the resulting bitrate in bits per second can exceed 32 bits. Compute
+     * it in 64 bits and saturate rather than wrap around. */
+    bitrate = (guint64) seqhdr->bitrate +
+        ((guint64) seqext->bitrate_ext << 18) * 400;
+    seqhdr->bitrate = (guint) MIN (bitrate, G_MAXUINT);
   }
 
   w = seqhdr->width;
@@ -703,7 +712,7 @@ failed:
 /**
  * gst_mpeg_video_packet_parse_picture_extension:
  * @packet: The #GstMpegVideoPacket that carries the data
- * @ext: (out): The #GstMpegVideoPictureExt structure to fill
+ * @picext: (out): The #GstMpegVideoPictureExt structure to fill
  *
  * Parse the @ext MPEG Video Picture Extension structure members from
  * video @packet
@@ -932,7 +941,7 @@ failed:
  * gst_mpeg_video_packet_parse_slice_header:
  * @packet: The #GstMpegVideoPacket that carries the data
  * @slice_hdr: (out): The #GstMpegVideoSliceHdr structure to fill
- * @seqhdr: The #GstMpegVideoSequenceHdr header
+ * @seq_hdr: The #GstMpegVideoSequenceHdr header
  * @seqscaleext: The #GstMpegVideoSequenceScalableExt header
  *
  * Parses the @GstMpegVideoSliceHdr  structure members from @data

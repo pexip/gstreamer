@@ -108,6 +108,7 @@
 #include "gstinfo.h"
 #include "gstutils.h"
 #include "glib-compat-private.h"
+#include "gstsystemclock-private.h"
 
 /* #define DEBUGGING_ENABLED */
 
@@ -255,7 +256,7 @@ gst_clock_entry_new (GstClock * clock, GstClockTime time,
   GST_CAT_DEBUG_OBJECT (GST_CAT_CLOCK, clock,
       "created entry %p, time %" GST_TIME_FORMAT, entry, GST_TIME_ARGS (time));
 
-  entry->refcount = 1;
+  g_atomic_ref_count_init ((gatomicrefcount *) & entry->refcount);
 #ifndef GST_REMOVE_DEPRECATED
 #ifndef GST_DISABLE_DEPRECATED
   entry->clock = clock;
@@ -357,7 +358,8 @@ gst_clock_id_ref (GstClockID id)
 {
   g_return_val_if_fail (id != NULL, NULL);
 
-  g_atomic_int_inc (&((GstClockEntry *) id)->refcount);
+  g_atomic_ref_count_inc ((gatomicrefcount *) & ((GstClockEntry *)
+          id)->refcount);
 
   return id;
 }
@@ -401,7 +403,8 @@ gst_clock_id_unref (GstClockID id)
 
   g_return_if_fail (id != NULL);
 
-  zero = g_atomic_int_dec_and_test (&((GstClockEntry *) id)->refcount);
+  zero = g_atomic_ref_count_dec ((gatomicrefcount *) & ((GstClockEntry *)
+          id)->refcount);
   /* if we ended up with the refcount at zero, free the id */
   if (zero) {
     _gst_clock_id_free (id);
@@ -1166,6 +1169,11 @@ gst_clock_set_calibration (GstClock * clock, GstClockTime internal, GstClockTime
 
   priv = clock->priv;
 
+  if (_gst_system_clock_is_default (clock)) {
+    GST_CAT_WARNING_OBJECT (GST_CAT_CLOCK, clock,
+        "Cannot set calibration on the default system clock");
+  }
+
   write_seqlock (clock);
   GST_CAT_DEBUG_OBJECT (GST_CAT_CLOCK, clock,
       "internal %" GST_TIME_FORMAT " external %" GST_TIME_FORMAT " %"
@@ -1280,6 +1288,8 @@ gst_clock_set_master (GstClock * clock, GstClock * master)
   GST_OBJECT_LOCK (clock);
   /* we always allow setting the master to NULL */
   if (master && !GST_OBJECT_FLAG_IS_SET (clock, GST_CLOCK_FLAG_CAN_SET_MASTER))
+    goto not_supported;
+  if (master && _gst_system_clock_is_default (clock))
     goto not_supported;
   if (master && !gst_clock_is_synced (master))
     goto master_not_synced;

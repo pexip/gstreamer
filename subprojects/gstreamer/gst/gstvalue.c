@@ -97,11 +97,21 @@ static void gst_value_register_subtract_func (GType minuend_type,
     GType subtrahend_type, GstValueSubtractFunc func);
 
 static gboolean _priv_gst_value_parse_list (gchar * s, gchar ** after,
-    GValue * value, GType type, GParamSpec * pspec);
+    GValue * value, GType type, GParamSpec * pspec, gint depth);
 static gboolean _priv_gst_value_parse_array (gchar * s, gchar ** after,
-    GValue * value, GType type, GParamSpec * pspec);
+    GValue * value, GType type, GParamSpec * pspec, gint depth);
 static gboolean _priv_gst_value_parse_strv (const gchar * s,
     const gchar ** after, GValue * dest);
+static gboolean gst_value_deserialize_structure_depth (GValue * dest,
+    const gchar * s, gint depth);
+static gboolean gst_value_deserialize_caps_depth (GValue * dest,
+    const gchar * s, gint depth);
+static gboolean gst_value_deserialize_segment_depth (GValue * dest,
+    const gchar * s, gint depth);
+static gboolean gst_value_deserialize_tag_list_depth (GValue * dest,
+    const gchar * s, gint depth);
+static gboolean gst_value_deserialize_sample_depth (GValue * dest,
+    const gchar * s, gint depth);
 
 typedef struct _GstValueUnionInfo GstValueUnionInfo;
 struct _GstValueUnionInfo
@@ -321,6 +331,21 @@ _gst_value_array_init (GValue * value, guint prealloc)
   value->data[0].v_pointer = _gst_value_list_new (prealloc);
 }
 
+static gboolean
+_gst_value_list_contain (const GstValueList * vlist, const GValue * val)
+{
+  const GValue *vlist_val;
+  for (gsize i = 0; vlist && i < vlist->len; i++) {
+    vlist_val = &vlist->fields[i];
+
+    if (gst_value_compare (val, vlist_val) == GST_VALUE_EQUAL) {
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
 /**
  * gst_value_array_init:
  * @value: A zero-filled (uninitialized) #GValue structure
@@ -412,7 +437,7 @@ gst_value_transform_any_list_string (const GValue * src_value,
   guint alen;
 
   array = src_value->data[0].v_pointer;
-  alen = array->len;
+  alen = array ? array->len : 0;
 
   /* estimate minimum string length to minimise re-allocs in GString */
   s = g_string_sized_new (2 + (10 * alen) + 2);
@@ -479,7 +504,7 @@ _gst_value_transform_g_value_array_string (const GValue * src_value,
   guint alen;
 
   array = src_value->data[0].v_pointer;
-  alen = array->n_values;
+  alen = array ? array->n_values : 0;
 
   /* estimate minimum string length to minimise re-allocs in GString */
   s = g_string_sized_new (2 + (10 * alen) + 2);
@@ -626,7 +651,8 @@ gst_value_list_or_array_get_basic_type (const GValue * value, GType * type)
   if (G_UNLIKELY (value == NULL))
     return FALSE;
 
-  if (GST_VALUE_HOLDS_LIST (value) || GST_VALUE_HOLDS_ARRAY (value)) {
+  if (GST_VALUE_HOLDS_LIST (value) || GST_VALUE_HOLDS_ARRAY (value) ||
+      GST_VALUE_HOLDS_UNIQUE_LIST (value)) {
     if (VALUE_LIST_SIZE (value) == 0)
       return FALSE;
     return gst_value_list_or_array_get_basic_type (VALUE_LIST_GET_VALUE (value,
@@ -641,7 +667,6 @@ gst_value_list_or_array_get_basic_type (const GValue * value, GType * type)
 #define IS_RANGE_COMPAT(type1,type2,t1,t2) \
   (((t1) == (type1) && (t2) == (type2)) || ((t2) == (type1) && (t1) == (type2)))
 
-#if !defined(G_DISABLE_ASSERT) && !defined(G_DISABLE_CHECKS)
 static gboolean
 gst_value_list_or_array_are_compatible (const GValue * value1,
     const GValue * value2)
@@ -670,7 +695,6 @@ gst_value_list_or_array_are_compatible (const GValue * value1,
 
   return FALSE;
 }
-#endif
 
 static inline void
 _gst_value_list_append_and_take_value (GValue * value, GValue * append_value)
@@ -1084,6 +1108,180 @@ gst_value_array_get_value (const GValue * value, guint index)
   return VALUE_LIST_GET_VALUE (value, index);
 }
 
+/**
+ * gst_value_unique_list_append_value:
+ * @value: a #GValue of type #GST_TYPE_UNIQUE_LIST
+ * @append_value: (transfer none): the value to append
+ *
+ * Appends @append_value to the GstValueUniqueList in @value.
+ *
+ * Since: 1.28
+ */
+void
+gst_value_unique_list_append_value (GValue * value, const GValue * append_value)
+{
+  gsize i;
+  GValue val = { 0 };
+  const GValue *p_val;
+
+  g_return_if_fail (GST_VALUE_HOLDS_UNIQUE_LIST (value));
+  g_return_if_fail (G_IS_VALUE (append_value));
+  g_return_if_fail (gst_value_list_or_array_are_compatible (value,
+          append_value));
+
+  /* Set only contain one copy of a value */
+  for (i = 0; i < gst_value_unique_list_get_size (value); i++) {
+    p_val = gst_value_unique_list_get_value (value, i);
+
+    if (gst_value_compare (p_val, append_value) == GST_VALUE_EQUAL)
+      return;                   /* value already exist in set */
+  }
+
+  gst_value_init_and_copy (&val, append_value);
+  _gst_value_list_append_val (VALUE_LIST_ARRAY (value), &val);
+}
+
+/**
+ * gst_value_unique_list_append_and_take_value:
+ * @value: a #GValue of type #GST_TYPE_UNIQUE_LIST
+ * @append_value: (transfer full): the value to append
+ *
+ * Appends @append_value to the GstValueUniqueList in @value.
+ *
+ * Since: 1.28
+ */
+void
+gst_value_unique_list_append_and_take_value (GValue * value,
+    GValue * append_value)
+{
+  gsize i;
+  const GValue *p_val;
+
+  g_return_if_fail (GST_VALUE_HOLDS_UNIQUE_LIST (value));
+  g_return_if_fail (G_IS_VALUE (append_value));
+  g_return_if_fail (gst_value_list_or_array_are_compatible (value,
+          append_value));
+
+  /* Set only contain one copy of a value */
+  for (i = 0; i < gst_value_unique_list_get_size (value); i++) {
+    p_val = gst_value_unique_list_get_value (value, i);
+
+    if (gst_value_compare (p_val, append_value) == GST_VALUE_EQUAL) {
+      g_value_unset (append_value);
+      return;
+    }
+  }
+
+  _gst_value_list_append_and_take_value (value, append_value);
+}
+
+/**
+ * gst_value_unique_list_prepend_value:
+ * @value: a #GValue of type #GST_TYPE_UNIQUE_LIST
+ * @prepend_value: the value to prepend
+ *
+ * Prepends @prepend_value to the GstValueUniqueList in @value.
+ *
+ * Since: 1.28
+ */
+void
+gst_value_unique_list_prepend_value (GValue * value,
+    const GValue * prepend_value)
+{
+  gst_value_list_prepend_value (value, prepend_value);
+}
+
+/**
+ * gst_value_unique_list_concat:
+ * @dest: (out caller-allocates): an uninitialized #GValue to take the result
+ * @value1: a #GValue
+ * @value2: a #GValue
+ *
+ * Concatenates copies of @value1 and @value2 into a set.  Values that are not
+ * of type #GST_TYPE_UNIQUE_LIST are treated as if they were sets of length 1.
+ * @dest will be initialized to the type #GST_TYPE_UNIQUE_LIST.
+ *
+ * Since: 1.28
+ */
+void
+gst_value_unique_list_concat (GValue * dest, const GValue * value1,
+    const GValue * value2)
+{
+  guint i, value2_length;
+  GstValueList *vlist;
+  const GValue *p_val;
+
+  g_return_if_fail (dest != NULL);
+  g_return_if_fail (G_VALUE_TYPE (dest) == 0);
+  g_return_if_fail (G_IS_VALUE (value1));
+  g_return_if_fail (G_IS_VALUE (value2));
+  g_return_if_fail (gst_value_list_or_array_are_compatible (value1, value2));
+
+  value2_length =
+      (GST_VALUE_HOLDS_UNIQUE_LIST (value2) ? VALUE_LIST_SIZE (value2) : 1);
+
+  g_value_init (dest, GST_TYPE_UNIQUE_LIST);
+  if (GST_VALUE_HOLDS_UNIQUE_LIST (value1)) {
+    g_value_copy (value1, dest);
+  } else {
+    gst_value_unique_list_append_value (dest, value1);
+  }
+
+  vlist = VALUE_LIST_ARRAY (dest);
+  if (GST_VALUE_HOLDS_UNIQUE_LIST (value2)) {
+    for (i = 0; i < value2_length; i++) {
+      p_val = gst_value_unique_list_get_value (value2, i);
+
+      if (!_gst_value_list_contain (vlist, p_val)) {
+        gst_value_unique_list_append_value (dest, p_val);
+      }
+    }
+  } else {
+    if (!_gst_value_list_contain (vlist, value2)) {
+      gst_value_unique_list_append_value (dest, value2);
+    }
+  }
+}
+
+/**
+ * gst_value_unique_list_get_size:
+ * @value: a #GValue of type #GST_TYPE_UNIQUE_LIST
+ *
+ * Gets the number of values contained in @value.
+ *
+ * Returns: the number of values
+ *
+ * Since: 1.28
+ */
+guint
+gst_value_unique_list_get_size (const GValue * value)
+{
+  g_return_val_if_fail (GST_VALUE_HOLDS_UNIQUE_LIST (value), 0);
+
+  return VALUE_LIST_SIZE (value);
+}
+
+/**
+ * gst_value_unique_list_get_value:
+ * @value: a #GValue of type #GST_TYPE_UNIQUE_LIST
+ * @index: index of value to get from the set
+ *
+ * Gets the value that is a member of the set contained in @value and
+ * has the index @index.
+ *
+ * Returns: (transfer none): the value at the given index
+ *
+ * Since: 1.28
+ */
+const GValue *
+gst_value_unique_list_get_value (const GValue * value, guint index)
+{
+  g_return_val_if_fail (GST_VALUE_HOLDS_UNIQUE_LIST (value), NULL);
+  g_return_val_if_fail (index < VALUE_LIST_SIZE (value), NULL);
+
+  return VALUE_LIST_GET_VALUE (value, index);
+}
+
 static void
 gst_value_transform_list_string (const GValue * src_value, GValue * dest_value)
 {
@@ -1094,6 +1292,13 @@ static void
 gst_value_transform_array_string (const GValue * src_value, GValue * dest_value)
 {
   gst_value_transform_any_list_string (src_value, dest_value, "< ", " >");
+}
+
+static void
+gst_value_transform_set_string (const GValue * src_value, GValue * dest_value)
+{
+  gst_value_transform_any_list_string (src_value, dest_value, "(/uniquelist){ ",
+      " }");
 }
 
 static void
@@ -1153,7 +1358,6 @@ gst_value_compare_value_list (const GValue * value1, const GValue * value2)
   GValue *v2;
   gint len, to_remove;
   guint8 *removed;
-  GstValueCompareFunc compare;
 
   /* get length and do initial length check. */
   len = vlist1->len;
@@ -1163,14 +1367,6 @@ gst_value_compare_value_list (const GValue * value1, const GValue * value2)
   /* Empty lists are equal */
   if (len == 0)
     return GST_VALUE_EQUAL;
-
-  /* We know lists are not empty. do sanity check on first values */
-  if (G_VALUE_TYPE (&vlist1->fields[0]) != G_VALUE_TYPE (&vlist2->fields[0]))
-    return GST_VALUE_UNORDERED;
-
-  /* Get the compare function */
-  if (!(compare = gst_value_get_compare_func (&vlist1->fields[0])))
-    return GST_VALUE_UNORDERED;
 
   /* place to mark removed value indices of array2 */
   removed = g_newa (guint8, len);
@@ -1187,9 +1383,10 @@ gst_value_compare_value_list (const GValue * value1, const GValue * value2)
       if (removed[j])
         continue;
       v2 = &vlist2->fields[j];
-      /* Note: compare function can be called directly since we know the types
-       * are identical */
-      if (compare (v1, v2) == GST_VALUE_EQUAL) {
+      /* Compare each pair on its own. A list may mix types (e.g. a fraction
+       * range and a scalar), so mismatched pairs come back UNORDERED instead
+       * of misapplying one element's compare function to another type. */
+      if (gst_value_compare (v1, v2) == GST_VALUE_EQUAL) {
         /* mark item as removed now that we found it in array2 and
          * decrement the number of remaining items in array2. */
         removed[j] = 1;
@@ -1233,6 +1430,14 @@ gst_value_compare_value_array (const GValue * value1, const GValue * value2)
   return GST_VALUE_EQUAL;
 }
 
+/* Do an unordered compare of the contents of a set */
+static gint
+gst_value_compare_value_unique_list (const GValue * value1,
+    const GValue * value2)
+{
+  return gst_value_compare_value_list (value1, value2);
+}
+
 static gint
 gst_value_compare_g_value_array (const GValue * value1, const GValue * value2)
 {
@@ -1268,7 +1473,7 @@ gst_value_deserialize_value_list (GValue * dest, const gchar * s,
     GParamSpec * pspec)
 {
   gchar *s2 = (gchar *) s;
-  return _priv_gst_value_parse_list (s2, &s2, dest, G_TYPE_INVALID, pspec);
+  return _priv_gst_value_parse_list (s2, &s2, dest, G_TYPE_INVALID, pspec, 1);
 }
 
 static gchar *
@@ -1283,7 +1488,7 @@ gst_value_deserialize_value_array (GValue * dest, const gchar * s,
     GParamSpec * pspec)
 {
   gchar *s2 = (gchar *) s;
-  return _priv_gst_value_parse_array (s2, &s2, dest, G_TYPE_INVALID, pspec);
+  return _priv_gst_value_parse_array (s2, &s2, dest, G_TYPE_INVALID, pspec, 1);
 }
 
 static gchar *
@@ -1297,6 +1502,21 @@ gst_value_deserialize_g_value_array (GValue * dest, const gchar * s)
 {
   g_warning ("gst_value_deserialize_g_value_array: unimplemented");
   return FALSE;
+}
+
+static gchar *
+gst_value_serialize_value_unique_list (const GValue * value)
+{
+  return _priv_gst_value_serialize_any_list (value, "(/uniquelist){ ", " }",
+      TRUE, GST_SERIALIZE_FLAG_BACKWARD_COMPAT);
+}
+
+static gboolean
+gst_value_deserialize_value_unique_list (GValue * dest, const gchar * s,
+    GParamSpec * pspec)
+{
+  gchar *s2 = (gchar *) s;
+  return _priv_gst_value_parse_list (s2, &s2, dest, G_TYPE_INVALID, pspec, 1);
 }
 
 /*************
@@ -2259,29 +2479,40 @@ gst_value_serialize_caps (const GValue * value)
 }
 
 static gboolean
-gst_value_deserialize_caps (GValue * dest, const gchar * s)
+gst_value_deserialize_caps_depth (GValue * dest, const gchar * s, gint depth)
 {
   GstCaps *caps;
+  gboolean ret;
 
   if (*s != '"') {
     /* this can happen if caps are ANY, EMPTY, or only contains a single
      * empty structure */
-    caps = gst_caps_from_string (s);
+    caps = gst_caps_new_empty ();
+    ret = priv_gst_caps_from_string_depth (caps, s, depth);
   } else {
     gchar *str = gst_string_unwrap (s);
 
     if (G_UNLIKELY (!str))
       return FALSE;
 
-    caps = gst_caps_from_string (str);
+    caps = gst_caps_new_empty ();
+    ret = priv_gst_caps_from_string_depth (caps, str, depth);
     g_free (str);
   }
 
-  if (caps) {
-    g_value_take_boxed (dest, caps);
-    return TRUE;
+  if (G_UNLIKELY (!ret)) {
+    gst_caps_unref (caps);
+    return FALSE;
   }
-  return FALSE;
+
+  g_value_take_boxed (dest, caps);
+  return TRUE;
+}
+
+static gboolean
+gst_value_deserialize_caps (GValue * dest, const gchar * s)
+{
+  return gst_value_deserialize_caps_depth (dest, s, 1);
 }
 
 /********************************************
@@ -2351,6 +2582,10 @@ _priv_gst_value_get_abbrs (gint * n_abbrs)
       {"array", GST_TYPE_ARRAY}
       ,
       {"list", GST_TYPE_LIST}
+      ,
+      {"uniquelist", GST_TYPE_UNIQUE_LIST}
+      ,
+      {"caps", GST_TYPE_CAPS}
     };
     _num = G_N_ELEMENTS (dyn_abbrs);
     /* permanently allocate and copy the array now */
@@ -2437,7 +2672,7 @@ _priv_gst_value_parse_string (gchar * s, gchar ** end, gchar ** next,
     return FALSE;
 
   if (*s != '"') {
-    int ret = _priv_gst_value_parse_simple_string (s, end);
+    int ret = _priv_gst_value_parse_simple_string (s, end, '\0');
     *next = *end;
 
     return ret;
@@ -2482,10 +2717,22 @@ _priv_gst_value_parse_string (gchar * s, gchar ** end, gchar ** next,
   return TRUE;
 }
 
+gboolean
+_priv_gst_value_parse_depth_exceeded (gint depth)
+{
+  if (G_UNLIKELY (depth > GST_VALUE_PARSE_MAX_DEPTH)) {
+    GST_WARNING ("Maximum value nesting depth (%d) exceeded while parsing",
+        GST_VALUE_PARSE_MAX_DEPTH);
+    return TRUE;
+  }
+  return FALSE;
+}
+
 static gboolean
 _priv_gst_value_parse_range (gchar * s, gchar ** after, GValue * value,
-    GType type)
+    GType type, gint depth)
 {
+  const char *orig = s;
   GValue value1 = { 0 };
   GValue value2 = { 0 };
   GValue value3 = { 0 };
@@ -2496,7 +2743,7 @@ _priv_gst_value_parse_range (gchar * s, gchar ** after, GValue * value,
     return FALSE;
   s++;
 
-  ret = _priv_gst_value_parse_value (s, &s, &value1, type, NULL);
+  ret = _priv_gst_value_parse_value (s, &s, &value1, type, NULL, depth);
   if (!ret)
     goto err;
 
@@ -2510,7 +2757,7 @@ _priv_gst_value_parse_range (gchar * s, gchar ** after, GValue * value,
   while (g_ascii_isspace (*s))
     s++;
 
-  ret = _priv_gst_value_parse_value (s, &s, &value2, type, NULL);
+  ret = _priv_gst_value_parse_value (s, &s, &value2, type, NULL, depth);
   if (!ret)
     goto err;
 
@@ -2526,7 +2773,7 @@ _priv_gst_value_parse_range (gchar * s, gchar ** after, GValue * value,
       while (g_ascii_isspace (*s))
         s++;
 
-      ret = _priv_gst_value_parse_value (s, &s, &value3, type, NULL);
+      ret = _priv_gst_value_parse_value (s, &s, &value3, type, NULL, depth);
       if (!ret)
         goto err;
 
@@ -2542,17 +2789,30 @@ _priv_gst_value_parse_range (gchar * s, gchar ** after, GValue * value,
   s++;
 
   if (G_VALUE_TYPE (&value1) != G_VALUE_TYPE (&value2))
-    return FALSE;
+    goto err;
   if (have_step && G_VALUE_TYPE (&value1) != G_VALUE_TYPE (&value3))
-    return FALSE;
+    goto err;
 
   if (G_VALUE_TYPE (&value1) == G_TYPE_DOUBLE) {
+    if (gst_g_value_get_double_unchecked (&value1) >=
+        gst_g_value_get_double_unchecked (&value2))
+      goto err;
     range_type = GST_TYPE_DOUBLE_RANGE;
     g_value_init (value, range_type);
     gst_value_set_double_range (value,
         gst_g_value_get_double_unchecked (&value1),
         gst_g_value_get_double_unchecked (&value2));
   } else if (G_VALUE_TYPE (&value1) == G_TYPE_INT) {
+    if (gst_g_value_get_int_unchecked (&value1) >=
+        gst_g_value_get_int_unchecked (&value2))
+      goto err;
+    if (have_step) {
+      gint step = gst_g_value_get_int_unchecked (&value3);
+      if (step <= 0 ||
+          gst_g_value_get_int_unchecked (&value1) % step != 0 ||
+          gst_g_value_get_int_unchecked (&value2) % step != 0)
+        goto err;
+    }
     range_type = GST_TYPE_INT_RANGE;
     g_value_init (value, range_type);
     if (have_step)
@@ -2564,6 +2824,16 @@ _priv_gst_value_parse_range (gchar * s, gchar ** after, GValue * value,
       gst_value_set_int_range (value, gst_g_value_get_int_unchecked (&value1),
           gst_g_value_get_int_unchecked (&value2));
   } else if (G_VALUE_TYPE (&value1) == G_TYPE_INT64) {
+    if (gst_g_value_get_int64_unchecked (&value1) >=
+        gst_g_value_get_int64_unchecked (&value2))
+      goto err;
+    if (have_step) {
+      gint64 step = gst_g_value_get_int64_unchecked (&value3);
+      if (step <= 0 ||
+          gst_g_value_get_int64_unchecked (&value1) % step != 0 ||
+          gst_g_value_get_int64_unchecked (&value2) % step != 0)
+        goto err;
+    }
     range_type = GST_TYPE_INT64_RANGE;
     g_value_init (value, range_type);
     if (have_step)
@@ -2576,6 +2846,9 @@ _priv_gst_value_parse_range (gchar * s, gchar ** after, GValue * value,
           gst_g_value_get_int64_unchecked (&value1),
           gst_g_value_get_int64_unchecked (&value2));
   } else if (G_VALUE_TYPE (&value1) == GST_TYPE_FRACTION) {
+    if (gst_util_fraction_compare (value1.data[0].v_int, value1.data[1].v_int,
+            value2.data[0].v_int, value2.data[1].v_int) >= 0)
+      goto err;
     range_type = GST_TYPE_FRACTION_RANGE;
     g_value_init (value, range_type);
     gst_value_set_fraction_range (value, &value1, &value2);
@@ -2587,6 +2860,7 @@ _priv_gst_value_parse_range (gchar * s, gchar ** after, GValue * value,
   return TRUE;
 
 err:
+  GST_WARNING ("failed to parse range %s", orig);
   g_value_unset (value);
   g_value_unset (&value1);
   g_value_unset (&value2);
@@ -2595,16 +2869,143 @@ err:
 }
 
 static gboolean
+_priv_gst_value_parse_type_cast (gchar * s, gchar ** after, GType * type,
+    GType * default_type)
+{
+  gchar *type_name = NULL;
+  gchar *type_end = NULL;
+  gchar c;
+
+  while (g_ascii_isspace (*s))
+    s++;
+
+  /* check if there's a (type_name) 'cast' */
+
+  if (*s == '(') {
+    s++;
+    while (g_ascii_isspace (*s))
+      s++;
+    type_name = s;
+    if (G_UNLIKELY (!_priv_gst_value_parse_simple_string (s, &type_end, '/')))
+      return FALSE;
+
+    if (*s == '/') {
+      /* No default type */
+      s++;
+      while (g_ascii_isspace (*s))
+        s++;
+      type_name = s;
+      if (G_UNLIKELY (!_priv_gst_value_parse_simple_string (s, &type_end,
+                  '\0')))
+        return FALSE;
+
+      c = *type_end;
+      *type_end = 0;
+      *type = _priv_gst_value_gtype_from_abbr (type_name);
+      *type_end = c;
+
+      if (G_UNLIKELY (*type == G_TYPE_INVALID)) {
+        GST_WARNING ("invalid type");
+        return FALSE;
+      }
+    } else {
+      /* default_type present */
+      s = type_end;
+      while (g_ascii_isspace (*s))
+        s++;
+
+      if (*s == ')') {
+        /* No container type present */
+        s++;
+        while (g_ascii_isspace (*s))
+          s++;
+        c = *type_end;
+        *type_end = 0;
+        *default_type = _priv_gst_value_gtype_from_abbr (type_name);
+        *type_end = c;
+
+        if (G_UNLIKELY (*default_type == G_TYPE_INVALID)) {
+          GST_WARNING ("invalid type");
+          return FALSE;
+        }
+
+      } else if (*s == '/') {
+        /* container type present */
+        s++;
+        while (g_ascii_isspace (*s))
+          s++;
+        c = *type_end;
+        *type_end = 0;
+        *default_type = _priv_gst_value_gtype_from_abbr (type_name);
+        *type_end = c;
+
+        if (G_UNLIKELY (*default_type == G_TYPE_INVALID)) {
+          GST_WARNING ("invalid type");
+          return FALSE;
+        }
+
+        type_name = s;
+        if (G_UNLIKELY (!_priv_gst_value_parse_simple_string (s, &type_end,
+                    '\0')))
+          return FALSE;
+
+        c = *type_end;
+        *type_end = 0;
+        *type = _priv_gst_value_gtype_from_abbr (type_name);
+        *type_end = c;
+
+        if (G_UNLIKELY (*type == G_TYPE_INVALID)) {
+          GST_WARNING ("invalid type");
+          return FALSE;
+        }
+      } else {
+        /* Invalid annotation */
+        return FALSE;
+      }
+    }
+
+    s = type_end;
+    while (g_ascii_isspace (*s))
+      s++;
+    if (G_UNLIKELY (*s != ')'))
+      return FALSE;
+    s++;
+    while (g_ascii_isspace (*s))
+      s++;
+
+  } else
+    return FALSE;
+
+  *after = s;
+  return TRUE;
+}
+
+static gboolean
 _priv_gst_value_parse_any_list (gchar * s, gchar ** after, GValue * value,
-    GType type, char begin, char end, GParamSpec * pspec)
+    GType type, char begin, char end, GParamSpec * pspec, gint depth)
 {
   GValue list_value = { 0 };
   gboolean ret;
   GstValueList *vlist = VALUE_LIST_ARRAY (value);
   GParamSpec *element_spec = NULL;
+  GType list_type = G_VALUE_TYPE (value), default_type = type;
 
-  if (pspec)
+  if (_priv_gst_value_parse_type_cast (s, &s, &list_type, &default_type)) {
+    if (list_type == G_TYPE_INVALID) {
+      /* Assuming list for '{}' when cast type is not specified */
+      list_type = GST_TYPE_LIST;
+    }
+
+    if (G_UNLIKELY (G_VALUE_TYPE (value) != list_type)) {
+      GST_DEBUG ("value type doesn't match annotation list type");
+      return FALSE;
+    }
+    type = default_type;
+  }
+
+  if (pspec) {
     element_spec = GST_PARAM_SPEC_ARRAY_LIST (pspec)->element_spec;
+  }
 
   if (*s != begin)
     return FALSE;
@@ -2627,11 +3028,26 @@ _priv_gst_value_parse_any_list (gchar * s, gchar ** after, GValue * value,
 
     memset (&list_value, 0, sizeof (list_value));
 
-    ret = _priv_gst_value_parse_value (s, &s, &list_value, type, element_spec);
-    if (!ret)
+    ret = _priv_gst_value_parse_value (s, &s, &list_value, type, element_spec,
+        depth);
+    if (!ret) {
+      /* parse_value() zeroes the element on failure; a no-op safeguard. */
+      g_value_unset (&list_value);
       return FALSE;
+    }
 
     _gst_value_list_append_val (vlist, &list_value);
+
+    /* Reject an untyped list or array with incompatible elements (e.g. the
+     * string and int in "{ I420, 1 }"). With no cast each element is typed on
+     * its own. This enforces at parse time the same element compatibility that
+     * gst_value_list_append_value asserts, so a scalar and a range over it stay
+     * valid. It is only input validation, as comparison type-checks each pair.
+     * The value is freed by the caller on failure. */
+    if (type == G_TYPE_INVALID && element_spec == NULL && vlist->len > 1
+        && !gst_value_list_or_array_are_compatible (&vlist->fields[0],
+            &vlist->fields[vlist->len - 1]))
+      return FALSE;
 
     while (g_ascii_isspace (*s))
       s++;
@@ -2648,37 +3064,43 @@ _priv_gst_value_parse_any_list (gchar * s, gchar ** after, GValue * value,
 
 static gboolean
 _priv_gst_value_parse_list (gchar * s, gchar ** after, GValue * value,
-    GType type, GParamSpec * pspec)
+    GType type, GParamSpec * pspec, gint depth)
 {
+  if (_priv_gst_value_parse_depth_exceeded (depth))
+    return FALSE;
+
   return _priv_gst_value_parse_any_list (s, after, value, type, '{', '}',
-      pspec);
+      pspec, depth);
 }
 
 static gboolean
 _priv_gst_value_parse_array (gchar * s, gchar ** after, GValue * value,
-    GType type, GParamSpec * pspec)
+    GType type, GParamSpec * pspec, gint depth)
 {
+  if (_priv_gst_value_parse_depth_exceeded (depth))
+    return FALSE;
+
   return _priv_gst_value_parse_any_list (s, after, value, type, '<', '>',
-      pspec);
+      pspec, depth);
 }
 
 gboolean
-_priv_gst_value_parse_simple_string (gchar * str, gchar ** end)
+_priv_gst_value_parse_simple_string (gchar * str, gchar ** end, char delim)
 {
   char *s = str;
 
-  while (G_LIKELY (GST_ASCII_IS_STRING (*s))) {
+  while (G_LIKELY (GST_ASCII_IS_STRING (*s) && (*s != delim))) {
     s++;
   }
 
   *end = s;
 
-  return (s != str);
+  return (s != str || *s == delim);
 }
 
 static gboolean
 _priv_gst_value_parse_struct_or_caps (gchar * str, gchar ** after, GType type,
-    GValue * value)
+    GValue * value, gint depth)
 {
   gint openers = 1;
   gboolean ret = FALSE;
@@ -2707,8 +3129,13 @@ _priv_gst_value_parse_struct_or_caps (gchar * str, gchar ** after, GType type,
   t = *s;
   *s = '\0';
   g_value_init (value, type);
-  if (priv_gst_structure_parse_name (str, &start, &end, &next, TRUE))
-    ret = gst_value_deserialize (value, str);
+  if (priv_gst_structure_parse_name (str, &start, &end, &next)) {
+    /* not via gst_value_deserialize(), which cannot pass on the depth */
+    if (type == GST_TYPE_STRUCTURE)
+      ret = gst_value_deserialize_structure_depth (value, str, depth);
+    else
+      ret = gst_value_deserialize_caps_depth (value, str, depth);
+  }
   if (G_UNLIKELY (!ret)) {
     *s = t;
     g_value_unset (value);
@@ -2717,40 +3144,87 @@ _priv_gst_value_parse_struct_or_caps (gchar * str, gchar ** after, GType type,
   return ret;
 }
 
+/* Whether a '[...]' value could parse as #GstCaps even though it did not
+ * parse as a #GstStructure. A caps list starts with the same name and fields
+ * as a plain structure, so the only way the caps parser accepts something the
+ * structure parser rejects at the first structure is a '(features)' clause
+ * directly after the name. Without one, both parsers run the identical name
+ * and fields parse and fail at the same place.
+ *
+ * The end of the name is located by scanning, not by parsing: the value
+ * parsers unescape quoted names in place (_priv_gst_value_parse_string ())
+ * and this check must not modify the string. */
+static gboolean
+_priv_gst_value_bracket_may_be_caps (const gchar * str)
+{
+  const gchar *s;
+
+  if (*str != '[')
+    return TRUE;
+
+  s = str + 1;
+  while (g_ascii_isspace (*s))
+    s++;
+
+  if (*s == '"') {
+    s++;
+    while (*s != '"') {
+      if (*s == '\\')
+        s++;
+      if (*s == '\0')
+        return TRUE;
+      s++;
+    }
+    s++;
+  } else {
+    while (*s && !g_ascii_isspace (*s) && !strchr ("\"(),;=", *s))
+      s++;
+  }
+
+  return *s == '(';
+}
+
 static gboolean
 _priv_gst_value_parse_range_struct_caps (gchar * s, gchar ** after,
-    GValue * value, GType type)
+    GValue * value, GType type, gint depth)
 {
-  gint i;
   gchar *tmp = s;
   gboolean ret = FALSE;
-  GType try_types[] = {
-    GST_TYPE_STRUCTURE,
-    GST_TYPE_CAPS,
-  };
 
   if (type == GST_TYPE_CAPS || type == GST_TYPE_STRUCTURE)
-    ret = _priv_gst_value_parse_struct_or_caps (tmp, &tmp, type, value);
+    ret = _priv_gst_value_parse_struct_or_caps (tmp, &tmp, type, value, depth);
 
   if (ret)
     goto ok;
 
   tmp = s;
-  ret = _priv_gst_value_parse_range (tmp, &tmp, value, type);
+  ret = _priv_gst_value_parse_range (tmp, &tmp, value, type, depth);
   if (ret)
     goto ok;
 
   if (type != G_TYPE_INVALID)
     return ret;
 
-  for (i = 0; i < G_N_ELEMENTS (try_types); i++) {
-    tmp = s;
-    ret = _priv_gst_value_parse_struct_or_caps (tmp, &tmp, try_types[i], value);
-    if (ret)
-      goto ok;
-  }
+  tmp = s;
+  ret = _priv_gst_value_parse_struct_or_caps (tmp, &tmp, GST_TYPE_STRUCTURE,
+      value, depth);
+  if (ret)
+    goto ok;
 
-  return ret;
+  /* Caps differs from a plain structure only where a '(features)' clause can
+   * follow the first name; without one the caps attempt repeats the failed
+   * structure attempt. Trying both at every nesting level makes parsing of
+   * nested untyped values exponential in the nesting depth. */
+  if (!_priv_gst_value_bracket_may_be_caps (s))
+    return FALSE;
+
+  tmp = s;
+  ret = _priv_gst_value_parse_struct_or_caps (tmp, &tmp, GST_TYPE_CAPS, value,
+      depth);
+  if (ret)
+    goto ok;
+
+  return FALSE;
 
 ok:
   *after = tmp;
@@ -2759,50 +3233,25 @@ ok:
 
 gboolean
 _priv_gst_value_parse_value (gchar * str,
-    gchar ** after, GValue * value, GType default_type, GParamSpec * pspec)
+    gchar ** after, GValue * value, GType type, GParamSpec * pspec, gint depth)
 {
-  gchar *type_name;
-  gchar *type_end;
   gchar *value_s;
   gchar *value_end;
   gchar *s;
-  gchar c;
   int ret = 0;
-  GType type = default_type;
+  GType default_type = type, container_type = G_TYPE_INVALID;
+
+  if (_priv_gst_value_parse_depth_exceeded (depth))
+    return FALSE;
 
   s = str;
-  while (g_ascii_isspace (*s))
-    s++;
-
-  /* check if there's a (type_name) 'cast' */
-  type_name = NULL;
-
-  if (*s == '(') {
-    s++;
-    while (g_ascii_isspace (*s))
-      s++;
-    type_name = s;
-    if (G_UNLIKELY (!_priv_gst_value_parse_simple_string (s, &type_end)))
-      return FALSE;
-    s = type_end;
-    while (g_ascii_isspace (*s))
-      s++;
-    if (G_UNLIKELY (*s != ')'))
-      return FALSE;
-    s++;
-    while (g_ascii_isspace (*s))
-      s++;
-
-    c = *type_end;
-    *type_end = 0;
-    type = _priv_gst_value_gtype_from_abbr (type_name);
-    GST_DEBUG ("trying type name '%s'", type_name);
-    *type_end = c;
-
-    if (G_UNLIKELY (type == G_TYPE_INVALID)) {
-      GST_WARNING ("invalid type");
+  if (_priv_gst_value_parse_type_cast (s, &s, &container_type, &default_type)) {
+    if (G_UNLIKELY (container_type != G_TYPE_INVALID && G_VALUE_TYPE (value)
+            != G_TYPE_INVALID && G_VALUE_TYPE (value) != container_type)) {
+      GST_DEBUG ("value type doesn't match annotation container type");
       return FALSE;
     }
+    type = default_type;
   } else if (pspec) {
     type = G_PARAM_SPEC_VALUE_TYPE (pspec);
   }
@@ -2810,18 +3259,35 @@ _priv_gst_value_parse_value (gchar * str,
   while (g_ascii_isspace (*s))
     s++;
   if (*s == '[') {
-    ret = _priv_gst_value_parse_range_struct_caps (s, &s, value, type);
+    ret = _priv_gst_value_parse_range_struct_caps (s, &s, value, type,
+        depth + 1);
   } else if (*s == '{') {
-    g_value_init (value, GST_TYPE_LIST);
-    ret = _priv_gst_value_parse_list (s, &s, value, type, pspec);
+    /* A container type annotation is only honoured if it names a list-family
+     * type: the list parser below accesses value->data[0].v_pointer as a
+     * GstValueList, which is not valid for any other type */
+    if (container_type == G_TYPE_INVALID)
+      container_type = GST_TYPE_LIST;
+    else if (container_type != GST_TYPE_LIST
+        && container_type != GST_TYPE_UNIQUE_LIST
+        && container_type != GST_TYPE_ARRAY) {
+      GST_WARNING ("invalid container type '%s' for list",
+          g_type_name (container_type));
+      return FALSE;
+    }
+    g_value_init (value, container_type);
+    ret = _priv_gst_value_parse_list (s, &s, value, type, pspec, depth + 1);
+    if (G_UNLIKELY (!ret))
+      g_value_unset (value);
   } else if (*s == '<') {
     if (type == G_TYPE_STRV) {
       g_value_init (value, G_TYPE_STRV);
       ret = _priv_gst_value_parse_strv (s, (const gchar **) &s, value);
     } else {
       g_value_init (value, GST_TYPE_ARRAY);
-      ret = _priv_gst_value_parse_array (s, &s, value, type, pspec);
+      ret = _priv_gst_value_parse_array (s, &s, value, type, pspec, depth + 1);
     }
+    if (G_UNLIKELY (!ret))
+      g_value_unset (value);
   } else {
     value_s = s;
 
@@ -2873,12 +3339,26 @@ _priv_gst_value_parse_value (gchar * str,
     } else {
       g_value_init (value, type);
 
-      if (G_UNLIKELY (!_priv_gst_value_parse_string (s, &value_end, &s, FALSE)))
+      if (G_UNLIKELY (!_priv_gst_value_parse_string (s, &value_end, &s, FALSE))) {
+        g_value_unset (value);
         return FALSE;
+      }
       /* Set NULL terminator for deserialization */
       value_s = g_strndup (value_s, value_end - value_s);
 
-      ret = gst_value_deserialize_with_pspec (value, value_s, pspec);
+      /* Recurse into the depth-aware deserializers to keep nesting bounded. */
+      if (type == GST_TYPE_STRUCTURE)
+        ret = gst_value_deserialize_structure_depth (value, value_s, depth + 1);
+      else if (type == GST_TYPE_CAPS)
+        ret = gst_value_deserialize_caps_depth (value, value_s, depth + 1);
+      else if (type == GST_TYPE_SEGMENT)
+        ret = gst_value_deserialize_segment_depth (value, value_s, depth + 1);
+      else if (type == GST_TYPE_TAG_LIST)
+        ret = gst_value_deserialize_tag_list_depth (value, value_s, depth + 1);
+      else if (type == GST_TYPE_SAMPLE)
+        ret = gst_value_deserialize_sample_depth (value, value_s, depth + 1);
+      else
+        ret = gst_value_deserialize_with_pspec (value, value_s, pspec);
       if (G_UNLIKELY (!ret))
         g_value_unset (value);
     }
@@ -2934,7 +3414,7 @@ gst_value_serialize_segment (const GValue * value)
 
 static gboolean
 gst_value_deserialize_segment_internal (GValue * dest, const gchar * s,
-    gboolean unescape)
+    gboolean unescape, gint depth)
 {
   GstStructure *str;
   GstSegment seg;
@@ -2953,10 +3433,10 @@ gst_value_deserialize_segment_internal (GValue * dest, const gchar * s,
     t = g_strdup (s + 1);
     t[len - 2] = '\0';
     /* removed trailing '"' */
-    str = gst_structure_from_string (t, NULL);
+    str = priv_gst_structure_from_string (t, NULL, depth);
     g_free (t);
   } else {
-    str = gst_structure_from_string (s, NULL);
+    str = priv_gst_structure_from_string (s, NULL, depth);
   }
   if (G_UNLIKELY (str == NULL))
     return FALSE;
@@ -2982,9 +3462,15 @@ gst_value_deserialize_segment_internal (GValue * dest, const gchar * s,
 }
 
 static gboolean
+gst_value_deserialize_segment_depth (GValue * dest, const gchar * s, gint depth)
+{
+  return gst_value_deserialize_segment_internal (dest, s, TRUE, depth);
+}
+
+static gboolean
 gst_value_deserialize_segment (GValue * dest, const gchar * s)
 {
-  return gst_value_deserialize_segment_internal (dest, s, TRUE);
+  return gst_value_deserialize_segment_depth (dest, s, 1);
 }
 
 /****************
@@ -3006,6 +3492,25 @@ gst_value_set_structure (GValue * value, const GstStructure * structure)
   g_return_if_fail (structure == NULL || GST_IS_STRUCTURE (structure));
 
   g_value_set_boxed (value, structure);
+}
+
+/**
+ * gst_value_take_structure:
+ * @value: a GValue initialized to GST_TYPE_STRUCTURE
+ * @structure: (transfer full): the structure to set the value to
+ *
+ * Sets the contents of @value to @structure. Takes ownership of the structure
+ *
+ * Since: 1.30
+ */
+void
+gst_value_take_structure (GValue * value, GstStructure * structure)
+{
+  g_return_if_fail (G_IS_VALUE (value));
+  g_return_if_fail (G_VALUE_TYPE (value) == GST_TYPE_STRUCTURE);
+  g_return_if_fail (structure == NULL || GST_IS_STRUCTURE (structure));
+
+  g_value_take_boxed (value, structure);
 }
 
 /**
@@ -3036,7 +3541,8 @@ gst_value_serialize_structure (const GValue * value)
 }
 
 static gboolean
-gst_value_deserialize_structure (GValue * dest, const gchar * s)
+gst_value_deserialize_structure_depth (GValue * dest, const gchar * s,
+    gint depth)
 {
   GstStructure *structure;
 
@@ -3049,14 +3555,14 @@ gst_value_deserialize_structure (GValue * dest, const gchar * s)
      * sub-name. Similar to
      *     name, caps=(GstCaps)video/x-raw, val=(int)5;
      * which gst_structure_to_string can produce. */
-    structure = gst_structure_from_string (s, NULL);
+    structure = priv_gst_structure_from_string (s, NULL, depth);
   } else {
     gchar *str = gst_string_unwrap (s);
 
     if (G_UNLIKELY (!str))
       return FALSE;
 
-    structure = gst_structure_from_string (str, NULL);
+    structure = priv_gst_structure_from_string (str, NULL, depth);
     g_free (str);
   }
 
@@ -3065,6 +3571,12 @@ gst_value_deserialize_structure (GValue * dest, const gchar * s)
     return TRUE;
   }
   return FALSE;
+}
+
+static gboolean
+gst_value_deserialize_structure (GValue * dest, const gchar * s)
+{
+  return gst_value_deserialize_structure_depth (dest, s, 1);
 }
 
 static gboolean
@@ -3173,7 +3685,8 @@ gst_value_compare_tag_list (const GValue * value1, const GValue * value2)
 }
 
 static gboolean
-gst_value_deserialize_tag_list (GValue * dest, const gchar * s)
+gst_value_deserialize_tag_list_depth (GValue * dest, const gchar * s,
+    gint depth)
 {
   GstTagList *taglist;
 
@@ -3185,14 +3698,14 @@ gst_value_deserialize_tag_list (GValue * dest, const gchar * s)
      * and expect list to be read as an *empty* tag list. Similar to
      *     name, caps=(GstCaps)video/x-raw, val=(int)5;
      * which gst_structure_to_string can produce. */
-    taglist = gst_tag_list_new_from_string (s);
+    taglist = priv_gst_tag_list_from_string_depth (s, depth);
   } else {
     gchar *str = gst_string_unwrap (s);
 
     if (G_UNLIKELY (!str))
       return FALSE;
 
-    taglist = gst_tag_list_new_from_string (str);
+    taglist = priv_gst_tag_list_from_string_depth (str, depth);
     g_free (str);
   }
 
@@ -3201,6 +3714,12 @@ gst_value_deserialize_tag_list (GValue * dest, const gchar * s)
     return TRUE;
   }
   return FALSE;
+}
+
+static gboolean
+gst_value_deserialize_tag_list (GValue * dest, const gchar * s)
+{
+  return gst_value_deserialize_tag_list_depth (dest, s, 1);
 }
 
 static gchar *
@@ -3340,12 +3859,13 @@ wrong_length:
   }
 map_failed:
   {
+    gst_buffer_unref (buffer);
     return FALSE;
   }
 wrong_char:
   {
-    gst_buffer_unref (buffer);
     gst_buffer_unmap (buffer, &info);
+    gst_buffer_unref (buffer);
     return FALSE;
   }
 }
@@ -3433,7 +3953,7 @@ gst_value_serialize_sample (const GValue * value)
 }
 
 static gboolean
-gst_value_deserialize_sample (GValue * dest, const gchar * s)
+gst_value_deserialize_sample_depth (GValue * dest, const gchar * s, gint depth)
 {
   GValue bval = G_VALUE_INIT, sval = G_VALUE_INIT;
   GstStructure *info;
@@ -3461,16 +3981,20 @@ gst_value_deserialize_sample (GValue * dest, const gchar * s)
     g_strdelimit (fields[1], "_", '=');
     g_base64_decode_inplace (fields[1], &outlen);
     GST_TRACE ("caps    : %s", fields[1]);
-    caps = gst_caps_from_string (fields[1]);
-    if (caps == NULL)
+    caps = gst_caps_new_empty ();
+    if (!priv_gst_caps_from_string_depth (caps, fields[1], depth)) {
+      gst_caps_unref (caps);
+      caps = NULL;
       goto fail;
+    }
   }
 
   if (strcmp (fields[2], "None") != 0) {
     g_strdelimit (fields[2], "_", '=');
     g_base64_decode_inplace (fields[2], &outlen);
     GST_TRACE ("segment : %s", fields[2]);
-    if (!gst_value_deserialize_segment_internal (&sval, fields[2], FALSE))
+    if (!gst_value_deserialize_segment_internal (&sval, fields[2], FALSE,
+            depth))
       goto fail;
   }
 
@@ -3478,7 +4002,7 @@ gst_value_deserialize_sample (GValue * dest, const gchar * s)
     g_strdelimit (fields[3], "_", '=');
     g_base64_decode_inplace (fields[3], &outlen);
     GST_TRACE ("info    : %s", fields[3]);
-    info = gst_structure_from_string (fields[3], NULL);
+    info = priv_gst_structure_from_string (fields[3], NULL, depth);
     if (info == NULL)
       goto fail;
   } else {
@@ -3503,6 +4027,12 @@ wrong_length:
   g_strfreev (fields);
 
   return ret;
+}
+
+static gboolean
+gst_value_deserialize_sample (GValue * dest, const gchar * s)
+{
+  return gst_value_deserialize_sample_depth (dest, s, 1);
 }
 
 /***********
@@ -4487,11 +5017,18 @@ gst_value_is_subset_list_list (const GValue * value1, const GValue * value2)
     const GValue *child1 = &vlist1->fields[it1];
     gboolean seen = FALSE;
 
-    for (it2 = 0; it2 < len2; it2++) {
+    for (it2 = 0; it2 < len2 && !seen; it2++) {
       const GValue *child2 = &vlist2->fields[it2];
-      if (gst_value_compare (child1, child2) == GST_VALUE_EQUAL) {
-        seen = TRUE;
-        break;
+      switch (gst_value_compare (child1, child2)) {
+        case GST_VALUE_EQUAL:
+          seen = TRUE;
+          break;
+        case GST_VALUE_UNORDERED:
+          if (gst_value_is_subset (child1, child2))
+            seen = TRUE;
+          break;
+        default:
+          continue;
       }
     }
     if (!seen)
@@ -4616,6 +5153,10 @@ gst_value_is_subset (const GValue * value1, const GValue * value2)
     return gst_value_is_subset_structure_structure (value1, value2);
   } else if (type2 == GST_TYPE_LIST) {
     if (type1 == GST_TYPE_LIST)
+      return gst_value_is_subset_list_list (value1, value2);
+    return gst_value_is_subset_list (value1, value2);
+  } else if (type2 == GST_TYPE_UNIQUE_LIST) {
+    if (type1 == GST_TYPE_UNIQUE_LIST)
       return gst_value_is_subset_list_list (value1, value2);
     return gst_value_is_subset_list (value1, value2);
   } else if (type2 == GST_TYPE_CAPS) {
@@ -5010,6 +5551,14 @@ gst_value_union_fraction_range_fraction_range (GValue * dest,
   return TRUE;
 }
 
+static gboolean
+gst_value_union_set_set (GValue * dest,
+    const GValue * src1, const GValue * src2)
+{
+  gst_value_unique_list_concat (dest, src1, src2);
+  return TRUE;
+}
+
 /****************
  * intersection *
  ****************/
@@ -5269,12 +5818,13 @@ gst_value_intersect_list_list (GValue * dest, const GValue * value1,
 
   if (res) {
     /* If we end up with a single value in the list, just use that
-     * value. Else use the list */
-    if (vlist->len == 1) {
+     * value. Else use the list. For 'unique list' since it's already a fixed value we
+     * keep the 'unique list'. */
+    if (vlist->len == 1 && G_VALUE_TYPE (value1) != GST_TYPE_UNIQUE_LIST) {
       gst_value_move (dest, &vlist->fields[0]);
       g_free (vlist);
     } else {
-      dest->g_type = GST_TYPE_LIST;
+      dest->g_type = value1->g_type;
       dest->data[0].v_pointer = vlist;
     }
   } else {
@@ -5294,10 +5844,19 @@ gst_value_intersect_list (GValue * dest, const GValue * value1,
   guint i, size;
   GValue intersection = { 0, };
   gboolean ret = FALSE;
+  GType type1, type2;
+
+  type1 = G_VALUE_TYPE (value1);
+  type2 = G_VALUE_TYPE (value2);
 
   /* Use optimized list-list intersection */
-  if (G_VALUE_TYPE (value2) == GST_TYPE_LIST) {
+  if (type1 == type2 && (type1 == GST_TYPE_LIST
+          || type1 == GST_TYPE_UNIQUE_LIST)) {
     return gst_value_intersect_list_list (dest, value1, value2);
+  }
+
+  if (type1 == GST_TYPE_UNIQUE_LIST && type2 == GST_TYPE_LIST) {
+    return gst_value_intersect_list (dest, value2, value1);
   }
 
   size = VALUE_LIST_SIZE (value1);
@@ -5923,6 +6482,9 @@ gst_value_subtract_from_list (GValue * dest, const GValue * minuend,
       } else if (G_VALUE_TYPE (dest) == GST_TYPE_LIST
           && G_VALUE_TYPE (&subtraction) != GST_TYPE_LIST) {
         _gst_value_list_append_and_take_value (dest, &subtraction);
+      } else if (G_VALUE_TYPE (dest) == GST_TYPE_UNIQUE_LIST
+          && G_VALUE_TYPE (&subtraction) != GST_TYPE_UNIQUE_LIST) {
+        _gst_value_list_append_and_take_value (dest, &subtraction);
       } else {
         GValue temp;
 
@@ -6309,8 +6871,8 @@ _gst_value_compare_nolist (const GValue * value1, const GValue * value2)
 gint
 gst_value_compare (const GValue * value1, const GValue * value2)
 {
-  gboolean value1_is_list;
-  gboolean value2_is_list;
+  gboolean value1_is_list, value1_is_set;
+  gboolean value2_is_list, value2_is_set;
 
   g_return_val_if_fail (G_IS_VALUE (value1), GST_VALUE_LESS_THAN);
   g_return_val_if_fail (G_IS_VALUE (value2), GST_VALUE_GREATER_THAN);
@@ -6321,8 +6883,13 @@ gst_value_compare (const GValue * value1, const GValue * value2)
   /* Special cases: lists and scalar values ("{ 1 }" and "1" are equal),
      as well as lists and ranges ("{ 1, 2 }" and "[ 1, 2 ]" are equal).
      Make sure to update gst_value_hash() when adding new special cases. */
-  if (value1_is_list && !value2_is_list) {
+  if (value1_is_list ^ value2_is_list) {
     gint i, n, ret;
+    if (value2_is_list) {
+      const GValue *t = value1;
+      value1 = value2;
+      value2 = t;
+    }
 
     if (gst_value_list_equals_range (value1, value2)) {
       return GST_VALUE_EQUAL;
@@ -6344,22 +6911,29 @@ gst_value_compare (const GValue * value1, const GValue * value2)
     }
 
     return GST_VALUE_EQUAL;
-  } else if (value2_is_list && !value1_is_list) {
-    gint i, n, ret;
+  }
 
-    if (gst_value_list_equals_range (value2, value1)) {
-      return GST_VALUE_EQUAL;
+  value1_is_set = G_VALUE_TYPE (value1) == GST_TYPE_UNIQUE_LIST;
+  value2_is_set = G_VALUE_TYPE (value2) == GST_TYPE_UNIQUE_LIST;
+
+  if (value1_is_set ^ value2_is_set) {
+    gint i, n, ret;
+    if (value2_is_set) {
+      const GValue *t = value1;
+      value1 = value2;
+      value2 = t;
     }
 
-    n = gst_value_list_get_size (value2);
-    if (n == 0)
+    n = gst_value_unique_list_get_size (value1);
+
+    if (n != 1)
       return GST_VALUE_UNORDERED;
 
     for (i = 0; i < n; i++) {
       const GValue *elt;
 
-      elt = gst_value_list_get_value (value2, i);
-      ret = gst_value_compare (elt, value1);
+      elt = gst_value_unique_list_get_value (value1, i);
+      ret = gst_value_compare (elt, value2);
       if (ret != GST_VALUE_EQUAL && n == 1)
         return ret;
       else if (ret != GST_VALUE_EQUAL)
@@ -6515,6 +7089,9 @@ gst_value_can_intersect (const GValue * value1, const GValue * value2)
   if (type1 == GST_TYPE_LIST || type2 == GST_TYPE_LIST)
     return TRUE;
 
+  if (type1 == GST_TYPE_UNIQUE_LIST || type2 == GST_TYPE_UNIQUE_LIST)
+    return TRUE;
+
   if (G_UNLIKELY (GST_VALUE_HOLDS_FLAG_SET (value1) &&
           GST_VALUE_HOLDS_FLAG_SET (value2))) {
     GType flagset_type;
@@ -6556,7 +7133,13 @@ gst_value_intersect_caps (GValue * dest, const GValue * value1, const GValue *
   empty = gst_caps_is_empty (icaps);
 
   if (dest != NULL) {
-    g_value_init (dest, GST_TYPE_CAPS);
+    if (dest->g_type != GST_TYPE_CAPS) {
+      if (dest->g_type != G_TYPE_INVALID)
+        g_value_unset (dest);
+
+      g_value_init (dest, GST_TYPE_CAPS);
+    }
+
     gst_value_set_caps (dest, icaps);
   }
   gst_caps_unref (icaps);
@@ -6594,14 +7177,19 @@ gst_value_intersect (GValue * dest, const GValue * value1,
   type2 = G_VALUE_TYPE (value2);
 
   /* special cases first */
-  if (type1 == GST_TYPE_LIST)
+  if (type1 == GST_TYPE_LIST || type1 == GST_TYPE_UNIQUE_LIST)
     return gst_value_intersect_list (dest, value1, value2);
-  if (type2 == GST_TYPE_LIST)
+  if (type2 == GST_TYPE_LIST || type2 == GST_TYPE_UNIQUE_LIST)
     return gst_value_intersect_list (dest, value2, value1);
 
   if (_gst_value_compare_nolist (value1, value2) == GST_VALUE_EQUAL) {
-    if (dest)
-      gst_value_init_and_copy (dest, value1);
+    if (dest) {
+      if (dest->g_type != G_TYPE_INVALID)
+        g_value_copy (value1, dest);
+      else
+        gst_value_init_and_copy (dest, value1);
+    }
+
     return TRUE;
   }
 
@@ -6710,9 +7298,9 @@ gst_value_subtract (GValue * dest, const GValue * minuend,
   stype = G_VALUE_TYPE (subtrahend);
 
   /* special cases first */
-  if (mtype == GST_TYPE_LIST)
+  if (mtype == GST_TYPE_LIST || mtype == GST_TYPE_UNIQUE_LIST)
     return gst_value_subtract_from_list (dest, minuend, subtrahend);
-  if (stype == GST_TYPE_LIST)
+  if (stype == GST_TYPE_LIST || stype == GST_TYPE_UNIQUE_LIST)
     return gst_value_subtract_list (dest, minuend, subtrahend);
 
   if (mtype == GST_TYPE_ARRAY && stype != GST_TYPE_ARRAY &&
@@ -6862,12 +7450,13 @@ gst_value_init_and_copy (GValue * dest, const GValue * src)
   g_return_if_fail (dest != NULL);
 
   type = G_VALUE_TYPE (src);
-  /* We need to shortcut GstValueList/GstValueArray copying because:
+  /* We need to shortcut GstValueList/GstValueArray/GstValueUniqueList copying because:
    * * g_value_init would end up allocating something
    * * which g_value_copy would then free and re-alloc.
    *
    * Instead directly call the copy */
-  if (type == GST_TYPE_LIST || type == GST_TYPE_ARRAY) {
+  if (type == GST_TYPE_LIST || type == GST_TYPE_ARRAY
+      || type == GST_TYPE_UNIQUE_LIST) {
     dest->g_type = type;
     gst_value_copy_list_or_array (src, dest);
     return;
@@ -7087,6 +7676,19 @@ gst_value_is_fixed (const GValue * value)
         return FALSE;
     }
     return TRUE;
+  } else if (type == GST_TYPE_UNIQUE_LIST) {
+    gint size, n;
+    const GValue *kid;
+
+    /* check recursively */
+    size = gst_value_unique_list_get_size (value);
+    for (n = 0; n < size; n++) {
+      kid = gst_value_unique_list_get_value (value, n);
+      if (!gst_value_is_fixed (kid))
+        return FALSE;
+    }
+    return TRUE;
+
   } else if (GST_VALUE_HOLDS_FLAG_SET (value)) {
     /* Flagsets are only fixed if there are no 'don't care' bits */
     return (gst_value_get_flagset_mask (value) == GST_FLAG_SET_MASK_EXACT);
@@ -7140,6 +7742,27 @@ gst_value_fixate (GValue * dest, const GValue * src)
     } else {
       g_value_unset (&temp);
     }
+  } else if (G_VALUE_TYPE (src) == GST_TYPE_UNIQUE_LIST) {
+    gboolean res = FALSE;
+    guint n, len;
+
+    len = gst_value_unique_list_get_size (src);
+    g_value_init (dest, GST_TYPE_UNIQUE_LIST);
+    for (n = 0; n < len; n++) {
+      GValue kid = { 0 };
+      const GValue *orig_kid = gst_value_unique_list_get_value (src, n);
+
+      if (!gst_value_fixate (&kid, orig_kid))
+        gst_value_init_and_copy (&kid, orig_kid);
+      else
+        res = TRUE;
+      _gst_value_array_append_and_take_value (dest, &kid);
+    }
+
+    if (!res)
+      g_value_unset (dest);
+
+    return res;
   } else if (G_VALUE_TYPE (src) == GST_TYPE_ARRAY) {
     gboolean res = FALSE;
     guint n, len;
@@ -8470,7 +9093,7 @@ gst_value_hash_g_value_array (const GValue * v, guint * res)
 static gboolean
 gst_hash_buffer (GstBuffer * buf, guint * res)
 {
-  GstBufferMapInfo map;
+  GstMapInfo map;
   guint i;
 
   *res = 0;
@@ -8812,6 +9435,12 @@ gst_value_hash_value_array (const GValue * v, guint * res)
 }
 
 static gboolean
+gst_value_hash_value_unique_list (const GValue * v, guint * res)
+{
+  return gst_value_hash_value_list (v, res);
+}
+
+static gboolean
 gst_value_hash_strv (const GValue * v, guint * res)
 {
   GStrv strv = g_value_get_boxed (v);
@@ -8865,9 +9494,9 @@ gst_value_transform_allocation_params_string (const GValue * value1,
 
     s = gst_structure_new_static_str ("GstAllocationParams",
         "flags", GST_TYPE_MEMORY_FLAGS, params->flags,
-        "align", G_TYPE_UINT64, params->align,
-        "prefix", G_TYPE_UINT64, params->prefix,
-        "padding", G_TYPE_UINT64, params->padding, NULL);
+        "align", G_TYPE_UINT64, (guint64) params->align,
+        "prefix", G_TYPE_UINT64, (guint64) params->prefix,
+        "padding", G_TYPE_UINT64, (guint64) params->padding, NULL);
 
     res = gst_structure_to_string (s);
     gst_structure_free (s);
@@ -9140,6 +9769,19 @@ static const GTypeValueTable _gst_value_array_value_table = {
 
 FUNC_VALUE_GET_TYPE (value_array, "GstValueArray");
 
+static const GTypeValueTable _gst_value_unique_list_value_table = {
+  gst_value_init_list_or_array,
+  gst_value_free_list_or_array,
+  gst_value_copy_list_or_array,
+  gst_value_list_or_array_peek_pointer,
+  (char *) "p",
+  gst_value_collect_list_or_array,
+  (char *) "p",
+  gst_value_lcopy_list_or_array
+};
+
+FUNC_VALUE_GET_TYPE (value_unique_list, "GstValueUniqueList");
+
 static const GTypeValueTable _gst_fraction_value_table = {
   gst_value_init_fraction,
   NULL,
@@ -9297,6 +9939,9 @@ _priv_gst_value_initialize (void)
 
   REGISTER_SERIALIZATION_WITH_PSPEC (gst_value_list_get_type (), value_list);
   REGISTER_SERIALIZATION_WITH_PSPEC (gst_value_array_get_type (), value_array);
+  REGISTER_SERIALIZATION_WITH_PSPEC (gst_value_unique_list_get_type (),
+      value_unique_list);
+
 
   g_value_register_transform_func (GST_TYPE_INT_RANGE, G_TYPE_STRING,
       gst_value_transform_int_range_string);
@@ -9320,6 +9965,8 @@ _priv_gst_value_initialize (void)
       gst_value_transform_g_value_array_any_list);
   g_value_register_transform_func (G_TYPE_VALUE_ARRAY, GST_TYPE_LIST,
       gst_value_transform_g_value_array_any_list);
+  g_value_register_transform_func (GST_TYPE_UNIQUE_LIST, G_TYPE_STRING,
+      gst_value_transform_set_string);
   g_value_register_transform_func (GST_TYPE_FRACTION, G_TYPE_STRING,
       gst_value_transform_fraction_string);
   g_value_register_transform_func (G_TYPE_STRING, GST_TYPE_FRACTION,
@@ -9410,6 +10057,8 @@ _priv_gst_value_initialize (void)
       gst_value_union_fraction_fraction_range);
   gst_value_register_union_func (GST_TYPE_FRACTION_RANGE,
       GST_TYPE_FRACTION_RANGE, gst_value_union_fraction_range_fraction_range);
+  gst_value_register_union_func (GST_TYPE_UNIQUE_LIST,
+      GST_TYPE_UNIQUE_LIST, gst_value_union_set_set);
 
 #if GST_VERSION_NANO == 1
   /* If building from git master, check starting array sizes matched actual size

@@ -21,10 +21,8 @@
 #include "config.h"
 #endif
 
-#include "cuda-gst.h"
-#include "gstcudamemorypool.h"
-#include "gstcudautils.h"
-#include "gstcuda-private.h"
+#include <gst/cuda/gstcuda.h>
+#include <gst/cuda/gstcuda-private.h>
 #include <string.h>
 
 #ifndef GST_DISABLE_GST_DEBUG
@@ -98,7 +96,7 @@ _gst_cuda_memory_pool_free (GstCudaMemoryPool * self)
 /**
  * gst_cuda_memory_pool_new:
  * @context: a #GstCudaContext
- * @props: (allow-none): a CUmemPoolProps
+ * @props: (type gpointer) (allow-none): a CUmemPoolProps
  *
  * Creates a new #GstCudaMemoryPool with @props. If @props is %NULL,
  * non-exportable pool property will be used.
@@ -159,7 +157,7 @@ gst_cuda_memory_pool_new (GstCudaContext * context,
  *
  * Get CUDA memory pool handle
  *
- * Returns: a CUmemoryPool handle
+ * Returns: (type gpointer) (transfer none): a CUmemoryPool handle
  *
  * Since: 1.26
  */

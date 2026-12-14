@@ -444,11 +444,12 @@ _priv_gst_registry_chunks_save_plugin (GList ** list, GstRegistry * registry,
   GList *plugin_features = NULL;
   GList *walk;
 
-  pe = g_new (GstRegistryChunkPluginElement, 1);
+  pe = g_new0 (GstRegistryChunkPluginElement, 1);
   chk =
       gst_registry_chunks_make_data (pe,
       sizeof (GstRegistryChunkPluginElement));
 
+  pe->flags = GST_OBJECT_FLAGS (plugin) & (GST_PLUGIN_FLAG_STATIC_FEATURES);
   pe->file_size = plugin->file_size;
   pe->file_mtime = plugin->file_mtime;
   pe->nfeatures = 0;
@@ -464,7 +465,8 @@ _priv_gst_registry_chunks_save_plugin (GList ** list, GstRegistry * registry,
   }
 
   /* pack plugin features */
-  plugin_features = _priv_plugin_get_features (registry, plugin);
+  plugin_features =
+      _priv_gst_registry_get_features_for_plugin (registry, plugin, FALSE);
   for (walk = plugin_features; walk; walk = g_list_next (walk), pe->nfeatures++) {
     GstPluginFeature *feature = GST_PLUGIN_FEATURE (walk->data);
 
@@ -648,14 +650,22 @@ gst_registry_chunks_load_feature (GstRegistry * registry, gchar ** in,
 
     /* load uritypes */
     if (G_UNLIKELY ((n = ef->nuriprotocols))) {
+      guint *uri_type_ptr;
+
       GST_DEBUG ("Reading %d UriTypes at address %p", n, *in);
 
       align (*in);
-      factory->uri_type = *((guint *) * in);
-      *in += sizeof (factory->uri_type);
-      /*unpack_element(*in, &factory->uri_type, factory->uri_type, end, fail); */
+      unpack_element (*in, uri_type_ptr, guint, end, fail);
+      factory->uri_type = *uri_type_ptr;
 
-      factory->uri_protocols = g_new0 (gchar *, n + 1);
+      /* Each protocol needs at least 1 byte (NUL); this also catches
+       * absurdly large values like G_MAXUINT. */
+      if (G_UNLIKELY (*in >= end || n > (gsize) (end - *in))) {
+        GST_ERROR ("Corrupt registry: bad uri protocols count %u", n);
+        goto fail;
+      }
+
+      factory->uri_protocols = g_new0 (gchar *, (gsize) n + 1);
       for (i = 0; i < n; i++) {
         unpack_string (*in, str, end, fail);
         factory->uri_protocols[i] = str;
@@ -691,7 +701,17 @@ gst_registry_chunks_load_feature (GstRegistry * registry, gchar ** in,
     if (tff->nextensions) {
       GST_DEBUG ("Reading %d Typefind extensions at address %p",
           tff->nextensions, *in);
-      factory->extensions = g_new0 (gchar *, tff->nextensions + 1);
+
+      /* Each extension needs at least 1 byte (NUL); this also catches
+       * absurdly large values like G_MAXUINT. */
+      if (G_UNLIKELY (*in >= end || tff->nextensions > (gsize) (end - *in))) {
+        GST_ERROR ("Corrupt registry: bad extensions count %u",
+            tff->nextensions);
+        goto fail;
+      }
+
+      factory->extensions = g_new0 (gchar *, (gsize) tff->nextensions + 1);
+
       /* unpack in reverse order to maintain the correct order */
       for (i = tff->nextensions; i > 0; i--) {
         unpack_string (*in, str, end, fail);
@@ -774,7 +794,14 @@ gst_registry_chunks_load_plugin_dep_strv (gchar ** in, gchar * end, guint n)
   if (n == 0)
     return NULL;
 
-  arr = g_new0 (gchar *, n + 1);
+  /* Each string needs at least 1 byte (NUL); this also catches
+   * absurdly large n values like G_MAXUINT. */
+  if (G_UNLIKELY (*in >= end || n > (gsize) (end - *in))) {
+    GST_WARNING ("Corrupt registry: bad string count %u", n);
+    return NULL;
+  }
+
+  arr = g_new0 (gchar *, (gsize) n + 1);
   while (n > 0) {
     unpack_string (*in, arr[n - 1], end, fail);
     --n;
@@ -854,9 +881,9 @@ _priv_gst_registry_chunks_load_plugin (GstRegistry * registry, gchar ** in,
   unpack_element (*in, pe, GstRegistryChunkPluginElement, end, fail);
 
   plugin = g_object_new (GST_TYPE_PLUGIN, NULL);
+  plugin->priv->registry = registry;
 
-  /* TODO: also set GST_PLUGIN_FLAG_CONST */
-  GST_OBJECT_FLAG_SET (plugin, GST_PLUGIN_FLAG_CACHED);
+  GST_OBJECT_FLAG_SET (plugin, pe->flags | GST_PLUGIN_FLAG_CACHED);
   plugin->file_mtime = pe->file_mtime;
   plugin->file_size = pe->file_size;
 

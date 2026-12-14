@@ -383,7 +383,7 @@ static const gchar templ_PLANAR_YUVA_to_PLANAR_YUVA_BODY[] =
     "yuva.x = swizzle(texture2D(Ytex, texcoord * tex_scale0), input_swizzle).r * in_bitdepth_factor;\n"
     "yuva.y = swizzle(texture2D(Utex, texcoord * tex_scale1 * chroma_sampling), input_swizzle).r * in_bitdepth_factor;\n"
     "yuva.z = swizzle(texture2D(Vtex, texcoord * tex_scale2 * chroma_sampling), input_swizzle).r * in_bitdepth_factor;\n"
-    "yuva.a = swizzle(texture2D(Atex, texcoord * tex_scale3), input_swizzle).r;\n"
+    "yuva.a = swizzle(texture2D(Atex, texcoord * tex_scale3), input_swizzle).r * in_bitdepth_factor;\n"
     "yuva = swizzle(yuva, output_swizzle) * out_bitdepth_factor;\n"
     "write_planar_yuva(yuva);\n";
 
@@ -443,7 +443,7 @@ static const struct shader_templ templ_AV12_to_RGB =
     "  int tile_index = tile_coord.y * tiles_per_row + tile_coord.x;\n" \
     "  int linear_index = tile_index * tile_size + delta_coord.y * dim.x + delta_coord.x;\n" \
     "  linear_index += need_offset * tile_size / 2;\n" \
-    "  return ivec2(linear_index % width, linear_index / width);\n" \
+    "  return ivec2(int(mod(float(linear_index), float(width))), linear_index / width);\n" \
     "}\n"
 
 /* TILED semi-planar to RGB conversion */
@@ -460,12 +460,12 @@ static const gchar templ_TILED_SEMI_PLANAR_to_RGB_BODY[] =
     "\n"
     "  ivec2 coord = ivec2(gl_FragCoord.xy);\n"
     "  ivec2 tile_coord = coord / luma_dim;\n"
-    "  ivec2 delta_coord = coord %% luma_dim;\n" \
+    "  ivec2 delta_coord = ivec2(mod(vec2(coord), vec2(luma_dim)));\n" \
     "  texel = frag_to_tile(tile_coord, delta_coord, luma_dim, iwidth, tiles_per_row, 0);\n"
     "  yuva.x = texelFetch(Ytex, texel, 0).r;\n"
     "\n"
     "  ivec2 chroma_tcoord = ivec2(tile_coord.x, tile_coord.y / fy);\n"
-    "  texel = frag_to_tile(chroma_tcoord, delta_coord / 2, chroma_dim, iwidth / 2, tiles_per_row, tile_coord.y %% fy);\n"
+    "  texel = frag_to_tile(chroma_tcoord, delta_coord / 2, chroma_dim, iwidth / 2, tiles_per_row, ivec2(mod(float(tile_coord.y), float(fy))));\n"
     "  yuva.yz = texelFetch(UVtex, texel, 0).%c%c;\n"
     "  yuva.a = 1.0;\n"
     "\n"
@@ -513,8 +513,8 @@ static const gchar glsl_func_YUY2_UYVY_unpack[] =
     "  yuva.x = texture2D(tex, v_texcoord * vert_to_tex * tex_scale0)[input_swizzle[0]];\n"
     /* v_texcoord are normalized, texcoord may not be e.g. rectangle textures */
     "  vec2 half_poffset = vec2(poffset_x / 2.0, poffset_y / 2.0);\n"
-    "  int inorder = int(((v_texcoord.x * vert_to_tex.x - half_poffset.x) * chroma_sampling.x + half_poffset.x) * width / vert_to_tex) % 2;\n"
-    "  if (inorder == 0) {\n"
+    "  float inorder = mod(float(int(((v_texcoord.x * vert_to_tex.x - half_poffset.x) * chroma_sampling.x + half_poffset.x) * width / vert_to_tex.x)), 2.0);\n"
+    "  if (inorder < 1.0) {\n"
     "    dx2 = -dx1;\n"
     "    dx1 = 0.0;\n"
     "  }\n"
@@ -627,7 +627,7 @@ static const struct shader_templ templ_PLANAR_YUV_to_YUY2_UYVY =
 static const char glsl_func_v210_unpack[] =
     "ivec2 v210_component_to_texel(int comp) {\n"
     // (the texel index in the row, the swizzle index in that texel)
-    "  return ivec2(comp / 3, comp % 3);\n"
+    "  return ivec2(comp / 3, int(mod(float(comp), 3.0)));\n"
     "}\n"
     "ivec2 v210_y_xoffset(int xpos) {\n"
     // 1 3 5 7 9 ...
@@ -715,9 +715,9 @@ static const char glsl_func_v210_pack[] =
     // factor of 2/3 (4/6) different
     "  vec2 half_x_offset = vec2(poffset_x * 0.66666 / 2.0, 0.0);\n"
     "  int xpos = int(texcoord.x * out_width);\n"
-    "  ivec2 sub_idx0 = block_indices[(xpos % 4) * 3 + 0];\n"
-    "  ivec2 sub_idx1 = block_indices[(xpos % 4) * 3 + 1];\n"
-    "  ivec2 sub_idx2 = block_indices[(xpos % 4) * 3 + 2];\n"
+    "  ivec2 sub_idx0 = block_indices[int(mod(float(xpos), 4.0)) * 3 + 0];\n"
+    "  ivec2 sub_idx1 = block_indices[int(mod(float(xpos), 4.0)) * 3 + 1];\n"
+    "  ivec2 sub_idx2 = block_indices[int(mod(float(xpos), 4.0)) * 3 + 2];\n"
     "  vec2 block_offset = vec2(float((xpos / 4) * 6) * poffset_x, texcoord.y * vert_to_tex.y) + half_x_offset;\n"
     "  texcoord0 = block_offset + vec2(float(sub_idx0[0]) * poffset_x, 0.0);\n"
     "  texcoord1 = block_offset + vec2(float(sub_idx1[0]) * poffset_x, 0.0);\n"
@@ -1041,17 +1041,13 @@ convert_to_RGB (struct ConvertInfo *conv, GstVideoInfo * info)
 
   {
     const GstVideoFormatInfo *uinfo;
-    gint offset[4], scale[4], depth[4];
-    int i;
+    gdouble offset[4], scale[4], depth[4];
 
     uinfo = gst_video_format_get_info (GST_VIDEO_INFO_FORMAT (info));
 
     /* bring color components to [0..1.0] range */
-    gst_video_color_range_offsets (info->colorimetry.range, uinfo, offset,
-        scale);
-
-    for (i = 0; i < uinfo->n_components; i++)
-      depth[i] = (1 << uinfo->depth[i]) - 1;
+    gst_video_color_range_offsets_full (info->colorimetry.range,
+        uinfo, offset, scale, depth);
 
     matrix_offset_components (m, -offset[0] / (float) depth[0],
         -offset[1] / (float) depth[1], -offset[2] / (float) depth[2]);
@@ -1119,17 +1115,13 @@ convert_to_YUV (struct ConvertInfo *conv, GstVideoInfo * info)
 
   {
     const GstVideoFormatInfo *uinfo;
-    gint offset[4], scale[4], depth[4];
-    int i;
+    gdouble offset[4], scale[4], depth[4];
 
     uinfo = gst_video_format_get_info (GST_VIDEO_INFO_FORMAT (info));
 
     /* bring color components to nominal range */
-    gst_video_color_range_offsets (info->colorimetry.range, uinfo, offset,
-        scale);
-
-    for (i = 0; i < uinfo->n_components; i++)
-      depth[i] = (1 << uinfo->depth[i]) - 1;
+    gst_video_color_range_offsets_full (info->colorimetry.range,
+        uinfo, offset, scale, depth);
 
     matrix_scale_components (m, scale[0] / (float) depth[0],
         scale[1] / (float) depth[1], scale[2] / (float) depth[2]);
@@ -1165,16 +1157,17 @@ struct _GstGLColorConvertPrivate
 
   GstBufferPool *pool;
   gboolean pool_started;
+
+  /* Used to detect crop changes and update vertices */
+  gint padded_width;
+  gint padded_height;
 };
 
 GST_DEBUG_CATEGORY_STATIC (gst_gl_color_convert_debug);
 #define GST_CAT_DEFAULT gst_gl_color_convert_debug
 
-#define DEBUG_INIT \
-  GST_DEBUG_CATEGORY_INIT (gst_gl_color_convert_debug, "glconvert", 0, "convert");
-
 G_DEFINE_TYPE_WITH_CODE (GstGLColorConvert, gst_gl_color_convert,
-    GST_TYPE_OBJECT, G_ADD_PRIVATE (GstGLColorConvert) DEBUG_INIT);
+    GST_TYPE_OBJECT, G_ADD_PRIVATE (GstGLColorConvert));
 
 static void gst_gl_color_convert_finalize (GObject * object);
 static void gst_gl_color_convert_reset (GstGLColorConvert * convert);
@@ -1183,8 +1176,22 @@ static void gst_gl_color_convert_reset (GstGLColorConvert * convert);
     GST_TYPE_GL_COLOR_CONVERT, GstGLColorConvertPrivate))
 
 static void
+init_debug (void)
+{
+#ifndef GST_DISABLE_GST_DEBUG
+  static gsize _debug;
+  if (g_once_init_enter (&_debug)) {
+    GST_DEBUG_CATEGORY_INIT (gst_gl_color_convert_debug, "glconvert", 0,
+        "convert");
+    g_once_init_leave (&_debug, 1);
+  }
+#endif
+}
+
+static void
 gst_gl_color_convert_class_init (GstGLColorConvertClass * klass)
 {
+  init_debug ();
   G_OBJECT_CLASS (klass)->finalize = gst_gl_color_convert_finalize;
 }
 
@@ -1473,6 +1480,8 @@ _gst_gl_color_convert_set_caps_unlocked (GstGLColorConvert * convert,
   gst_caps_replace (&convert->priv->out_caps, out_caps);
   convert->priv->from_texture_target = from_target;
   convert->priv->to_texture_target = to_target;
+  convert->priv->padded_width = in_info.width;
+  convert->priv->padded_height = in_info.height;
   convert->initted = FALSE;
 
   convert->passthrough = passthrough;
@@ -1712,12 +1721,12 @@ _init_supported_formats (GstGLContext * context, gboolean output,
     _append_value_string_list (supported_formats, "A420_10LE", "A422_10LE",
         "A444_10LE", "A444_12LE", "A422_12LE", "A420_12LE", "A444_16LE",
         "A422_16LE", "A420_16LE", "I420_12LE", "I420_10LE", "I422_10LE",
-        "I422_12LE", "Y444_10LE", "Y444_16LE", NULL);
+        "I422_12LE", "Y444_10LE", "Y444_12LE", "Y444_16LE", NULL);
 #else
     _append_value_string_list (supported_formats, "A420_10BE", "A422_10BE",
         "A444_10BE", "A444_12BE", "A422_12BE", "A420_12BE", "A444_16BE",
         "A422_16BE", "A420_16BE", "I420_12BE", "I420_10BE", "I422_10BE",
-        "I422_12BE", "Y444_10BE", "Y444_16BE", NULL);
+        "I422_12BE", "Y444_10BE", "Y444_12BE", "Y444_16BE", NULL);
 #endif
   }
 
@@ -1755,13 +1764,14 @@ gst_gl_color_convert_caps_transform_format_info (GstGLContext * context,
       "RGB10A2_LE", "BGR10x2_LE", "RGB10x2_LE", "RGBA64_LE", "RGBA64_BE",
       "RBGA", "GBRA", "GBR", "RGBP", "BGRP", "RGB16", "BGR16", NULL);
   _init_value_string_list (&planar_yuv_formats, "Y444", "Y444_10LE",
-      "Y444_16LE", "Y444_10BE", "Y444_16BE", "I420", "Y42B", "Y41B", "A420",
-      "A444", "A422", "A420_10LE", "A422_10LE", "A444_10LE", "A444_12LE",
-      "A422_12LE", "A420_12LE", "A444_16LE", "A422_16LE", "A420_16LE",
-      "I420_12LE", "I420_10LE", "I422_10LE", "I422_12LE", "A420_10BE",
-      "A422_10BE", "A444_10BE", "A444_12BE", "A422_12BE", "A420_12BE",
-      "A444_16BE", "A422_16BE", "A420_16BE", "I420_12BE", "I420_10BE",
-      "I422_10BE", "I422_12BE", "v210", "UYVY", "YUY2", NULL);
+      "Y444_12LE", "Y444_16LE", "Y444_10BE", "Y444_12BE", "Y444_16BE", "I420",
+      "Y42B", "Y41B", "A420", "A444", "A422", "A420_10LE", "A422_10LE",
+      "A444_10LE", "A444_12LE", "A422_12LE", "A420_12LE", "A444_16LE",
+      "A422_16LE", "A420_16LE", "I420_12LE", "I420_10LE", "I422_10LE",
+      "I422_12LE", "A420_10BE", "A422_10BE", "A444_10BE", "A444_12BE",
+      "A422_12BE", "A420_12BE", "A444_16BE", "A422_16BE", "A420_16BE",
+      "I420_12BE", "I420_10BE", "I422_10BE", "I422_12BE", "v210", "UYVY",
+      "YUY2", NULL);
   _init_supported_formats (context, output, &supported_formats);
   gst_value_intersect (&supported_rgb_formats, &rgb_formats,
       &supported_formats);
@@ -1905,27 +1915,6 @@ gst_gl_color_convert_transform_caps (GstGLContext * context,
   return caps;
 }
 
-/* fixation from videoconvert */
-#define SCORE_FORMAT_CHANGE             1
-#define SCORE_DEPTH_CHANGE              1
-#define SCORE_ALPHA_CHANGE              1
-#define SCORE_CHROMA_W_CHANGE           1
-#define SCORE_CHROMA_H_CHANGE           1
-#define SCORE_PALETTE_CHANGE            1
-
-#define SCORE_COLORSPACE_LOSS           2       /* RGB <-> YUV */
-#define SCORE_DEPTH_LOSS                4       /* change bit depth */
-#define SCORE_ALPHA_LOSS                8       /* lose the alpha channel */
-#define SCORE_CHROMA_W_LOSS             16      /* vertical subsample */
-#define SCORE_CHROMA_H_LOSS             32      /* horizontal subsample */
-#define SCORE_PALETTE_LOSS              64      /* convert to palette format */
-#define SCORE_COLOR_LOSS                128     /* convert to GRAY */
-
-#define COLORSPACE_MASK (GST_VIDEO_FORMAT_FLAG_YUV | \
-                         GST_VIDEO_FORMAT_FLAG_RGB | GST_VIDEO_FORMAT_FLAG_GRAY)
-#define ALPHA_MASK      (GST_VIDEO_FORMAT_FLAG_ALPHA)
-#define PALETTE_MASK    (GST_VIDEO_FORMAT_FLAG_PALETTE)
-
 static GstGLTextureTarget
 _texture_target_demask (guint target_mask)
 {
@@ -1942,168 +1931,55 @@ _texture_target_demask (guint target_mask)
   return 0;
 }
 
-/* calculate how much loss a conversion would be */
-static void
-score_format_target (const GstVideoFormatInfo * in_info, guint targets_mask,
-    GstVideoFormat v_format, guint other_targets_mask, gint * min_loss,
-    const GstVideoFormatInfo ** out_info, GstGLTextureTarget * result)
+static guint
+_texture_target_mask (const GstStructure * s)
 {
-  const GstVideoFormatInfo *t_info;
-  GstVideoFormatFlags in_flags, t_flags;
-  gint loss;
-
-  t_info = gst_video_format_get_info (v_format);
-  if (!t_info)
-    return;
-
-  /* accept input format immediately without loss */
-  if (in_info == t_info && (targets_mask & other_targets_mask) != 0) {
-    *min_loss = 0;
-    *out_info = t_info;
-    *result = _texture_target_demask (targets_mask & other_targets_mask);
-    return;
-  }
-
-  /* can only passthrough external-oes textures */
-  other_targets_mask &= ~(1 << GST_GL_TEXTURE_TARGET_EXTERNAL_OES);
-  /* try to keep the same target */
-  if (targets_mask & other_targets_mask)
-    other_targets_mask = targets_mask & other_targets_mask;
-
-  loss = SCORE_FORMAT_CHANGE;
-
-  in_flags = GST_VIDEO_FORMAT_INFO_FLAGS (in_info);
-  in_flags &= ~GST_VIDEO_FORMAT_FLAG_LE;
-  in_flags &= ~GST_VIDEO_FORMAT_FLAG_COMPLEX;
-  in_flags &= ~GST_VIDEO_FORMAT_FLAG_UNPACK;
-
-  t_flags = GST_VIDEO_FORMAT_INFO_FLAGS (t_info);
-  t_flags &= ~GST_VIDEO_FORMAT_FLAG_LE;
-  t_flags &= ~GST_VIDEO_FORMAT_FLAG_COMPLEX;
-  t_flags &= ~GST_VIDEO_FORMAT_FLAG_UNPACK;
-
-  if (!conversion_formats_are_supported (in_info, t_info))
-    return;
-
-  if ((t_flags & PALETTE_MASK) != (in_flags & PALETTE_MASK)) {
-    loss += SCORE_PALETTE_CHANGE;
-    if (t_flags & PALETTE_MASK)
-      loss += SCORE_PALETTE_LOSS;
-  }
-
-  if ((t_flags & COLORSPACE_MASK) != (in_flags & COLORSPACE_MASK)) {
-    loss += SCORE_COLORSPACE_LOSS;
-    if (t_flags & GST_VIDEO_FORMAT_FLAG_GRAY)
-      loss += SCORE_COLOR_LOSS;
-  }
-
-  if ((t_flags & ALPHA_MASK) != (in_flags & ALPHA_MASK)) {
-    loss += SCORE_ALPHA_CHANGE;
-    if (in_flags & ALPHA_MASK)
-      loss += SCORE_ALPHA_LOSS;
-  }
-
-  if ((in_info->h_sub[1]) != (t_info->h_sub[1])) {
-    loss += SCORE_CHROMA_H_CHANGE;
-    if ((in_info->h_sub[1]) < (t_info->h_sub[1]))
-      loss += SCORE_CHROMA_H_LOSS;
-  }
-  if ((in_info->w_sub[1]) != (t_info->w_sub[1])) {
-    loss += SCORE_CHROMA_W_CHANGE;
-    if ((in_info->w_sub[1]) < (t_info->w_sub[1]))
-      loss += SCORE_CHROMA_W_LOSS;
-  }
-
-  if ((in_info->bits) != (t_info->bits)) {
-    loss += SCORE_DEPTH_CHANGE;
-    if ((in_info->bits) > (t_info->bits))
-      loss += SCORE_DEPTH_LOSS;
-  }
-
-  if (loss < *min_loss) {
-    GstGLTextureTarget target = _texture_target_demask (other_targets_mask);
-
-    *out_info = t_info;
-    *min_loss = loss;
-    *result = target;
-  }
-}
-
-static void
-gst_gl_color_convert_fixate_format_target (GstCaps * caps, GstCaps * result)
-{
-  GstStructure *ins, *outs;
-  const gchar *in_format;
-  const GstVideoFormatInfo *in_info, *out_info = NULL;
   const GValue *targets;
   guint targets_mask = 0;
-  GstGLTextureTarget target = GST_GL_TEXTURE_TARGET_NONE;
-  gint min_loss = G_MAXINT;
-  guint i, capslen;
 
-  ins = gst_caps_get_structure (caps, 0);
-  in_format = gst_structure_get_string (ins, "format");
-  if (!in_format)
-    return;
-  targets = gst_structure_get_value (ins, "texture-target");
+  targets = gst_structure_get_value (s, "texture-target");
   if (targets)
     targets_mask = gst_gl_value_get_texture_target_mask (targets);
 
-  in_info =
-      gst_video_format_get_info (gst_video_format_from_string (in_format));
-  if (!in_info)
-    return;
+  return targets_mask;
+}
 
-  outs = gst_caps_get_structure (result, 0);
+static gint
+format_loss (GstObject * object, const GstVideoFormatInfo * in_info,
+    const GstVideoFormatInfo * out_info, const GstCapsFeatures * out_features,
+    const GstStructure * ins, GstStructure * outs, gpointer user_data)
+{
+  gint loss = 0;
 
-  capslen = gst_caps_get_size (result);
-  for (i = 0; i < capslen; i++) {
-    GstStructure *tests;
-    const GValue *format;
-    const GValue *other_targets;
-    guint other_targets_mask = 0;
+  if (gst_caps_features_contains (out_features,
+          GST_CAPS_FEATURE_MEMORY_GL_MEMORY)) {
+    guint in_target_mask = _texture_target_mask (ins);
+    guint out_target_mask = _texture_target_mask (outs);
 
-    tests = gst_caps_get_structure (result, i);
+    /* can only passthrough external-oes textures */
+    if (in_info != out_info)
+      out_target_mask &= ~(1 << GST_GL_TEXTURE_TARGET_EXTERNAL_OES);
 
-    format = gst_structure_get_value (tests, "format");
-    /* should not happen */
-    if (format == NULL)
-      continue;
-
-    other_targets = gst_structure_get_value (tests, "texture-target");
-    if (other_targets)
-      other_targets_mask = gst_gl_value_get_texture_target_mask (other_targets);
-
-    if (GST_VALUE_HOLDS_LIST (format)) {
-      gint j, len;
-
-      len = gst_value_list_get_size (format);
-      for (j = 0; j < len; j++) {
-        const GValue *val;
-
-        val = gst_value_list_get_value (format, j);
-        if (G_VALUE_HOLDS_STRING (val)) {
-          const gchar *format_str = g_value_get_string (val);
-          GstVideoFormat v_format = gst_video_format_from_string (format_str);
-          score_format_target (in_info, targets_mask, v_format,
-              other_targets_mask, &min_loss, &out_info, &target);
-          if (min_loss == 0)
-            break;
-        }
-      }
-    } else if (G_VALUE_HOLDS_STRING (format)) {
-      const gchar *format_str = g_value_get_string (format);
-      GstVideoFormat v_format = gst_video_format_from_string (format_str);
-      score_format_target (in_info, targets_mask, v_format, other_targets_mask,
-          &min_loss, &out_info, &target);
+    GstGLTextureTarget target =
+        _texture_target_demask (in_target_mask & out_target_mask);
+    if (target == GST_GL_TEXTURE_TARGET_NONE) {
+      /* There is no common texture-target, we'll have to convert to one
+       * supported by downstream */
+      target = _texture_target_demask (out_target_mask);
+      loss += 1;
     }
-  }
-  if (out_info)
-    gst_structure_set (outs, "format", G_TYPE_STRING,
-        GST_VIDEO_FORMAT_INFO_NAME (out_info), NULL);
-  if (target != GST_GL_TEXTURE_TARGET_NONE)
+
+    if (target == GST_GL_TEXTURE_TARGET_NONE) {
+      /* This format has no texture-target field, or only external-oes,
+       * we can't use it. */
+      return G_MAXINT;
+    }
+
     gst_structure_set (outs, "texture-target", G_TYPE_STRING,
         gst_gl_texture_target_to_string (target), NULL);
+  }
+
+  return loss;
 }
 
 /**
@@ -2123,26 +1999,24 @@ GstCaps *
 gst_gl_color_convert_fixate_caps (GstGLContext * context,
     GstPadDirection direction, GstCaps * caps, GstCaps * other)
 {
+  init_debug ();
   GstCaps *result;
 
-  result = gst_caps_intersect (other, caps);
-  if (gst_caps_is_empty (result)) {
-    gst_caps_unref (result);
-    result = other;
-  } else {
-    gst_caps_unref (other);
-  }
+  result =
+      gst_video_convertscale_fixate_caps (GST_OBJECT (context), direction,
+      GST_VIDEO_ORIENTATION_IDENTITY, format_loss,
+      GST_VIDEO_CONVERTSCALE_FIXATE_FLAG_FORMAT, caps, other, NULL);
+  if (!result)
+    return other;
 
-  result = gst_caps_make_writable (result);
-  gst_gl_color_convert_fixate_format_target (caps, result);
-
-  result = gst_caps_fixate (result);
+  gst_clear_caps (&other);
 
   if (direction == GST_PAD_SINK) {
-    if (gst_caps_is_subset (caps, result)) {
+    if (gst_caps_is_subset (caps, result))
       gst_caps_replace (&result, caps);
-    }
   }
+
+  GST_DEBUG_OBJECT (context, "fixated othercaps to %" GST_PTR_FORMAT, result);
 
   return result;
 }
@@ -2262,15 +2136,9 @@ video_format_to_gl_reorder (GstVideoFormat v_format, gint * reorder,
       reorder[3] = 2;
       break;
     case GST_VIDEO_FORMAT_GBR:
-      if (input) {
-        reorder[0] = 2;
-        reorder[1] = 0;
-        reorder[2] = 1;
-      } else {
-        reorder[0] = 0;
-        reorder[1] = 1;
-        reorder[2] = 2;
-      }
+      reorder[0] = 2;
+      reorder[1] = 0;
+      reorder[2] = 1;
       reorder[3] = 3;
       break;
     default:
@@ -3060,6 +2928,7 @@ _create_shader (GstGLColorConvert * convert)
     g_free (version_str);
     g_free (tmp);
     gst_object_unref (ret);
+    g_string_free (str, TRUE);
     return NULL;
   }
   g_free (tmp);
@@ -3071,6 +2940,7 @@ _create_shader (GstGLColorConvert * convert)
     g_free (version_str);
     gst_object_unref (stage);
     gst_object_unref (ret);
+    g_string_free (str, TRUE);
     return NULL;
   }
 
@@ -3416,6 +3286,36 @@ _init_convert (GstGLColorConvert * convert)
 
     gl->BindBuffer (GL_ARRAY_BUFFER, 0);
     gl->BindBuffer (GL_ELEMENT_ARRAY_BUFFER, 0);
+  }
+
+  GstVideoMeta *v_meta = gst_buffer_get_video_meta (convert->inbuf);
+  if ((v_meta && (v_meta->width != convert->priv->padded_width
+              || v_meta->height != convert->priv->padded_height)) ||
+      (!v_meta && (convert->in_info.width != convert->priv->padded_width ||
+              convert->in_info.height != convert->priv->padded_height))) {
+    gdouble padded_width = v_meta ? v_meta->width : convert->in_info.width;
+    gdouble padded_height = v_meta ? v_meta->height : convert->in_info.height;
+    gdouble display_width = GST_VIDEO_INFO_WIDTH (&convert->in_info);
+    gdouble display_height = GST_VIDEO_INFO_HEIGHT (&convert->in_info);
+
+    float scale_x = display_width / padded_width;
+    float scale_y = display_height / padded_height;
+
+    GLfloat crop_vertices[20];
+    memcpy (crop_vertices, vertices, sizeof (crop_vertices));
+
+    for (int i = 0; i < 4; i++) {
+      crop_vertices[i * 5 + 3] *= scale_x;      // U
+      crop_vertices[i * 5 + 4] *= scale_y;      // V
+    }
+
+    gl->BindBuffer (GL_ARRAY_BUFFER, convert->priv->vertex_buffer);
+    gl->BufferData (GL_ARRAY_BUFFER, 4 * 5 * sizeof (GLfloat),
+        crop_vertices, GL_STATIC_DRAW);
+    gl->BindBuffer (GL_ARRAY_BUFFER, 0);
+
+    convert->priv->padded_width = padded_width;
+    convert->priv->padded_height = padded_height;
   }
 
   gl->BindTexture (GL_TEXTURE_2D, 0);

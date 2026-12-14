@@ -1734,13 +1734,11 @@ gst_ogg_pad_handle_push_mode_state (GstOggPad * pad, ogg_page * page)
         return GST_FLOW_SKIP_PUSH;
       }
 
-      /* If we were determining the duration of the stream, we're now done,
-         and can get back to sending the original event we delayed.
-         We stop a bit before the end of the stream, as if we get a EOS
-         event and there is a queue2 upstream (such as when using playbin),
-         it will pause the task *after* we come back from the EOS handler,
-         so we cannot prevent the pausing by issuing a seek. */
-      if (ogg->push_byte_offset >= ogg->push_byte_length) {
+      /* We reached the end of the stream and drained ogg_sync_state.
+         If we were determining the duration of the stream, we're now done,
+         and can get back to sending the original event we delayed. */
+      if (ogg->push_byte_offset >= ogg->push_byte_length &&
+          (ogg->sync.fill - ogg->sync.returned) == 0) {
         GstMessage *message;
         GstFlowReturn res;
 
@@ -1750,10 +1748,6 @@ gst_ogg_pad_handle_push_mode_state (GstOggPad * pad, ogg_page * page)
             GST_TIME_ARGS (ogg->total_time));
         message = gst_message_new_duration_changed (GST_OBJECT (ogg));
         gst_element_post_message (GST_ELEMENT (ogg), message);
-
-        GST_DEBUG_OBJECT (ogg,
-            "We're close enough to the end, and we're scared "
-            "to get too close, seeking back to start");
 
         res = gst_ogg_demux_seek_back_after_push_duration_check_unlock (ogg);
         if (res != GST_FLOW_OK)
@@ -2300,7 +2294,7 @@ static GstFlowReturn gst_ogg_demux_read_end_chain (GstOggDemux * ogg,
 
 static gboolean gst_ogg_demux_sink_event (GstPad * pad, GstObject * parent,
     GstEvent * event);
-static void gst_ogg_demux_loop (GstOggPad * pad);
+static void gst_ogg_demux_loop (GstOggDemux * ogg);
 static GstFlowReturn gst_ogg_demux_chain (GstPad * pad, GstObject * parent,
     GstBuffer * buffer);
 static gboolean gst_ogg_demux_sink_activate (GstPad * sinkpad,
@@ -2339,9 +2333,19 @@ gst_ogg_demux_class_init (GstOggDemuxClass * klass)
 
   gobject_class->finalize = gst_ogg_demux_finalize;
 
-  GST_DEBUG_CATEGORY_INIT (gst_ogg_demux_debug, "oggdemux", 0, "ogg demuxer");
-  GST_DEBUG_CATEGORY_INIT (gst_ogg_demux_setup_debug, "oggdemux_setup", 0,
-      "ogg demuxer setup stage when parsing pipeline");
+  gst_ogg_debug_category_init ();
+}
+
+void
+gst_ogg_debug_category_init (void)
+{
+  static gsize res = FALSE;
+  if (g_once_init_enter (&res)) {
+    GST_DEBUG_CATEGORY_INIT (gst_ogg_demux_debug, "oggdemux", 0, "ogg demuxer");
+    GST_DEBUG_CATEGORY_INIT (gst_ogg_demux_setup_debug, "oggdemux_setup", 0,
+        "ogg demuxer setup stage when parsing pipeline");
+    g_once_init_leave (&res, TRUE);
+  }
 }
 
 static void
@@ -2536,7 +2540,12 @@ gst_ogg_demux_sink_event (GstPad * pad, GstObject * parent, GstEvent * event)
       gboolean drop = FALSE;
       GST_DEBUG_OBJECT (ogg, "got an EOS event");
       GST_PUSH_LOCK (ogg);
-      if (ogg->push_state == PUSH_DURATION) {
+      if (ogg->seek_event_drop_till > 0) {
+        GST_DEBUG_OBJECT (ogg, "Dropping EOS (seqnum:%u) because we have "
+            "a pending seek (seqnum:%u)", gst_event_get_seqnum (event),
+            ogg->seek_event_drop_till);
+        drop = TRUE;
+      } else if (ogg->push_state == PUSH_DURATION) {
         GST_DEBUG_OBJECT (ogg, "Got EOS while determining length");
         res = gst_ogg_demux_seek_back_after_push_duration_check_unlock (ogg);
         if (res != GST_FLOW_OK) {
@@ -2546,16 +2555,9 @@ gst_ogg_demux_sink_event (GstPad * pad, GstObject * parent, GstEvent * event)
         gst_event_unref (event);
         res = TRUE;
         break;
-      } else {
-        if (ogg->seek_event_drop_till > 0) {
-          GST_DEBUG_OBJECT (ogg, "Dropping EOS (seqnum:%u) because we have "
-              "a pending seek (seqnum:%u)", gst_event_get_seqnum (event),
-              ogg->seek_event_drop_till);
-          drop = TRUE;
-        }
-        GST_PUSH_UNLOCK (ogg);
-        res = TRUE;
       }
+      GST_PUSH_UNLOCK (ogg);
+      res = TRUE;
       if (!drop)
         res = gst_ogg_demux_send_event (ogg, event);
       else
@@ -3713,7 +3715,7 @@ gst_ogg_demux_perform_seek_pull (GstOggDemux * ogg, GstEvent * event)
     /* restart our task since it might have been stopped when we did the 
      * flush. */
     gst_pad_start_task (ogg->sinkpad, (GstTaskFunction) gst_ogg_demux_loop,
-        ogg->sinkpad, NULL);
+        gst_object_ref (ogg), gst_object_unref);
   }
 
   /* streaming can continue now */
@@ -3756,9 +3758,8 @@ gst_ogg_demux_get_duration_push (GstOggDemux * ogg, int flags)
   GST_DEBUG_OBJECT (ogg,
       "Getting duration, seeking near the end, to %" G_GINT64_FORMAT, position);
   ogg->push_state = PUSH_DURATION;
-  /* do not read the last byte */
   sevent = gst_event_new_seek (1.0, GST_FORMAT_BYTES, flags, GST_SEEK_TYPE_SET,
-      position, GST_SEEK_TYPE_SET, ogg->push_byte_length - 1);
+      position, GST_SEEK_TYPE_SET, ogg->push_byte_length);
   gst_event_replace (&ogg->seek_event, sevent);
   ogg->seek_event_drop_till = gst_event_get_seqnum (sevent);
   gst_event_unref (sevent);
@@ -4053,7 +4054,7 @@ gst_ogg_demux_setup_seek_pull (GstOggDemux * ogg, GstEvent * event)
 
   gst_event_replace (&ogg->seek_event, event);
   gst_pad_start_task (ogg->sinkpad, (GstTaskFunction) gst_ogg_demux_loop,
-      ogg->sinkpad, NULL);
+      gst_object_ref (ogg), gst_object_unref);
   GST_PAD_STREAM_UNLOCK (ogg->sinkpad);
 
   return TRUE;
@@ -4926,14 +4927,13 @@ gst_ogg_demux_sync_streams (GstOggDemux * ogg)
  * - when seeking, we can use the chain info to perform the seek.
  */
 static void
-gst_ogg_demux_loop (GstOggPad * pad)
+gst_ogg_demux_loop (GstOggDemux * ogg)
 {
-  GstOggDemux *ogg;
   gboolean res;
   GstFlowReturn ret = GST_FLOW_ERROR;
   GstEvent *seek;
+  GstPad *pad = ogg->sinkpad;
 
-  ogg = GST_OGG_DEMUX (GST_OBJECT_PARENT (pad));
   seek = ogg->seek_event;
   ogg->seek_event = NULL;
 
@@ -5226,7 +5226,7 @@ gst_ogg_demux_sink_activate_mode (GstPad * sinkpad, GstObject * parent,
         ogg->pullmode = TRUE;
 
         res = gst_pad_start_task (sinkpad, (GstTaskFunction) gst_ogg_demux_loop,
-            sinkpad, NULL);
+            gst_object_ref (ogg), gst_object_unref);
       } else {
         res = gst_pad_stop_task (sinkpad);
       }

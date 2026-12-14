@@ -206,6 +206,9 @@ gst_h264_parse_nalu_header (GstH264NalUnit * nalu)
   if (nalu->size < 1)
     return FALSE;
 
+  if (data[0] & 0x80)
+    return FALSE;
+
   nalu->type = (data[0] & 0x1f);
   nalu->ref_idc = (data[0] & 0x60) >> 5;
   nalu->idr_pic_flag = (nalu->type == 5 ? 1 : 0);
@@ -502,13 +505,25 @@ gst_h264_parse_vui_parameters (GstH264SPS * sps, NalReader * nr)
   if (vui->bitstream_restriction_flag) {
     READ_UINT8 (nr, vui->motion_vectors_over_pic_boundaries_flag, 1);
     READ_UE (nr, vui->max_bytes_per_pic_denom);
-    READ_UE_MAX (nr, vui->max_bits_per_mb_denom, 16);
-    READ_UE_MAX (nr, vui->log2_max_mv_length_horizontal, 16);
-    READ_UE_MAX (nr, vui->log2_max_mv_length_vertical, 16);
+    WARN_UE_MAX (nr, vui->max_bits_per_mb_denom, 16);
+    WARN_UE_MAX (nr, vui->log2_max_mv_length_horizontal, 16);
+    WARN_UE_MAX (nr, vui->log2_max_mv_length_vertical, 16);
     READ_UE (nr, vui->num_reorder_frames);
     READ_UE (nr, vui->max_dec_frame_buffering);
   }
 
+  return TRUE;
+
+warning:
+  GST_WARNING_ONCE ("Error detected, clearing bitstream restriction flag");
+  vui->bitstream_restriction_flag = 0;
+  vui->motion_vectors_over_pic_boundaries_flag = 0;
+  vui->max_bytes_per_pic_denom = 0;
+  vui->max_bits_per_mb_denom = 0;
+  vui->log2_max_mv_length_horizontal = 0;
+  vui->log2_max_mv_length_vertical = 0;
+  vui->num_reorder_frames = 0;
+  vui->max_dec_frame_buffering = 0;
   return TRUE;
 
 error:
@@ -1219,8 +1234,11 @@ gst_h264_parser_parse_frame_packing (GstH264NalParser * nalparser,
      after the value 1 for frame_packing_arrangement_extension_flag shall
      be ignored (D.2.25) */
   if (frame_packing_extension_flag) {
-    nal_reader_skip_long (nr,
-        payload_size - (nal_reader_get_pos (nr) - start_pos));
+    guint consumed = nal_reader_get_pos (nr) - start_pos;
+
+    if (consumed > payload_size ||
+        !nal_reader_skip_long (nr, payload_size - consumed))
+      goto error;
   }
 
   return GST_H264_PARSER_OK;
@@ -1323,7 +1341,11 @@ gst_h264_parser_parse_sei_message (GstH264NalParser * nalparser,
   }
   while (payload_size_byte == 0xff);
 
-  remaining = nal_reader_get_remaining (nr);
+  /* nal_reader_get_remaining() includes emulation prevention bytes, but
+   * payloadSize counts RBSP bytes. Also tolerate broken streams which count
+   * emulation prevention bytes in payloadSize by limiting the payload to the
+   * RBSP data that is actually available. */
+  remaining = nal_reader_get_remaining_payload_bits (nr);
   payload_size = payloadSize * 8 < remaining ? payloadSize * 8 : remaining;
   next = nal_reader_get_pos (nr) + payload_size;
 
@@ -1377,6 +1399,14 @@ gst_h264_parser_parse_sei_message (GstH264NalParser * nalparser,
       break;
   }
 
+  /* A failed payload parse can leave the reader in an inconsistent
+   * state; reading from it any further is undefined. BROKEN_LINK is
+   * returned before the payload is consumed, so the message can still
+   * be skipped over and reported for retry. */
+  if (G_UNLIKELY (res != GST_H264_PARSER_OK
+          && res != GST_H264_PARSER_BROKEN_LINK))
+    goto error;
+
   /* When SEI message doesn't end at byte boundary,
    * check remaining bits fit the specification.
    */
@@ -1414,7 +1444,7 @@ error:
 /******** API *************/
 
 /**
- * gst_h264_nal_parser_new:
+ * gst_h264_nal_parser_new: (skip)
  *
  * Creates a new #GstH264NalParser. It should be freed with
  * gst_h264_nal_parser_free after use.
@@ -1498,6 +1528,13 @@ gst_h264_parser_identify_nalu_unchecked (GstH264NalParser * nalparser,
   nalu->data = (guint8 *) data;
   nalu->size = size - nalu->offset;
 
+  /* An invalid header cannot become valid by appending more data. */
+  if (data[nalu->offset] & 0x80) {
+    GST_WARNING ("NAL has forbidden_zero_bit set");
+    nalu->size = 0;
+    return GST_H264_PARSER_BROKEN_DATA;
+  }
+
   if (!gst_h264_parse_nalu_header (nalu)) {
     GST_DEBUG ("not enough data to parse \"NAL unit header\"");
     nalu->size = 0;
@@ -1563,7 +1600,13 @@ gst_h264_parser_identify_nalu (GstH264NalParser * nalparser,
     off2--;
 
   nalu->size = off2;
-  if (nalu->size < 2)
+  /* Other than the end of sequence and end of stream NAL units, which were
+   * handled above and consist only of their header, a NAL unit must contain
+   * at least one byte of payload after its header. That header is four bytes
+   * long for prefix and slice extension NAL units and one byte for all
+   * others. Callers compute the payload size as nalu->size -
+   * nalu->header_bytes, and that would underflow for a shorter NAL unit. */
+  if (nalu->size <= nalu->header_bytes)
     return GST_H264_PARSER_BROKEN_DATA;
 
   GST_DEBUG ("Complete nal found. Off: %d, Size: %d", nalu->offset, nalu->size);
@@ -1650,7 +1693,7 @@ gst_h264_parser_identify_nalu_avc (GstH264NalParser * nalparser,
  * @offset: the offset in @data from which to parse the NAL unit
  * @size: the size of @data
  * @nal_length_size: the size in bytes of the AVC nal length prefix.
- * @nalus: a caller allocated GArray of #GstH264NalUnit where to store parsed nal headers
+ * @nalus: (element-type GstH264NalUnit): a caller allocated GArray of #GstH264NalUnit where to store parsed nal headers
  * @consumed: (out): the size of consumed bytes
  *
  * Parses @data for packetized (e.g., avc/avc3) bitstream and
@@ -1767,8 +1810,8 @@ gst_h264_parser_identify_and_split_nalu_avc (GstH264NalParser * nalparser,
         nalu.data = (guint8 *) data;
         nalu.valid = TRUE;
 
-        gst_h264_parse_nalu_header (&nalu);
-        g_array_append_val (nalus, nalu);
+        if (gst_h264_parse_nalu_header (&nalu))
+          g_array_append_val (nalus, nalu);
       }
       break;
     } else if ((sc_offset == 2 && data[off + sc_offset - 1] != 0)
@@ -1787,8 +1830,8 @@ gst_h264_parser_identify_and_split_nalu_avc (GstH264NalParser * nalparser,
       nalu.data = (guint8 *) data;
       nalu.valid = TRUE;
 
-      gst_h264_parse_nalu_header (&nalu);
-      g_array_append_val (nalus, nalu);
+      if (gst_h264_parse_nalu_header (&nalu))
+        g_array_append_val (nalus, nalu);
     } else {
       /* CONDITION-C */
       /* startcode located at beginning of this chunk without actual nal data.
@@ -1882,7 +1925,7 @@ gst_h264_parser_parse_sps (GstH264NalParser * nalparser, GstH264NalUnit * nalu,
 static gboolean
 gst_h264_parse_sps_data (NalReader * nr, GstH264SPS * sps)
 {
-  gint width, height;
+  guint64 width, height;
   guint subwc[] = { 1, 2, 2, 1 };
   guint subhc[] = { 1, 2, 1, 1 };
 
@@ -1985,36 +2028,50 @@ gst_h264_parse_sps_data (NalReader * nr, GstH264SPS * sps)
   if (!sps->separate_colour_plane_flag)
     sps->chroma_array_type = sps->chroma_format_idc;
 
-  /* Calculate  width and height */
-  width = (sps->pic_width_in_mbs_minus1 + 1);
-  width *= 16;
-  height = (sps->pic_height_in_map_units_minus1 + 1);
-  height *= 16 * (2 - sps->frame_mbs_only_flag);
-  GST_LOG ("initial width=%d, height=%d", width, height);
-  if (width < 0 || height < 0) {
+  /* Calculate  width and height. The ue() values are unbounded, so
+   * compute in unsigned 64 bit arithmetic, which cannot overflow, and
+   * convert to gint only after the range checks. */
+  width = (guint64) (sps->pic_width_in_mbs_minus1 + 1) * 16;
+  height = (guint64) (sps->pic_height_in_map_units_minus1 + 1) * 16 *
+      (2 - sps->frame_mbs_only_flag);
+  GST_LOG ("initial width=%" G_GUINT64_FORMAT ", height=%" G_GUINT64_FORMAT,
+      width, height);
+  /* Reject sizes whose product does not fit a gint as well: callers
+   * multiply the two dimensions as gint values. The product cannot
+   * overflow here, as the first two comparisons short-circuit for
+   * values larger than G_MAXINT. */
+  if (width > G_MAXINT || height > G_MAXINT || width * height > G_MAXINT) {
     GST_WARNING ("invalid width/height in SPS");
     goto error;
   }
 
-  sps->width = width;
-  sps->height = height;
+  sps->width = (gint) width;
+  sps->height = (gint) height;
 
   if (sps->frame_cropping_flag) {
     const guint crop_unit_x = subwc[sps->chroma_format_idc];
     const guint crop_unit_y =
         subhc[sps->chroma_format_idc] * (2 - sps->frame_mbs_only_flag);
 
-    width -= (sps->frame_crop_left_offset + sps->frame_crop_right_offset)
-        * crop_unit_x;
-    height -= (sps->frame_crop_top_offset + sps->frame_crop_bottom_offset)
-        * crop_unit_y;
+    /* A crop larger than the frame wraps around and is rejected by
+     * the same range check. */
+    width -= ((guint64) sps->frame_crop_left_offset +
+        sps->frame_crop_right_offset) * crop_unit_x;
+    height -= ((guint64) sps->frame_crop_top_offset +
+        sps->frame_crop_bottom_offset) * crop_unit_y;
 
-    sps->crop_rect_width = width;
-    sps->crop_rect_height = height;
+    if (width == 0 || width > G_MAXINT || height == 0 || height > G_MAXINT) {
+      GST_WARNING ("invalid cropped width/height in SPS");
+      goto error;
+    }
+
+    sps->crop_rect_width = (gint) width;
+    sps->crop_rect_height = (gint) height;
     sps->crop_rect_x = sps->frame_crop_left_offset * crop_unit_x;
     sps->crop_rect_y = sps->frame_crop_top_offset * crop_unit_y;
 
-    GST_LOG ("crop_rectangle x=%u y=%u width=%u, height=%u", sps->crop_rect_x,
+    GST_LOG ("crop_rectangle x=%u y=%u width=%" G_GUINT64_FORMAT
+        ", height=%" G_GUINT64_FORMAT, sps->crop_rect_x,
         sps->crop_rect_y, width, height);
   }
 
@@ -2209,6 +2266,11 @@ gst_h264_parse_subset_sps (GstH264NalUnit * nalu, GstH264SPS * sps)
 {
   NalReader nr;
 
+  if (nalu->size < 1 || (nalu->data[nalu->offset] & 0x80)) {
+    memset (sps, 0, sizeof (*sps));
+    return GST_H264_PARSER_BROKEN_DATA;
+  }
+
   GST_DEBUG ("parsing Subset SPS");
 
   nal_reader_init (&nr, nalu->data + nalu->offset + nalu->header_bytes,
@@ -2306,10 +2368,33 @@ gst_h264_parse_pps (GstH264NalParser * nalparser, GstH264NalUnit * nalu,
     } else if (pps->slice_group_map_type == 6) {
       gint bits;
       gint i;
+      guint64 pic_size_in_map_units;
 
-      READ_UE (&nr, pps->pic_size_in_map_units_minus1);
+      /* 7.4.2.2: pic_size_in_map_units_minus1 shall be equal to
+       * PicSizeInMapUnits - 1. Bound it by the SPS picture size so a crafted
+       * PPS can not request a ~4 GiB slice_group_id allocation. Compute in
+       * 64 bits since the SPS fields are unbounded ue(v) values. */
+      pic_size_in_map_units = (guint64) (sps->pic_width_in_mbs_minus1 + 1) *
+          (guint64) (sps->pic_height_in_map_units_minus1 + 1);
+      if (pic_size_in_map_units == 0 || pic_size_in_map_units > G_MAXINT32) {
+        GST_WARNING ("invalid PicSizeInMapUnits %" G_GUINT64_FORMAT,
+            pic_size_in_map_units);
+        goto error;
+      }
+      READ_UE_MAX (&nr, pps->pic_size_in_map_units_minus1,
+          (guint32) (pic_size_in_map_units - 1));
       /* 7.4.2.2 7-23 slice_group_id */
       bits = gst_util_ceil_log2 (pps->num_slice_groups_minus1 + 1);
+
+      /* The SPS is attacker controlled as well, so also make sure the NAL
+       * actually carries enough bits for every slice_group_id entry before
+       * allocating. bits is >= 1 here since num_slice_groups_minus1 > 0. */
+      if ((guint64) (pps->pic_size_in_map_units_minus1 + 1) * bits >
+          nal_reader_get_remaining (&nr)) {
+        GST_WARNING ("not enough data for %u slice_group_id entries",
+            pps->pic_size_in_map_units_minus1 + 1);
+        goto error;
+      }
 
       pps->slice_group_id =
           g_new (guint8, pps->pic_size_in_map_units_minus1 + 1);
@@ -2708,13 +2793,24 @@ gst_h264_sei_clear (GstH264SEIMessage * sei)
  * gst_h264_parser_parse_sei:
  * @nalparser: a #GstH264NalParser
  * @nalu: The %GST_H264_NAL_SEI #GstH264NalUnit to parse
- * @messages: The GArray of #GstH264SEIMessage to fill. The caller must free it when done.
+ * @messages: (element-type GstH264SEIMessage): The GArray of #GstH264SEIMessage to fill. The caller must free it when done.
  *
  * Parses @nalu containing one or more Supplementary Enhancement Information messages,
  * and allocates and fills the @messages array.
  *
+ * The number of messages is capped at an internal limit well above any
+ * real-world stream: parsing stops with #GST_H264_PARSER_ERROR past it, and
+ * @messages holds the messages parsed so far.
+ *
  * Returns: a #GstH264ParserResult
  */
+/* The spec puts no bound on the number of SEI messages in a NAL unit, and
+ * every message stored costs sizeof (GstH264SEIMessage) of array, so an
+ * uncapped loop lets a crafted NAL unit allocate memory without bound.
+ * Real streams hold single-digit counts; the cap matches the one used by
+ * the h265 and h266 parsers. */
+#define GST_H264_MAX_SEI_MESSAGES 1024
+
 GstH264ParserResult
 gst_h264_parser_parse_sei (GstH264NalParser * nalparser, GstH264NalUnit * nalu,
     GArray ** messages)
@@ -2730,6 +2826,11 @@ gst_h264_parser_parse_sei (GstH264NalParser * nalparser, GstH264NalUnit * nalu,
   g_array_set_clear_func (*messages, (GDestroyNotify) gst_h264_sei_clear);
 
   do {
+    if ((*messages)->len == GST_H264_MAX_SEI_MESSAGES) {
+      GST_WARNING ("More than %u SEI messages in NAL unit, not parsing "
+          "the rest", GST_H264_MAX_SEI_MESSAGES);
+      return GST_H264_PARSER_ERROR;
+    }
     res = gst_h264_parser_parse_sei_message (nalparser, &nr, &sei);
     if (res == GST_H264_PARSER_OK)
       g_array_append_val (*messages, sei);
@@ -2935,6 +3036,11 @@ gst_h264_quant_matrix_4x4_get_raster_from_zigzag (guint8 out_quant[16],
  * @field_pic_flag from a slice header and @pic_struct from #GstH264PicTiming SEI
  * message.
  *
+ * **WARNING** This assumes that *all* pictures are identical ! Do not use this
+ * with content on which you are not 100% certain it's not telecine material, or
+ * other types of content which will use different picture types throughout the
+ * stream.
+ *
  * If framerate is variable or can't be determined, @fps_num will be set to 0
  * and @fps_den to 1.
  */
@@ -3024,7 +3130,9 @@ gst_h264_write_sei_user_data_unregistered (NalWriter * nw,
     GstH264UserDataUnregistered * udu)
 {
   WRITE_BYTES (nw, udu->uuid, 16);
-  WRITE_BYTES (nw, udu->data, udu->size);
+  if (udu->size > 0) {
+    WRITE_BYTES (nw, udu->data, udu->size);
+  }
 
   return TRUE;
 
@@ -3484,7 +3592,7 @@ error:
 /**
  * gst_h264_create_sei_memory:
  * @start_code_prefix_length: a length of start code prefix, must be 3 or 4
- * @messages: (transfer none): a GArray of #GstH264SEIMessage
+ * @messages: (element-type GstH264SEIMessage) (transfer none): a GArray of #GstH264SEIMessage
  *
  * Creates raw byte-stream format (a.k.a Annex B type) SEI nal unit data
  * from @messages
@@ -3508,7 +3616,7 @@ gst_h264_create_sei_memory (guint8 start_code_prefix_length, GArray * messages)
 /**
  * gst_h264_create_sei_memory_avc:
  * @nal_length_size: a size of nal length field, allowed range is [1, 4]
- * @messages: (transfer none): a GArray of #GstH264SEIMessage
+ * @messages: (element-type GstH264SEIMessage) (transfer none): a GArray of #GstH264SEIMessage
  *
  * Creates raw packetized format SEI nal unit data from @messages
  *
@@ -3912,7 +4020,7 @@ static const H264ProfileMapping h264_profiles[] = {
 
 /**
  * gst_h264_profile_from_string:
- * @string: the descriptive name for #GstH264Profile
+ * @profile: the descriptive name for #GstH264Profile
  *
  * Returns a #GstH264Profile for the @string.
  *

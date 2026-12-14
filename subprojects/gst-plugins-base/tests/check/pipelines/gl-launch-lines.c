@@ -35,7 +35,7 @@ setup_pipeline (const gchar * pipe_descr)
   return pipeline;
 }
 
-/* 
+/*
  * run_pipeline:
  * @pipe: the pipeline to run
  * @desc: the description for use in messages
@@ -216,6 +216,22 @@ GST_START_TEST (test_gloverlay)
 }
 
 GST_END_TEST
+GST_START_TEST (test_glalphacombine)
+{
+  const gchar *s;
+  GstState target_state = GST_STATE_PLAYING;
+
+  s = "glalphacombine name=c ! fakesink "
+      "gltestsrc pattern=white num-buffers=10 ! "
+      "video/x-raw(memory:GLMemory),format=RGBA,texture-target=2D ! c.sink "
+      "gltestsrc pattern=black num-buffers=10 ! "
+      "video/x-raw(memory:GLMemory),format=RGBA,texture-target=2D ! c.alpha";
+  run_pipeline (setup_pipeline (s), s,
+      GST_MESSAGE_ANY & ~(GST_MESSAGE_ERROR | GST_MESSAGE_WARNING),
+      GST_MESSAGE_UNKNOWN, target_state);
+}
+
+GST_END_TEST
 #define N_SRCS 13
 GST_START_TEST (test_gltestsrc)
 {
@@ -342,6 +358,7 @@ gl_launch_lines_suite (void)
   if (have_gloverlay) {
     tcase_add_test (tc_chain, test_gloverlay);
   }
+  tcase_add_test (tc_chain, test_glalphacombine);
   tcase_add_test (tc_chain, test_gltestsrc);
 
 #if GST_GL_HAVE_OPENGL
@@ -358,4 +375,5 @@ gl_launch_lines_suite (void)
   return s;
 }
 
-GST_CHECK_MAIN (gl_launch_lines);
+
+GST_CHECK_MAIN_WITH_PLATFORM_MAIN_LOOP (gl_launch_lines);

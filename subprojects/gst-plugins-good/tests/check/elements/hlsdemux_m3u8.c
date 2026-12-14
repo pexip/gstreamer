@@ -782,26 +782,215 @@ GST_START_TEST (test_get_stream_for_bitrate)
   master = load_master_playlist (VARIANT_PLAYLIST);
   stream =
       gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE, 0, 0,
-      NULL);
+      NULL, 0, 0, 0, 1);
 
   assert_equals_int (stream->bandwidth, 65000);
 
   stream =
       gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE,
-      G_MAXINT32, 0, NULL);
+      G_MAXINT32, 0, NULL, 0, 0, 0, 1);
   assert_equals_int (stream->bandwidth, 768000);
   stream =
       gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE, 300000, 0,
-      NULL);
+      NULL, 0, 0, 0, 1);
   assert_equals_int (stream->bandwidth, 256000);
   stream =
       gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE, 500000, 0,
-      NULL);
+      NULL, 0, 0, 0, 1);
   assert_equals_int (stream->bandwidth, 256000);
   stream =
       gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE, 255000, 0,
-      NULL);
+      NULL, 0, 0, 0, 1);
   assert_equals_int (stream->bandwidth, 128000);
+
+  gst_hls_master_playlist_unref (master);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_get_stream_for_bitrate_with_min)
+{
+  GstHLSMasterPlaylist *master;
+  GstHLSVariantStream *stream;
+  GList *failed = NULL;
+  GList *l;
+
+  master = load_master_playlist (VARIANT_PLAYLIST);
+
+  /* Variant below bitrate is under min-bitrate: lowest one above min */
+  stream =
+      gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE, 70000,
+      100000, NULL, 0, 0, 0, 1);
+  assert_equals_int (stream->bandwidth, 128000);
+
+  /* No variant reaches min-bitrate: highest one */
+  stream =
+      gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE, 1000000,
+      1000000, NULL, 0, 0, 0, 1);
+  assert_equals_int (stream->bandwidth, 768000);
+
+  /* Same, ignoring failed variants */
+  failed = g_list_append (failed, g_list_last (master->variants)->data);
+  stream =
+      gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE, 1000000,
+      1000000, failed, 0, 0, 0, 1);
+  assert_equals_int (stream->bandwidth, 256000);
+
+  /* All variants failed: nothing to return */
+  g_list_free (failed);
+  failed = NULL;
+  for (l = master->variants; l; l = l->next)
+    failed = g_list_append (failed, l->data);
+  stream =
+      gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE, 1000000,
+      1000000, failed, 0, 0, 0, 1);
+  fail_unless (stream == NULL);
+
+  g_list_free (failed);
+  gst_hls_master_playlist_unref (master);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_variant_framerate)
+{
+  static const gchar *MASTER_PLAYLIST = "#EXTM3U \n"
+      "#EXT-X-STREAM-INF:BANDWIDTH=128000,RESOLUTION=640x360,FRAME-RATE=25.000\n"
+      "low.m3u8\n"
+      "#EXT-X-STREAM-INF:BANDWIDTH=256000,RESOLUTION=1280x720,FRAME-RATE=59.940\n"
+      "mid.m3u8\n"
+      "#EXT-X-STREAM-INF:BANDWIDTH=768000,RESOLUTION=1920x1080\n" "hi.m3u8\n";
+  GstHLSMasterPlaylist *master;
+  GstHLSVariantStream *stream;
+
+  master = load_master_playlist (MASTER_PLAYLIST);
+  assert_equals_int (g_list_length (master->variants), 3);
+
+  stream = g_list_nth_data (master->variants, 0);
+  assert_equals_int (stream->framerate_n, 25);
+  assert_equals_int (stream->framerate_d, 1);
+
+  stream = g_list_nth_data (master->variants, 1);
+  fail_unless (gst_util_fraction_compare (stream->framerate_n,
+          stream->framerate_d, 5994, 100) == 0);
+
+  /* No FRAME-RATE attribute */
+  stream = g_list_nth_data (master->variants, 2);
+  assert_equals_int (stream->framerate_n, 0);
+  assert_equals_int (stream->framerate_d, 1);
+
+  gst_hls_master_playlist_unref (master);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_get_stream_for_bitrate_with_video_limits)
+{
+  static const gchar *MASTER_PLAYLIST = "#EXTM3U \n"
+      "#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=1280x720,FRAME-RATE=30.000\n"
+      "720p30.m3u8\n"
+      "#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,FRAME-RATE=60.000\n"
+      "360p60.m3u8\n"
+      "#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1920x1080,FRAME-RATE=30.000\n"
+      "1080p30.m3u8\n"
+      "#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=3840x2160,FRAME-RATE=30.000\n"
+      "2160p30.m3u8\n"
+      "#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=50000,RESOLUTION=640x360,URI=\"iframe-360.m3u8\"\n"
+      "#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=100000,RESOLUTION=1920x1080,URI=\"iframe-1080.m3u8\"\n";
+
+  static const gchar *MISSING_RESOLUTION_PLAYLIST = "#EXTM3U \n"
+      "#EXT-X-STREAM-INF:BANDWIDTH=64000\n"
+      "a.m3u8\n"
+      "#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\n" "b.m3u8\n";
+  GstHLSMasterPlaylist *master;
+  GstHLSVariantStream *stream;
+  GList *failed = NULL;
+
+  master = load_master_playlist (MASTER_PLAYLIST);
+
+  /* No limits */
+  stream = gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE,
+      10000000, 0, NULL, 0, 0, 0, 1);
+  assert_equals_int (stream->bandwidth, 3000000);
+
+  /* Height limit */
+  stream = gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE,
+      10000000, 0, NULL, 0, 1080, 0, 1);
+  assert_equals_int (stream->bandwidth, 1500000);
+
+  /* All variants are checked, not only the highest ones */
+  stream = gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE,
+      10000000, 0, NULL, 0, 720, 0, 1);
+  assert_equals_int (stream->bandwidth, 800000);
+
+  /* Framerate limit */
+  stream = gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE,
+      10000000, 0, NULL, 0, 720, 30, 1);
+  assert_equals_int (stream->bandwidth, 500000);
+  stream = gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE,
+      10000000, 0, NULL, 0, 0, 30, 1);
+  assert_equals_int (stream->bandwidth, 3000000);
+
+  /* Width limit, combined with the bitrate */
+  stream = gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE,
+      600000, 0, NULL, 1280, 0, 0, 1);
+  assert_equals_int (stream->bandwidth, 500000);
+
+  /* Failed variants are still skipped */
+  failed = g_list_append (failed, g_list_nth_data (master->variants, 1));
+  stream = gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE,
+      10000000, 0, failed, 0, 720, 0, 1);
+  assert_equals_int (stream->bandwidth, 500000);
+  g_list_free (failed);
+
+  /* Variant below bitrate is under min-bitrate: lowest one above min
+   * within the limits */
+  stream = gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE,
+      550000, 600000, NULL, 0, 720, 0, 1);
+  assert_equals_int (stream->bandwidth, 800000);
+
+  /* No variant within the limits reaches min-bitrate: highest one within
+   * the limits */
+  stream = gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE,
+      10000000, 1000000, NULL, 0, 720, 0, 1);
+  assert_equals_int (stream->bandwidth, 800000);
+
+  /* No variant within the limits: lowest variant */
+  stream = gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE,
+      10000000, 0, NULL, 0, 200, 0, 1);
+  assert_equals_int (stream->bandwidth, 500000);
+
+  /* I-frame variants */
+  stream = gst_hls_master_playlist_get_variant_for_bitrate (master, TRUE,
+      10000000, 0, NULL, 0, 720, 0, 1);
+  assert_equals_int (stream->bandwidth, 50000);
+
+  gst_hls_master_playlist_unref (master);
+
+  /* Variants without resolution are not restricted */
+  master = load_master_playlist (VARIANT_PLAYLIST);
+  stream = gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE,
+      10000000, 0, NULL, 0, 200, 0, 1);
+  assert_equals_int (stream->bandwidth, 768000);
+  gst_hls_master_playlist_unref (master);
+
+  master = load_master_playlist (MISSING_RESOLUTION_PLAYLIST);
+
+  /* The limits don't make the variant without video information selected,
+   * the lowest video variant is used */
+  stream = gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE,
+      10000000, 0, NULL, 0, 480, 0, 1);
+  assert_equals_int (stream->bandwidth, 1000000);
+
+  /* Selected based on the bitrate, as without limits */
+  stream = gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE,
+      500000, 0, NULL, 0, 480, 0, 1);
+  assert_equals_int (stream->bandwidth, 64000);
+
+  /* Selected based on min-bitrate, as without limits */
+  stream = gst_hls_master_playlist_get_variant_for_bitrate (master, FALSE,
+      500000, 800000, NULL, 0, 480, 0, 1);
+  assert_equals_int (stream->bandwidth, 1000000);
 
   gst_hls_master_playlist_unref (master);
 }
@@ -998,6 +1187,9 @@ hlsdemux_suite (void)
   tcase_add_test (tc_m3u8, test_get_duration);
   tcase_add_test (tc_m3u8, test_get_target_duration);
   tcase_add_test (tc_m3u8, test_get_stream_for_bitrate);
+  tcase_add_test (tc_m3u8, test_get_stream_for_bitrate_with_min);
+  tcase_add_test (tc_m3u8, test_get_stream_for_bitrate_with_video_limits);
+  tcase_add_test (tc_m3u8, test_variant_framerate);
   tcase_add_test (tc_m3u8, test_url_with_slash_query_param);
   tcase_add_test (tc_m3u8, test_stream_inf_tag);
   tcase_add_test (tc_m3u8, test_map_tag);

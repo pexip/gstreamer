@@ -25,6 +25,8 @@
 
 G_BEGIN_DECLS
 
+typedef gboolean (*GstVaFormatFilterFunc) (GstVideoFormat format);
+
 gboolean              gst_va_caps_from_profiles           (GstVaDisplay * display,
                                                            GArray * profiles,
                                                            VAEntrypoint entrypoint,
@@ -37,13 +39,15 @@ VASurfaceAttrib *     gst_va_get_surface_attribs          (GstVaDisplay * displa
 
 GstCaps *             gst_va_create_dma_caps              (GstVaDisplay * display,
                                                            VAEntrypoint entrypoint,
+                                                           GstPadDirection direction,
                                                            GArray * formats,
                                                            gint min_width,
                                                            gint max_width,
                                                            gint min_height,
                                                            gint max_height);
 GstCaps *             gst_va_create_raw_caps_from_config  (GstVaDisplay * display,
-                                                           VAConfigID config);
+                                                           VAConfigID config,
+                                                           GstPadDirection direction);
 GstCaps *             gst_va_create_coded_caps            (GstVaDisplay * display,
                                                            VAProfile profile,
                                                            VAEntrypoint entrypoint,
@@ -54,12 +58,13 @@ gboolean              gst_va_video_info_from_caps         (GstVideoInfo * info,
 GstCaps *             gst_va_video_info_to_dma_caps       (GstVideoInfo * info,
                                                            guint64 modifier);
 
+GstCaps *             gst_va_caps_filter_formats          (GstCaps * sinkcaps,
+                                                           GstVaFormatFilterFunc is_supported);
+
 gboolean              gst_caps_set_format_array           (GstCaps * caps,
                                                            GArray * formats);
 
-gboolean              gst_caps_is_dmabuf                  (GstCaps * caps);
 gboolean              gst_caps_is_vamemory                (GstCaps * caps);
 gboolean              gst_caps_is_raw                     (GstCaps * caps);
 
 G_END_DECLS
-

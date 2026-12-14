@@ -24,11 +24,13 @@ list(APPEND CMAKE_MODULE_PATH "${GSTREAMER_ROOT}/share/cmake")
 
 set(GSTREAMER_NDK_BUILD_PATH  "${GSTREAMER_ROOT}/share/gst-android/ndk-build/")
 include("${GSTREAMER_NDK_BUILD_PATH}/plugins.cmake")
-set(GSTREAMER_PLUGINS         ${GSTREAMER_PLUGINS_CORE} ${GSTREAMER_PLUGINS_SYS})
+set(GSTREAMER_PLUGINS coreelements audiotestsrc audioconvert audioresample autodetect opensles)
+# Uncomment this for more plugins
+#set(GSTREAMER_PLUGINS ${GSTREAMER_PLUGINS_CORE} ${GSTREAMER_PLUGINS_SYS})
 find_library(LOG_LIB log REQUIRED)
 find_package(GStreamerMobile COMPONENTS ${GSTREAMER_PLUGINS} fonts REQUIRED)
 
-add_library(tutorial-2 SHARED tutorial-2.c dummy.cpp)
+add_library(tutorial-2 SHARED tutorial-2.c)
 target_link_libraries(tutorial-2
     PUBLIC
         GStreamer::mobile
@@ -38,4 +40,5 @@ set_target_properties(tutorial-2
     PROPERTIES
         C_VISIBILITY_PRESET hidden
         CXX_VISIBILITY_PRESET hidden
+        LINKER_LANGUAGE CXX
 )

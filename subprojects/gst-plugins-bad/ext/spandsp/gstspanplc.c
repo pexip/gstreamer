@@ -36,6 +36,11 @@
 #include "gstspanplc.h"
 
 #include <gst/audio/audio.h>
+#include <spandsp/version.h>
+
+#if SPANDSP_RELEASE_DATE >= 20120902
+#include <spandsp/private/plc.h>
+#endif
 
 G_DEFINE_TYPE (GstSpanPlc, gst_span_plc, GST_TYPE_ELEMENT);
 GST_ELEMENT_REGISTER_DEFINE (spanplc, "spanplc", GST_RANK_PRIMARY,
@@ -124,6 +129,7 @@ gst_span_plc_class_init (GstSpanPlcClass * klass)
       "Filter/Effect/Audio",
       "Adds packet loss concealment to audio",
       "Youness Alaoui <youness.alaoui@collabora.co.uk>");
+  gst_element_class_mark_as_untrusted_aware (gstelement_class);
 
   gobject_class->get_property = gst_span_plc_get_property;
   gobject_class->dispose = gst_span_plc_dispose;

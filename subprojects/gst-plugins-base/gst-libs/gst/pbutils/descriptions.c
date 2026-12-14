@@ -110,6 +110,7 @@ static const FormatInfo formats[] = {
   {"video/x-ivf", "Indeo video format (IVF)", AVIS_CONTAINER, "ivf"},
 
   /* audio formats with static descriptions */
+  {"application/x-ogm-audio", "OGM audio", FLAG_AUDIO, "ogm"},
   {"audio/x-ac3", "AC-3 (ATSC A/52)", FLAG_AUDIO, "ac3"},
   {"audio/ac3", "AC-3 (ATSC A/52)", FLAG_AUDIO, "ac3"},
   {"audio/x-private-ac3", "DVD AC-3 (ATSC A/52)", FLAG_AUDIO, "ac3"},
@@ -151,6 +152,7 @@ static const FormatInfo formats[] = {
   {"audio/x-private1-lpcm", "DVD LPCM", FLAG_AUDIO, ""},
   {"audio/x-m4a", "MPEG-4 AAC", FLAG_CONTAINER, "m4a"},
   {"audio/x-mod", "Module Music Format (MOD)", FLAG_AUDIO, "mod"},
+  {"audio/x-mpeg-h", "MPEG-H 3D Audio", FLAG_AUDIO, ""},
   {"audio/x-mulaw", "Mu-Law", FLAG_AUDIO, ""},
   {"audio/x-musepack", "Musepack (MPC)", FLAG_AUDIO, "mpc"},
   {"audio/x-ffmpeg-parsed-musepack", "Musepack (MPC)", FLAG_AUDIO, "mpc"},
@@ -188,6 +190,7 @@ static const FormatInfo formats[] = {
 
 
   /* video formats with static descriptions */
+  {"application/x-ogm-video", "OGM video", FLAG_VIDEO, "ogm"},
   {"video/sp5x", "Sunplus JPEG 5.x", FLAG_VIDEO, ""},
   {"video/vivo", "Vivo", FLAG_VIDEO, ""},
   {"video/x-4xm", "4X Technologies Video", FLAG_VIDEO, ""},
@@ -257,7 +260,6 @@ static const FormatInfo formats[] = {
   {"image/ppm", "Portable PixMap (PPM)", FLAG_IMAGE, "ppm"},
   {"image/svg+xml", "Scalable Vector Graphics (SVG)", FLAG_IMAGE, "svg"},
   {"image/tiff", "TIFF", FLAG_IMAGE, "tiff"},
-  {"image/x-cmu-raster", "CMU Raster Format", FLAG_IMAGE, ""},
   {"image/x-degas", "DEGAS", FLAG_IMAGE, ""},
   {"image/x-icon", "ICO", FLAG_IMAGE, "ico"},
   {"image/x-j2c", "JPEG 2000", FLAG_VIDEO | FLAG_IMAGE, ""},
@@ -277,6 +279,7 @@ static const FormatInfo formats[] = {
 
   /* subtitle formats with static descriptions */
   {"text/x-raw", N_("Timed Text"), FLAG_SUB, ""},
+  {"application/x-ogm-text", N_("OGM text"), FLAG_SUB, "ogm"},
   {"application/x-ssa", "SubStation Alpha", FLAG_SUB, ""},
   {"application/x-ass", "Advanced SubStation Alpha", FLAG_SUB, ""},
   /* FIXME: add variant field to typefinder? */
@@ -339,6 +342,7 @@ static const FormatInfo formats[] = {
   /* metadata */
   {"application/x-onvif-metadata", "ONVIF Timed Metadata", FLAG_METADATA, ""},
   {"meta/x-klv", "KLV Metadata", FLAG_METADATA, ""},
+  {"meta/x-st-2038", "ST-2038 Ancillary Data", FLAG_METADATA, ""},
   {"meta/x-id3", N_("Timed ID3 tag Metadata"), FLAG_METADATA, ""},
 };
 

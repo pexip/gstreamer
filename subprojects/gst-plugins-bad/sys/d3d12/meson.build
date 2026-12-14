@@ -5,6 +5,7 @@ d3d12_sources = [
   'gstd3d12convert.cpp',
   'gstd3d12decoder.cpp',
   'gstd3d12decodercpbpool.cpp',
+  'gstd3d12decodersessionpool.cpp',
   'gstd3d12deinterlace.cpp',
   'gstd3d12yadif.cpp',
   'gstd3d12dpbstorage.cpp',
@@ -14,6 +15,7 @@ d3d12_sources = [
   'gstd3d12h264dec.cpp',
   'gstd3d12h264enc.cpp',
   'gstd3d12h265dec.cpp',
+  'gstd3d12h265enc.cpp',
   'gstd3d12ipc.cpp',
   'gstd3d12ipcclient.cpp',
   'gstd3d12ipcserver.cpp',
@@ -40,6 +42,8 @@ d3d12_sources = [
   'gstd3d12weaveinterlace.cpp',
   'gstd3d12interlace.cpp',
   'gstd3d12overlaycompositor.cpp',
+  'gstd3d12vp9alphadbin.cpp',
+  'gstd3d12alphacombine.cpp',
   'plugin.cpp',
 ]
 
@@ -59,6 +63,7 @@ d3d12_headers = [
   'gstd3d12ipcsink.h',
   'gstd3d12memorycopy.h',
   'gstd3d12decodercpbpool.h',
+  'gstd3d12decodersessionpool.h',
   'gstd3d12compositor.h',
   'gstd3d12window-swapchain-resource.h',
   'gstd3d12mipgen.h',
@@ -162,7 +167,7 @@ if not d3d12_wgc_option.disabled()
     #include<windows.h>
     #include<winstring.h>
     #include<roapi.h>
-    #include<windows.graphics.capture.h>,
+    #include<windows.graphics.capture.h>
     #include<windows.graphics.capture.interop.h>
     #include<windows.graphics.directx.direct3d11.h>
     #include<windows.graphics.directx.direct3d11.interop.h>
@@ -174,6 +179,14 @@ if not d3d12_wgc_option.disabled()
     ComPtr<IGraphicsCaptureSession> session;
     ComPtr<IGraphicsCaptureSession2> session2;
     ComPtr<IGraphicsCaptureSession3> session3;
+    typedef ABI::Windows::Foundation::__FITypedEventHandler_2_Windows__CGraphics__CCapture__CDirect3D11CaptureFramePool_IInspectable_t
+        IFrameArrivedHandler;
+    typedef ABI::Windows::Foundation::__FITypedEventHandler_2_Windows__CGraphics__CCapture__CGraphicsCaptureItem_IInspectable_t
+        IItemClosedHandler;
+    class WgcHandler : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
+        FtmBase, IFrameArrivedHandler, IItemClosedHandler>
+    {
+    };
     ''',
     name: 'Windows Graphics Capture support in Windows SDK')
 
@@ -253,7 +266,7 @@ gstd3d12 = library('gstd3d12',
   c_args : gst_plugins_bad_args + extra_args,
   cpp_args: gst_plugins_bad_args + extra_args,
   include_directories : [configinc],
-  dependencies : [gstbase_dep, gstvideo_dep, gstcodecs_dep, gmodule_dep,
+  dependencies : [gstbase_dep, gstvideo_dep, gstcodecs_dep, gmodule_dep, gstpbutils_dep,
                   gstdxva_dep, gstd3dshader_dep, gstd3d12_dep, d3d11_lib,
                   d2d_lib, dx_headers_dep] + extra_deps,
   install : true,

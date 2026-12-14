@@ -112,6 +112,7 @@ struct _GstV4l2CodecH264Dec
   gboolean streaming;
   gboolean interlaced;
   gboolean need_sequence;
+  gboolean need_negotiation;
   gboolean copy_frames;
   gboolean scaling_matrix_present;
 
@@ -286,6 +287,7 @@ gst_v4l2_codec_h264_dec_reset_allocation (GstV4l2CodecH264Dec * self)
     gst_v4l2_codec_allocator_detach (self->src_allocator);
     g_clear_object (&self->src_allocator);
     g_clear_object (&self->src_pool);
+    self->min_pool_size = 0;
   }
 }
 
@@ -518,7 +520,7 @@ gst_v4l2_codec_h264_dec_decide_allocation (GstVideoDecoder * decoder,
   }
 
   self->src_allocator = gst_v4l2_codec_allocator_new (self->decoder,
-      GST_PAD_SRC, self->min_pool_size + min + 4);
+      GST_PAD_SRC, self->min_pool_size + min);
   if (!self->src_allocator) {
     GST_ELEMENT_ERROR (self, RESOURCE, NO_SPACE_LEFT,
         ("Not enough memory to allocate source buffers."), (NULL));
@@ -982,12 +984,10 @@ gst_v4l2_codec_h264_dec_new_sequence (GstH264Decoder * decoder,
   gst_v4l2_codec_h264_dec_fill_sequence (self, sps);
   self->need_sequence = TRUE;
 
+  /* downstream may not be linked yet when the sequence comes from caps */
   if (negotiation_needed) {
     gst_v4l2_codec_h264_dec_streamoff (self);
-    if (!gst_video_decoder_negotiate (GST_VIDEO_DECODER (self))) {
-      GST_ERROR_OBJECT (self, "Failed to negotiate with downstream");
-      return GST_FLOW_NOT_NEGOTIATED;
-    }
+    self->need_negotiation = TRUE;
   }
 
   return GST_FLOW_OK;
@@ -1026,6 +1026,14 @@ gst_v4l2_codec_h264_dec_start_picture (GstH264Decoder * decoder,
     GstH264Picture * picture, GstH264Slice * slice, GstH264Dpb * dpb)
 {
   GstV4l2CodecH264Dec *self = GST_V4L2_CODEC_H264_DEC (decoder);
+
+  if (self->need_negotiation) {
+    if (!gst_video_decoder_negotiate (GST_VIDEO_DECODER (self))) {
+      GST_ERROR_OBJECT (self, "Failed to negotiate with downstream");
+      return GST_FLOW_NOT_NEGOTIATED;
+    }
+    self->need_negotiation = FALSE;
+  }
 
   /* FIXME base class should not call us if negotiation failed */
   if (!self->sink_allocator)
@@ -1116,6 +1124,8 @@ gst_v4l2_codec_h264_dec_output_picture (GstH264Decoder * decoder,
   GstCodecPicture *codec_picture = GST_CODEC_PICTURE (picture);
   gint ret;
 
+  g_return_val_if_fail (request, GST_FLOW_ERROR);
+
   if (codec_picture->discont_state) {
     if (!gst_video_decoder_negotiate (vdec)) {
       GST_ERROR_OBJECT (vdec, "Could not re-negotiate with updated state");
@@ -1177,7 +1187,7 @@ gst_v4l2_codec_h264_dec_reset_picture (GstV4l2CodecH264Dec * self)
   self->num_slices = 0;
 }
 
-static gboolean
+static GstFlowReturn
 gst_v4l2_codec_h264_dec_ensure_output_buffer (GstV4l2CodecH264Dec * self,
     GstVideoCodecFrame * frame)
 {
@@ -1185,7 +1195,7 @@ gst_v4l2_codec_h264_dec_ensure_output_buffer (GstV4l2CodecH264Dec * self,
   GstFlowReturn flow_ret;
 
   if (frame->output_buffer)
-    return TRUE;
+    return GST_FLOW_OK;
 
   flow_ret = gst_buffer_pool_acquire_buffer (GST_BUFFER_POOL (self->src_pool),
       &buffer, NULL);
@@ -1195,20 +1205,20 @@ gst_v4l2_codec_h264_dec_ensure_output_buffer (GstV4l2CodecH264Dec * self,
     else
       GST_ELEMENT_ERROR (self, RESOURCE, WRITE,
           ("No more picture buffer available."), (NULL));
-    return FALSE;
+    return flow_ret;
   }
 
   frame->output_buffer = buffer;
-  return TRUE;
+  return GST_FLOW_OK;
 }
 
-static gboolean
+static GstFlowReturn
 gst_v4l2_codec_h264_dec_submit_bitstream (GstV4l2CodecH264Dec * self,
     GstH264Picture * picture, guint flags)
 {
   GstV4l2Request *prev_request, *request = NULL;
   gsize bytesused;
-  gboolean ret = FALSE;
+  GstFlowReturn ret = GST_FLOW_ERROR;
   guint num_controls = 0;
 
   /* *INDENT-OFF* */
@@ -1236,13 +1246,16 @@ gst_v4l2_codec_h264_dec_submit_bitstream (GstV4l2CodecH264Dec * self,
   } else {
     GstVideoCodecFrame *frame;
     guint32 system_frame_number = GST_CODEC_PICTURE_FRAME_NUMBER (picture);
+    GstFlowReturn flow_ret;
 
     frame = gst_video_decoder_get_frame (GST_VIDEO_DECODER (self),
         system_frame_number);
-    g_return_val_if_fail (frame, FALSE);
+    g_return_val_if_fail (frame, GST_FLOW_ERROR);
 
-    if (!gst_v4l2_codec_h264_dec_ensure_output_buffer (self, frame)) {
+    flow_ret = gst_v4l2_codec_h264_dec_ensure_output_buffer (self, frame);
+    if (flow_ret != GST_FLOW_OK) {
       gst_video_codec_frame_unref (frame);
+      ret = flow_ret;
       goto done;
     }
 
@@ -1319,7 +1332,7 @@ gst_v4l2_codec_h264_dec_submit_bitstream (GstV4l2CodecH264Dec * self,
 
   gst_h264_picture_set_user_data (picture, g_steal_pointer (&request),
       (GDestroyNotify) gst_v4l2_request_unref);
-  ret = TRUE;
+  ret = GST_FLOW_OK;
 
 done:
   if (request)
@@ -1342,11 +1355,14 @@ gst_v4l2_codec_h264_dec_decode_slice (GstH264Decoder * decoder,
 
   if (is_slice_based (self)) {
     if (self->bitstream_map.size) {
+      GstFlowReturn flow_ret;
       /* In slice mode, we submit the pending slice asking the accelerator to
        * hold on the picture */
-      if (!gst_v4l2_codec_h264_dec_submit_bitstream (self, picture,
-              V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF)
-          || !gst_v4l2_codec_h264_dec_ensure_bitstream (self))
+      flow_ret = gst_v4l2_codec_h264_dec_submit_bitstream (self, picture,
+          V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF);
+      if (flow_ret != GST_FLOW_OK)
+        return flow_ret;
+      if (!gst_v4l2_codec_h264_dec_ensure_bitstream (self))
         return GST_FLOW_ERROR;
     }
 
@@ -1402,10 +1418,7 @@ gst_v4l2_codec_h264_dec_end_picture (GstH264Decoder * decoder,
   if (picture->field != GST_H264_PICTURE_FIELD_FRAME && !picture->second_field)
     flags = V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;
 
-  if (!gst_v4l2_codec_h264_dec_submit_bitstream (self, picture, flags))
-    return GST_FLOW_ERROR;
-
-  return GST_FLOW_OK;
+  return gst_v4l2_codec_h264_dec_submit_bitstream (self, picture, flags);
 }
 
 static GstFlowReturn

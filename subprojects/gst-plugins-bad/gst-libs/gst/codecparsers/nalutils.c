@@ -52,23 +52,35 @@ nal_reader_init (NalReader * nr, const guint8 * data, guint size)
   nr->first_byte = 0xff;
   nr->epb_cache = 0xff;
   nr->cache = 0xff;
+  nr->rbsp_bits = G_MAXUINT;
+  nr->rbsp_stop_bit = G_MAXUINT;
 }
 
 gboolean
 nal_reader_read (NalReader * nr, guint nbits)
 {
+  NalReader saved;
+
   if (G_UNLIKELY (nr->byte * 8 + (nbits - nr->bits_in_cache) > nr->size * 8)) {
     GST_DEBUG ("Can not read %u bits, bits in cache %u, Byte * 8 %u, size in "
         "bits %u", nbits, nr->bits_in_cache, nr->byte * 8, nr->size * 8);
     return FALSE;
   }
 
+  /* A failed refill must leave the reader exactly as it was: callers rely
+   * on bits_in_cache holding at most 7 bits between calls, and skipping
+   * emulation prevention bytes can make the refill run out of data after
+   * it has already cached whole bytes. */
+  saved = *nr;
+
   while (nr->bits_in_cache < nbits) {
     guint8 byte;
 
   next_byte:
-    if (G_UNLIKELY (nr->byte >= nr->size))
+    if (G_UNLIKELY (nr->byte >= nr->size)) {
+      *nr = saved;
       return FALSE;
+    }
 
     byte = nr->data[nr->byte++];
     nr->epb_cache = (nr->epb_cache << 8) | byte;
@@ -108,11 +120,14 @@ nal_reader_skip_long (NalReader * nr, guint nbits)
   /* Leave out enough bits in the cache once we are finished */
   const guint skip_size = 4 * sizeof (nr->cache);
   guint remaining = nbits;
+  NalReader saved = *nr;
 
   nbits %= skip_size;
   while (remaining > 0) {
-    if (!nal_reader_skip (nr, nbits))
+    if (!nal_reader_skip (nr, nbits)) {
+      *nr = saved;
       return FALSE;
+    }
     remaining -= nbits;
     nbits = skip_size;
   }
@@ -129,6 +144,86 @@ guint
 nal_reader_get_remaining (const NalReader * nr)
 {
   return (nr->size - nr->byte) * 8 + nr->bits_in_cache;
+}
+
+/* Locate the RBSP trailing bits: rbsp_bits receives the number of RBSP bits
+ * with emulation prevention bytes removed, rbsp_stop_bit the bit position of
+ * the last set bit (the rbsp_stop_one_bit), G_MAXUINT when the RBSP holds
+ * no set bit (empty or all-zero).
+ * Scanning costs a full pass over the data, so the result is cached in the
+ * reader: both values are properties of the buffer, constant for a given
+ * reader regardless of its read position. */
+static void
+nal_reader_get_rbsp_extent (NalReader * nr)
+{
+  guint bits = 0, stop_bit = G_MAXUINT, last = G_MAXUINT;
+  guint n_epb = 0, epb_at_last = 0;
+  guint32 prev2 = 0xff, prev1 = 0xff;
+
+  if (nr->rbsp_bits != G_MAXUINT)
+    return;
+
+  /* The rbsp_stop_one_bit is the last set bit of the RBSP, i.e. the lowest
+   * set bit of the last byte that is neither an emulation prevention byte
+   * nor zero. */
+  for (guint i = 0; i < nr->size; i++) {
+    const guint8 byte = nr->data[i];
+
+    /* check if the byte is a emulation_prevention_three_byte */
+    if ((byte == 3) && prev2 == 0 && prev1 == 0) {
+      n_epb++;
+      prev1 = byte;
+      continue;
+    }
+    if (byte != 0) {
+      last = i;
+      /* The EPB branch continues before this point, so n_epb counts the
+       * emulation prevention bytes before i. */
+      epb_at_last = n_epb;
+    }
+    bits += 8;
+    prev2 = prev1;
+    prev1 = byte;
+  }
+
+  if (last != G_MAXUINT) {
+    /* g_bit_nth_lsf finds the lowest set bit, i.e. the rbsp_stop_one_bit. */
+    const guint lo = g_bit_nth_lsf (nr->data[last], -1);
+
+    stop_bit = (last - epb_at_last) * 8 + (7 - lo);
+  }
+
+  nr->rbsp_bits = bits;
+  nr->rbsp_stop_bit = stop_bit;
+}
+
+/* Like nal_reader_get_remaining() but only counts the remaining RBSP payload
+ * bits, i.e. skips emulation prevention bytes and any RBSP trailing bits. */
+guint
+nal_reader_get_remaining_payload_bits (NalReader * nr)
+{
+  guint pos, rbsp_bits, stop_bit, n_skip;
+
+  nal_reader_get_rbsp_extent (nr);
+
+  /* Unescaped bit position of the reader */
+  pos = (nr->byte - nr->n_epb) * 8 - nr->bits_in_cache;
+  rbsp_bits = nr->rbsp_bits;
+  stop_bit = nr->rbsp_stop_bit;
+
+  if (pos >= rbsp_bits)
+    return 0;
+
+  /* The scan this replaces skips 8 bits at a time and counts each skip. It
+   * stops when the next bit is the rbsp_stop_one_bit, i.e. the last set bit
+   * of the RBSP -- but only if the scan's byte grid lands exactly on it,
+   * which requires both to be congruent modulo 8. Otherwise the scan reads
+   * past the trailing bits and counts everything that is left. */
+  n_skip = (rbsp_bits - pos) / 8;
+  if (stop_bit != G_MAXUINT && stop_bit >= pos && (stop_bit - pos) % 8 == 0)
+    n_skip = (stop_bit - pos) / 8;
+
+  return n_skip * 8;
 }
 
 guint
@@ -198,7 +293,7 @@ nal_reader_get_ue (NalReader * nr, guint32 * val)
   if (G_UNLIKELY (!nal_reader_get_bits_uint32 (nr, &value, i)))
     return FALSE;
 
-  *val = (1 << i) - 1 + value;
+  *val = (1U << i) - 1 + value;
 
   return TRUE;
 }
@@ -514,6 +609,32 @@ nal_writer_put_ue (NalWriter * nw, guint32 value)
     return FALSE;
 
   return TRUE;
+}
+
+/**
+ * nal_writer_is_byte_aligned:
+ * @nw: a #NalWriter
+ *
+ * Checks if the current position is byte aligned.
+ *
+ * Returns: %TRUE if the current position is byte aligned, %FALSE otherwise.
+ */
+gboolean
+nal_writer_is_byte_aligned (NalWriter * nw)
+{
+  g_return_val_if_fail (nw != NULL, FALSE);
+
+  /* Check if the bit writer is byte aligned */
+  return (GST_BIT_WRITER_BIT_SIZE (&nw->bw) % 8) == 0;
+}
+
+guint
+count_ue_bits (guint32 value)
+{
+  guint leading_zeros;
+  guint rest;
+  count_exp_golomb_bits (value, &leading_zeros, &rest);
+  return leading_zeros + rest;
 }
 
 gboolean

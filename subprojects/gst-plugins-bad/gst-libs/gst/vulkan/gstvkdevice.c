@@ -25,6 +25,10 @@
 #include "gstvkdevice.h"
 #include "gstvkphysicaldevice-private.h"
 
+#if defined(__ANDROID__)
+#include <vulkan/vulkan_android.h>
+#endif
+
 #include <string.h>
 
 /**
@@ -59,6 +63,8 @@ struct _GstVulkanDevicePrivate
 
   gboolean opened;
   GArray *queues;
+  /* one array of queues[i].queueCount weak refs per entry of queues */
+  GWeakRef **queue_refs;
   GArray *queue_family_indices;
 
   GstVulkanFenceCache *fence_cache;
@@ -242,11 +248,55 @@ can_enable_api_version (const struct extension *extension,
       NEVER_VK_VERSION, dep, gst_vulkan_physical_device_has_feature_##feat }
 #endif
 
+/* VK_KHR_sampler_ycbcr_conversion requires VK_KHR_maintenance1,
+ * VK_KHR_bind_memory2 and VK_KHR_get_memory_requirements2. They are core
+ * functionality from Vulkan 1.1 onwards, so they only need to be explicitly
+ * enabled on Vulkan 1.0 instances. */
+static gboolean
+can_enable_sampler_ycbcr_conversion (const struct extension *extension,
+    GstVulkanPhysicalDevice * phy_dev)
+{
+  if (!can_enable_api_version (extension, phy_dev))
+    return FALSE;
+
+  if (gst_vulkan_physical_device_check_api_version (phy_dev, 1, 1, 0))
+    return TRUE;
+
+  return gst_vulkan_physical_device_get_extension_info (phy_dev,
+      VK_KHR_MAINTENANCE_1_EXTENSION_NAME, NULL)
+      && gst_vulkan_physical_device_get_extension_info (phy_dev,
+      VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, NULL)
+      && gst_vulkan_physical_device_get_extension_info (phy_dev,
+      VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME, NULL);
+}
+
 static const struct extension optional_extensions[] = {
   OPTIONAL_EXTENSION_VERSION (VK_KHR_SWAPCHAIN_EXTENSION_NAME,
       VK_MAKE_VERSION (1, 0, 0), NEVER_VK_VERSION),
-  OPTIONAL_EXTENSION_VERSION (VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
-      VK_MAKE_VERSION (1, 0, 0), NEVER_VK_VERSION),
+  {VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,
+        can_enable_sampler_ycbcr_conversion, VK_MAKE_VERSION (1, 0, 0),
+      NEVER_VK_VERSION, NULL, gst_vulkan_physical_device_has_feature_none},
+  /* dependencies of VK_KHR_sampler_ycbcr_conversion, core since 1.1 */
+#if defined(VK_KHR_maintenance1)
+  OPTIONAL_EXTENSION_VERSION (VK_KHR_MAINTENANCE_1_EXTENSION_NAME,
+      VK_MAKE_VERSION (1, 0, 0), VK_MAKE_VERSION (1, 1, 0)),
+#endif
+#if defined(VK_KHR_bind_memory2)
+  OPTIONAL_EXTENSION_VERSION (VK_KHR_BIND_MEMORY_2_EXTENSION_NAME,
+      VK_MAKE_VERSION (1, 0, 0), VK_MAKE_VERSION (1, 1, 0)),
+#endif
+#if defined(VK_KHR_get_memory_requirements2)
+  OPTIONAL_EXTENSION_VERSION (VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
+      VK_MAKE_VERSION (1, 0, 0), VK_MAKE_VERSION (1, 1, 0)),
+#endif
+#if defined(VK_KHR_external_memory)
+  OPTIONAL_EXTENSION_VERSION (VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
+      VK_MAKE_VERSION (1, 0, 0), VK_MAKE_VERSION (1, 1, 0)),
+#endif
+#if defined(VK_KHR_maintenance2)
+  OPTIONAL_EXTENSION_VERSION (VK_KHR_MAINTENANCE_2_EXTENSION_NAME,
+      VK_MAKE_VERSION (1, 0, 0), VK_MAKE_VERSION (1, 1, 0)),
+#endif
 #if defined(VK_KHR_get_physical_device_properties2)
   OPTIONAL_EXTENSION_VERSION
       (VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
@@ -265,6 +315,11 @@ static const struct extension optional_extensions[] = {
 #if defined(VK_KHR_synchronization2)
   OPTIONAL_EXTENSION_VERSION (VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,
       VK_MAKE_VERSION (1, 1, 0), VK_MAKE_VERSION (1, 3, 0)),
+#endif
+#if defined(VK_ANDROID_external_memory_android_hardware_buffer)
+  OPTIONAL_EXTENSION_VERSION
+      (VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
+      VK_MAKE_VERSION (1, 0, 0), NEVER_VK_VERSION),
 #endif
 #if GST_VULKAN_HAVE_VIDEO_EXTENSIONS
 # if defined(VK_KHR_video_queue)
@@ -373,6 +428,21 @@ gst_vulkan_device_dispose (GObject * object)
   if (priv->queue_family_indices) {
     g_array_unref (priv->queue_family_indices);
     priv->queue_family_indices = NULL;
+  }
+
+  if (priv->queue_refs) {
+    guint i, j;
+
+    for (i = 0; i < priv->queues->len; i++) {
+      VkDeviceQueueCreateInfo *qi =
+          &g_array_index (priv->queues, VkDeviceQueueCreateInfo, i);
+
+      for (j = 0; j < qi->queueCount; j++)
+        g_weak_ref_clear (&priv->queue_refs[i][j]);
+      g_free (priv->queue_refs[i]);
+    }
+    g_free (priv->queue_refs);
+    priv->queue_refs = NULL;
   }
 
   if (priv->queues) {
@@ -618,10 +688,17 @@ gst_vulkan_device_open (GstVulkanDevice * device, GError ** error)
   /* avoid reference loops between us and the fence cache */
   gst_object_unref (device);
 
+  priv->queue_refs = g_new0 (GWeakRef *, priv->queues->len);
   for (i = 0; i < priv->queues->len; i++) {
     VkDeviceQueueCreateInfo *qi =
         &g_array_index (priv->queues, VkDeviceQueueCreateInfo, i);
+    guint j;
+
     g_free ((gpointer) qi->pQueuePriorities);
+
+    priv->queue_refs[i] = g_new0 (GWeakRef, qi->queueCount);
+    for (j = 0; j < qi->queueCount; j++)
+      g_weak_ref_init (&priv->queue_refs[i][j], NULL);
   }
 
   priv->opened = TRUE;
@@ -641,7 +718,9 @@ error:
  * @queue_family: a queue family to retrieve
  * @queue_i: index of the family to retrieve
  *
- * Returns: (transfer full): a new #GstVulkanQueue
+ * Returns: (transfer full): the #GstVulkanQueue for @queue_family and
+ *     @queue_i. The same object is returned to all callers for as long as one
+ *     of them holds a reference to it.
  *
  * Since: 1.18
  */
@@ -660,19 +739,26 @@ gst_vulkan_device_get_queue (GstVulkanDevice * device, guint32 queue_family,
   for (i = 0; i < priv->queues->len; i++) {
     VkDeviceQueueCreateInfo *qi =
         &g_array_index (priv->queues, VkDeviceQueueCreateInfo, i);
-    if (qi->queueFamilyIndex == queue_family && qi->queueCount >= queue_i)
+    if (qi->queueFamilyIndex == queue_family && queue_i < qi->queueCount)
       break;
   }
 
   g_return_val_if_fail (i < priv->queues->len, NULL);
 
-  ret = g_object_new (GST_TYPE_VULKAN_QUEUE, NULL);
-  gst_object_ref_sink (ret);
-  ret->device = gst_object_ref (device);
-  ret->family = queue_family;
-  ret->index = queue_i;
+  GST_OBJECT_LOCK (device);
+  ret = g_weak_ref_get (&priv->queue_refs[i][queue_i]);
+  if (!ret) {
+    ret = g_object_new (GST_TYPE_VULKAN_QUEUE, NULL);
+    gst_object_ref_sink (ret);
+    ret->device = gst_object_ref (device);
+    ret->family = queue_family;
+    ret->index = queue_i;
 
-  vkGetDeviceQueue (device->device, queue_family, queue_i, &ret->queue);
+    vkGetDeviceQueue (device->device, queue_family, queue_i, &ret->queue);
+
+    g_weak_ref_set (&priv->queue_refs[i][queue_i], ret);
+  }
+  GST_OBJECT_UNLOCK (device);
 
   return ret;
 }

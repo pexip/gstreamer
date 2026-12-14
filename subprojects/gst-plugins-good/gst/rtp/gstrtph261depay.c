@@ -64,16 +64,11 @@ GST_STATIC_PAD_TEMPLATE ("src",
     );
 
 static GstStaticPadTemplate gst_rtp_h261_depay_sink_template =
-    GST_STATIC_PAD_TEMPLATE ("sink",
+GST_STATIC_PAD_TEMPLATE ("sink",
     GST_PAD_SINK,
     GST_PAD_ALWAYS,
     GST_STATIC_CAPS ("application/x-rtp, "
         "media = (string) \"video\", "
-        "payload = (int) " GST_RTP_PAYLOAD_H261_STRING ", "
-        "clock-rate = (int) 90000, " "encoding-name = (string) \"H261\"; "
-        "application/x-rtp, "
-        "media = (string) \"video\", "
-        "payload = (int) " GST_RTP_PAYLOAD_DYNAMIC_STRING ", "
         "clock-rate = (int) 90000, " "encoding-name = (string) \"H261\"")
     );
 #define parent_class gst_rtp_h261_depay_parent_class
@@ -125,11 +120,17 @@ gst_rtp_h261_depay_process (GstRTPBaseDepayload * depayload, GstRTPBuffer * rtp)
 
   if (!depay->start) {
     /* Check for picture start code */
-    guint32 bits = GST_READ_UINT32_BE (payload) << header->sbit;
-    if (payload_len > 4 && bits >> 12 == 0x10) {
-      GST_DEBUG_OBJECT (depay, "Found picture start code");
-      depay->start = TRUE;
-    } else {
+
+    if (payload_len >= 4) {
+      guint32 bits = GST_READ_UINT32_BE (payload) << header->sbit;
+
+      if (bits >> 12 == 0x10) {
+        GST_DEBUG_OBJECT (depay, "Found picture start code");
+        depay->start = TRUE;
+      }
+    }
+
+    if (!depay->start) {
       GST_DEBUG_OBJECT (depay, "No picture start code yet, skipping payload");
       goto skip;
     }

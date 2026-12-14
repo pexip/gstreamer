@@ -3,9 +3,13 @@ video_sources = files([
   'colorbalancechannel.c',
   'convertframe.c',
   'gstvideoaffinetransformationmeta.c',
+  'gstalphadecodebin.c',
   'gstvideocodecalphameta.c',
+  'gstvideodscmeta.c',
   'gstvideoaggregator.c',
   'gstvideodecoder.c',
+  'gstvideodmabufsynchandler.c',
+  'gstvideodmabufpool.c',
   'gstvideoencoder.c',
   'gstvideofilter.c',
   'gstvideometa.c',
@@ -21,6 +25,7 @@ video_sources = files([
   'video-chroma.c',
   'video-color.c',
   'video-converter.c',
+  'video-convertscale-helper.c',
   'video-dither.c',
   'video-event.c',
   'video-format.c',
@@ -37,15 +42,20 @@ video_sources = files([
   'videodirection.c',
   'videoorientation.c',
   'videooverlay.c',
+  'gsth274.c',
 ])
 
 video_headers = files([
   'colorbalance.h',
   'colorbalancechannel.h',
+  'gstalphadecodebin.h',
   'gstvideoaffinetransformationmeta.h',
   'gstvideocodecalphameta.h',
+  'gstvideodscmeta.h',
   'gstvideoaggregator.h',
   'gstvideodecoder.h',
+  'gstvideodmabufsynchandler.h',
+  'gstvideodmabufpool.h',
   'gstvideoencoder.h',
   'gstvideofilter.h',
   'gstvideometa.h',
@@ -61,6 +71,7 @@ video_headers = files([
   'video-chroma.h',
   'video-color.h',
   'video-converter.h',
+  'video-convertscale-helper.h',
   'video-dither.h',
   'video-hdr.h',
   'video-info.h',
@@ -77,6 +88,7 @@ video_headers = files([
   'video-overlay-composition.h',
   'video-multiview.h',
   'video-sei.h',
+  'gsth274.h',
 ])
 install_headers(video_headers, subdir : 'gstreamer-1.0/gst/video/')
 
@@ -108,6 +120,7 @@ video_mkenum_headers = [
   'gstvideoutils.h',
   'gstvideoencoder.h',
   'gstvideodecoder.h',
+  'gstalphadecodebin.h',
   'colorbalance.h',
   'navigation.h',
 ]
@@ -124,9 +137,8 @@ gstvideo_h = video_enums[1]
 video_gen_sources = [gstvideo_h]
 
 orcsrc = 'video-orc'
-gstvideo_deps = [gst_base_dep, libm]
+gstvideo_deps = [allocators_dep, gst_base_dep, orc_dep, libm]
 if have_orcc
-  gstvideo_deps += [orc_dep]
   orc_h = custom_target(orcsrc + '.h',
     input : orcsrc + '.orc',
     output : orcsrc + '.h',
@@ -144,6 +156,9 @@ else
     output : orcsrc + '.c',
     copy : true)
 endif
+
+# Bundled copy of drm_fourcc.h, usable without libdrm
+drm_fourcc_inc = include_directories('.')
 
 gstvideo = library('gstvideo-@0@'.format(api_version),
   video_sources, gstvideo_h, gstvideo_c, orc_c, orc_h,

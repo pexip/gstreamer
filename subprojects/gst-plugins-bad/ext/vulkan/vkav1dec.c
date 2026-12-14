@@ -18,6 +18,22 @@
  * Boston, MA 02110-1301, USA.
  */
 
+/**
+ * SECTION:element-vulkanav1dec
+ * @title: vulkanav1dec
+ * @short_description: A Vulkan based AV1 video decoder
+ *
+ * vulkanav1dec decodes AV1 bitstreams into raw video surfaces using
+ * Vulkan video extensions.
+ *
+ * ## Example launch line
+ * ```
+ * gst-launch-1.0 filesrc location=video.webm ! matroskademux ! av1parse ! vulkanav1dec ! vulkandownload ! videoconvert ! autovideosink
+ * ```
+ *
+ * Since: 1.28
+ */
+
 #include "vkav1dec.h"
 
 #include <gst/video/video.h>
@@ -45,7 +61,7 @@ struct _GstVulkanAV1Decoder
 
   GstVulkanInstance *instance;
   GstVulkanDevice *device;
-  GstVulkanQueue *graphic_queue, *decode_queue;
+  GstVulkanQueue *decode_queue;
 
   GstVulkanDecoder *decoder;
 
@@ -140,14 +156,19 @@ gst_vulkan_av1_decoder_set_context (GstElement * element, GstContext * context)
 }
 
 static gboolean
-_query_context (GstVulkanAV1Decoder * self, GstQuery * query)
+_query_context (GstVulkanAV1Decoder * self, GstQuery * query,
+    GstPadDirection continue_direction)
 {
+  if (gst_vulkan_requested_extensions_handle_context_query (GST_ELEMENT
+          (self), query, continue_direction, self->instance))
+    return TRUE;
+
   if (gst_vulkan_handle_context_query (GST_ELEMENT (self), query, NULL,
           self->instance, self->device))
     return TRUE;
 
   if (gst_vulkan_queue_handle_context_query (GST_ELEMENT (self), query,
-          self->graphic_queue))
+          self->decode_queue))
     return TRUE;
 
   return FALSE;
@@ -156,35 +177,32 @@ _query_context (GstVulkanAV1Decoder * self, GstQuery * query)
 static gboolean
 gst_vulkan_av1_decoder_src_query (GstVideoDecoder * decoder, GstQuery * query)
 {
-  gboolean ret = FALSE;
-
   switch (GST_QUERY_TYPE (query)) {
     case GST_QUERY_CONTEXT:
-      ret = _query_context (GST_VULKAN_AV1_DECODER (decoder), query);
+      if (_query_context (GST_VULKAN_AV1_DECODER (decoder), query,
+              GST_PAD_SINK))
+        return TRUE;
       break;
     default:
-      ret = GST_VIDEO_DECODER_CLASS (parent_class)->src_query (decoder, query);
       break;
   }
 
-  return ret;
+  return GST_VIDEO_DECODER_CLASS (parent_class)->src_query (decoder, query);
 }
 
 static gboolean
 gst_vulkan_av1_decoder_sink_query (GstVideoDecoder * decoder, GstQuery * query)
 {
-  gboolean ret = FALSE;
-
   switch (GST_QUERY_TYPE (query)) {
     case GST_QUERY_CONTEXT:
-      ret = _query_context (GST_VULKAN_AV1_DECODER (decoder), query);
+      if (_query_context (GST_VULKAN_AV1_DECODER (decoder), query, GST_PAD_SRC))
+        return TRUE;
       break;
     default:
-      ret = GST_VIDEO_DECODER_CLASS (parent_class)->sink_query (decoder, query);
       break;
   }
 
-  return ret;
+  return GST_VIDEO_DECODER_CLASS (parent_class)->sink_query (decoder, query);
 }
 
 static gboolean
@@ -196,11 +214,6 @@ _find_queues (GstVulkanDevice * device, GstVulkanQueue * queue, gpointer data)
   guint32 codec =
       device->physical_device->queue_family_ops[queue->family].video;
 
-  if (!self->graphic_queue
-      && ((flags & VK_QUEUE_GRAPHICS_BIT) == VK_QUEUE_GRAPHICS_BIT)) {
-    self->graphic_queue = gst_object_ref (queue);
-  }
-
   if (!self->decode_queue
       && ((codec & VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR)
           == VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR)
@@ -209,7 +222,7 @@ _find_queues (GstVulkanDevice * device, GstVulkanQueue * queue, gpointer data)
     self->decode_queue = gst_object_ref (queue);
   }
 
-  return !(self->decode_queue && self->graphic_queue);
+  return !self->decode_queue;
 }
 
 static gboolean
@@ -227,11 +240,6 @@ gst_vulkan_av1_decoder_open (GstVideoDecoder * decoder)
   if (!gst_vulkan_ensure_element_device (GST_ELEMENT (decoder), self->instance,
           &self->device, 0)) {
     return FALSE;
-  }
-
-  if (!gst_vulkan_queue_run_context_query (GST_ELEMENT (self),
-          &self->graphic_queue)) {
-    GST_DEBUG_OBJECT (self, "No graphic queue retrieved from peer elements");
   }
 
   gst_vulkan_device_foreach_queue (self->device, _find_queues, self);
@@ -260,7 +268,6 @@ gst_vulkan_av1_decoder_close (GstVideoDecoder * decoder)
 
   gst_clear_object (&self->decoder);
   gst_clear_object (&self->decode_queue);
-  gst_clear_object (&self->graphic_queue);
   gst_clear_object (&self->device);
   gst_clear_object (&self->instance);
 
@@ -275,8 +282,7 @@ gst_vulkan_av1_decoder_stop (GstVideoDecoder * decoder)
   if (self->decoder)
     gst_vulkan_decoder_stop (self->decoder);
 
-  if (self->output_state)
-    gst_video_codec_state_unref (self->output_state);
+  g_clear_pointer (&self->output_state, gst_video_codec_state_unref);
 
   return GST_VIDEO_DECODER_CLASS (parent_class)->stop (decoder);
 }
@@ -290,8 +296,11 @@ gst_vulkan_av1_decoder_negotiate (GstVideoDecoder * decoder)
   GstVideoFormat format;
 
   /* Ignore downstream renegotiation request. */
-  if (!self->need_negotiation)
-    return TRUE;
+  if (!self->need_negotiation) {
+    GST_DEBUG_OBJECT (decoder,
+        "Input state hasn't changed, no need to reconfigure downstream caps");
+    goto bail;
+  }
 
   if (!gst_vulkan_decoder_out_format (self->decoder, &format_prop))
     return FALSE;
@@ -314,6 +323,7 @@ gst_vulkan_av1_decoder_negotiate (GstVideoDecoder * decoder)
   GST_INFO_OBJECT (self, "Negotiated caps %" GST_PTR_FORMAT,
       self->output_state->caps);
 
+bail:
   return GST_VIDEO_DECODER_CLASS (parent_class)->negotiate (decoder);
 }
 
@@ -329,6 +339,12 @@ gst_vulkan_av1_decoder_decide_allocation (GstVideoDecoder * decoder,
   gboolean update_pool;
   VkImageUsageFlags usage;
   GstVulkanVideoCapabilities vk_caps;
+
+  if (self->dpb_size == 0) {
+    return
+        GST_VIDEO_DECODER_CLASS (parent_class)->decide_allocation (decoder,
+        query);
+  }
 
   gst_query_parse_allocation (query, &caps, NULL);
   if (!caps)
@@ -354,8 +370,7 @@ gst_vulkan_av1_decoder_decide_allocation (GstVideoDecoder * decoder,
     pool = gst_vulkan_image_buffer_pool_new (self->device);
   }
 
-  usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
-      | VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR;
+  usage = gst_vulkan_decoder_output_usage (pool);
 
   if (!self->decoder->dedicated_dpb) {
     min = MAX (min, MIN (self->dpb_size, vk_caps.caps.maxDpbSlots));
@@ -374,7 +389,7 @@ gst_vulkan_av1_decoder_decide_allocation (GstVideoDecoder * decoder,
 
   gst_vulkan_image_buffer_pool_config_set_allocation_params (config, usage,
       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR,
-      VK_ACCESS_TRANSFER_WRITE_BIT);
+      VK_ACCESS_NONE);
   gst_vulkan_image_buffer_pool_config_set_decode_caps (config, profile_caps);
 
   gst_caps_unref (profile_caps);
@@ -387,7 +402,7 @@ gst_vulkan_av1_decoder_decide_allocation (GstVideoDecoder * decoder,
   else
     gst_query_add_allocation_pool (query, pool, size, min, max);
 
-  gst_object_unref (pool);
+  gst_clear_object (&pool);
 
   dpb_caps = gst_caps_copy (caps);
   gst_caps_set_simple (dpb_caps, "width", G_TYPE_INT,
@@ -796,11 +811,6 @@ _fill_ref_slot (GstVulkanAV1Decoder * self, GstAV1Picture * picture,
   guint8 ref_frame_sign_bias = 0;
   guint8 i;
 
-  for (i = 0; i < STD_VIDEO_AV1_NUM_REF_FRAMES; i++) {
-    ref_frame_sign_bias |= (fh->ref_frame_sign_bias[i] <= 0) << i;
-    stdav1_ref->SavedOrderHints[i] = fh->order_hints[i];
-  }
-
   /* *INDENT-OFF* */
   *stdav1_ref = (StdVideoDecodeAV1ReferenceInfo) {
     .flags = (StdVideoDecodeAV1ReferenceInfoFlags) {
@@ -808,9 +818,14 @@ _fill_ref_slot (GstVulkanAV1Decoder * self, GstAV1Picture * picture,
       .segmentation_enabled = fh->segmentation_params.segmentation_enabled,
     },
     .frame_type = (StdVideoAV1FrameType)fh->frame_type,
-    .RefFrameSignBias = ref_frame_sign_bias,
     .OrderHint = fh->order_hint,
   };
+
+  for (i = 0; i < STD_VIDEO_AV1_NUM_REF_FRAMES; i++) {
+    ref_frame_sign_bias |= (fh->ref_frame_sign_bias[i] <= 0) << i;
+    stdav1_ref->SavedOrderHints[i] = fh->order_hints[i];
+  }
+  stdav1_ref->RefFrameSignBias = ref_frame_sign_bias;
 
   *vkav1_slot = (VkVideoDecodeAV1DpbSlotInfoKHR) {
     .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_DPB_SLOT_INFO_KHR,
@@ -1420,6 +1435,8 @@ gst_vulkan_av1_decoder_class_init (gpointer klass, gpointer class_data)
 
   g_free (long_name);
   g_free (cdata->description);
+  gst_clear_caps (&cdata->codec);
+  gst_clear_caps (&cdata->raw);
   g_free (cdata);
 }
 
@@ -1470,7 +1487,7 @@ gst_vulkan_av1_decoder_register (GstPlugin * plugin, GstVulkanDevice * device,
   type =
       g_type_register_static (GST_TYPE_AV1_DECODER, type_name, &type_info, 0);
 
-  ret = gst_element_register (plugin, feature_name, rank, type);
+  ret = gst_vulkan_register_feature (plugin, device, type, feature_name, rank);
 
   g_free (type_name);
   g_free (feature_name);

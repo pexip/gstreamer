@@ -45,6 +45,14 @@
 GST_DEBUG_CATEGORY_STATIC (rtpj2kdepay_debug);
 #define GST_CAT_DEFAULT (rtpj2kdepay_debug)
 
+/* Value of last_mh_id when there is no current main header id yet and any
+ * mh_id is accepted. It is not a valid index into the MH array. */
+#define NO_MH_ID ((guint) -1)
+
+/* Value of last_tile when no tile has been synced on yet. Tile numbers are
+ * 16 bits wide, so it can never collide with a real tile. */
+#define NO_TILE ((guint) -1)
+
 static GstStaticPadTemplate gst_rtp_j2k_depay_src_template =
 GST_STATIC_PAD_TEMPLATE ("src",
     GST_PAD_SRC,
@@ -66,6 +74,12 @@ static GstStaticPadTemplate gst_rtp_j2k_depay_sink_template =
         "colorspace = (string) { sRGB, sYUV, GRAY }, "
         "encoding-name = (string) \"JPEG2000\";")
     );
+
+/* Robustness bound, mirroring rtph264depay and rtph265depay. RFC 5371
+ * fragment offsets are 24 bits wide, and a payload unit cannot grow past
+ * 16 MiB, but tiles assemble payload units and frames assemble tiles;
+ * both loops need a bound of their own. */
+#define DEFAULT_MAX_FRAGMENTATION_UNIT_SIZE (32 * 1024 * 1024)
 
 enum
 {
@@ -138,6 +152,9 @@ gst_rtp_j2k_depay_init (GstRtpJ2KDepay * rtpj2kdepay)
   rtpj2kdepay->pu_adapter = gst_adapter_new ();
   rtpj2kdepay->t_adapter = gst_adapter_new ();
   rtpj2kdepay->f_adapter = gst_adapter_new ();
+  /* -1 accepts the first main header and the first tile of a frame */
+  rtpj2kdepay->last_mh_id = -1;
+  rtpj2kdepay->last_tile = -1;
 }
 
 static void
@@ -169,6 +186,8 @@ gst_rtp_j2k_depay_reset (GstRtpJ2KDepay * rtpj2kdepay)
   gst_adapter_clear (rtpj2kdepay->t_adapter);
   gst_adapter_clear (rtpj2kdepay->f_adapter);
   rtpj2kdepay->next_frag = 0;
+  rtpj2kdepay->last_mh_id = -1;
+  rtpj2kdepay->last_tile = -1;
 }
 
 static void
@@ -276,6 +295,22 @@ gst_rtp_j2k_depay_flush_pu (GstRTPBaseDepayload * depayload)
       gst_adapter_push (rtpj2kdepay->t_adapter, buf);
     }
     g_list_free (packets);
+
+    /* a tile that never ends assembles payload unit after payload unit */
+    if (gst_adapter_available (rtpj2kdepay->t_adapter) >
+        DEFAULT_MAX_FRAGMENTATION_UNIT_SIZE) {
+      GST_WARNING_OBJECT (rtpj2kdepay, "Too big (> %u bytes) tile, dropping.",
+          DEFAULT_MAX_FRAGMENTATION_UNIT_SIZE);
+      rtpj2kdepay->last_tile = -1;
+      gst_rtp_base_depayload_flush (depayload, FALSE);
+      gst_rtp_base_depayload_dropped (depayload);
+      gst_adapter_clear (rtpj2kdepay->t_adapter);
+    }
+  } else if (mh_id == NO_MH_ID) {
+    /* the frame was flushed since we saw the start of the header, we don't
+     * know which main header this is anymore, drop it */
+    GST_DEBUG_OBJECT (rtpj2kdepay, "no main header id, dropping header");
+    gst_adapter_clear (rtpj2kdepay->pu_adapter);
   } else {
     /* we have a header */
     GST_DEBUG_OBJECT (rtpj2kdepay, "keeping header %u", mh_id);
@@ -298,7 +333,7 @@ gst_rtp_j2k_depay_flush_tile (GstRTPBaseDepayload * depayload)
   GstRtpJ2KDepay *rtpj2kdepay;
   guint avail, mh_id;
   GList *packets, *walk;
-  guint8 end[2];
+  guint8 end[2] = { 0, 0 };
   GstFlowReturn ret = GST_FLOW_OK;
   GstMapInfo map;
   GstBuffer *buf;
@@ -321,7 +356,7 @@ gst_rtp_j2k_depay_flush_tile (GstRTPBaseDepayload * depayload)
     GstBuffer *mheader;
 
     /* we need a header now */
-    if ((mheader = rtpj2kdepay->MH[mh_id]) == NULL)
+    if (mh_id == NO_MH_ID || (mheader = rtpj2kdepay->MH[mh_id]) == NULL)
       goto waiting_header;
 
     /* push header in the adapter */
@@ -329,8 +364,11 @@ gst_rtp_j2k_depay_flush_tile (GstRTPBaseDepayload * depayload)
     gst_adapter_push (rtpj2kdepay->f_adapter, gst_buffer_ref (mheader));
   }
 
-  /* check for last bytes */
-  gst_adapter_copy (rtpj2kdepay->t_adapter, end, avail - 2, 2);
+  /* check the last two bytes of the tile for an EOC marker. A tile
+   * shorter than 2 bytes can not contain one, so skip the copy,
+   * keep end zero-initialized and have that mean "no EOC". */
+  if (avail >= 2)
+    gst_adapter_copy (rtpj2kdepay->t_adapter, end, avail - 2, 2);
 
   /* now append the tile packets to the frame */
   packets = gst_adapter_take_list (rtpj2kdepay->t_adapter, avail);
@@ -373,8 +411,23 @@ gst_rtp_j2k_depay_flush_tile (GstRTPBaseDepayload * depayload)
   }
   g_list_free (packets);
 
+  /* a frame that never ends assembles tile after tile; the cap on the tile
+   * keeps one tile bounded, so the check here bounds the frame */
+  if (gst_adapter_available (rtpj2kdepay->f_adapter) >
+      DEFAULT_MAX_FRAGMENTATION_UNIT_SIZE) {
+    GST_WARNING_OBJECT (rtpj2kdepay, "Too big (> %u bytes) frame, dropping.",
+        DEFAULT_MAX_FRAGMENTATION_UNIT_SIZE);
+    rtpj2kdepay->last_tile = -1;
+    /* the frame is gone, so any main header id is acceptable again;
+     * flush_frame resets it only when it has data to */
+    rtpj2kdepay->last_mh_id = -1;
+    gst_rtp_base_depayload_flush (depayload, FALSE);
+    gst_rtp_base_depayload_dropped (depayload);
+    gst_adapter_clear (rtpj2kdepay->f_adapter);
+  }
+
 done:
-  rtpj2kdepay->last_tile = -1;
+  rtpj2kdepay->last_tile = NO_TILE;
 
   return ret;
 
@@ -383,7 +436,7 @@ waiting_header:
   {
     GST_DEBUG_OBJECT (rtpj2kdepay, "waiting for header %u", mh_id);
     gst_adapter_clear (rtpj2kdepay->t_adapter);
-    rtpj2kdepay->last_tile = -1;
+    rtpj2kdepay->last_tile = NO_TILE;
     return ret;
   }
 invalid_tile:
@@ -391,7 +444,7 @@ invalid_tile:
     GST_ELEMENT_WARNING (rtpj2kdepay, STREAM, DECODE, ("Invalid tile"), (NULL));
     gst_buffer_unmap (buf, &map);
     gst_adapter_clear (rtpj2kdepay->t_adapter);
-    rtpj2kdepay->last_tile = -1;
+    rtpj2kdepay->last_tile = NO_TILE;
     return ret;
   }
 }
@@ -447,7 +500,7 @@ gst_rtp_j2k_depay_flush_frame (GstRTPBaseDepayload * depayload)
   }
 
   /* we accept any mh_id now */
-  rtpj2kdepay->last_mh_id = -1;
+  rtpj2kdepay->last_mh_id = NO_MH_ID;
 
   /* reset state */
   rtpj2kdepay->next_frag = 0;
@@ -499,7 +552,7 @@ gst_rtp_j2k_depay_process (GstRTPBaseDepayload * depayload, GstRTPBuffer * rtp)
   MHF = (payload[0] & 0x30) >> 4;
   mh_id = (payload[0] & 0xe) >> 1;
 
-  if (rtpj2kdepay->last_mh_id == -1)
+  if (rtpj2kdepay->last_mh_id == NO_MH_ID)
     rtpj2kdepay->last_mh_id = mh_id;
   else if (rtpj2kdepay->last_mh_id != mh_id)
     goto wrong_mh_id;
@@ -550,10 +603,10 @@ gst_rtp_j2k_depay_process (GstRTPBaseDepayload * depayload, GstRTPBuffer * rtp)
         if (rtpj2kdepay->last_tile != tile) {
           /* wrong tile, we lose sync and we need a new SOT or SOC to regain
            * sync. First flush out the previous tile if we have one. */
-          if (rtpj2kdepay->last_tile != -1)
+          if (rtpj2kdepay->last_tile != NO_TILE)
             gst_rtp_j2k_depay_flush_tile (depayload);
           /* now we have no more valid tile and no sync */
-          rtpj2kdepay->last_tile = -1;
+          rtpj2kdepay->last_tile = NO_TILE;
           rtpj2kdepay->have_sync = FALSE;
         } else {
           rtpj2kdepay->have_sync = TRUE;

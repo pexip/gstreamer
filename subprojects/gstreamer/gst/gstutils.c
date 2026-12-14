@@ -2202,6 +2202,9 @@ gst_element_link_pads_filtered (GstElement * src, const gchar * srcpadname,
       GST_CAT_ERROR (GST_CAT_ELEMENT_PADS, "Could not make a capsfilter");
       return FALSE;
     }
+    /* The bin could be in the middle of a state change, which would race
+     * against our own change to NULL in the failed case. */
+    gst_element_set_locked_state (capsfilter, TRUE);
 
     parent = gst_object_get_parent (GST_OBJECT (src));
     g_return_val_if_fail (GST_IS_BIN (parent), FALSE);
@@ -2226,6 +2229,8 @@ gst_element_link_pads_filtered (GstElement * src, const gchar * srcpadname,
     lr1 = gst_element_link_pads (src, srcpadname, capsfilter, "sink");
     lr2 = gst_element_link_pads (capsfilter, "src", dest, destpadname);
     if (lr1 && lr2) {
+      gst_element_set_locked_state (capsfilter, FALSE);
+      gst_element_sync_state_with_parent (capsfilter);
       return TRUE;
     } else {
       if (!lr1) {
@@ -3440,6 +3445,56 @@ gst_bin_sync_children_states (GstBin * bin)
   return success;
 }
 
+#ifndef GST_DISABLE_PARSE
+static GstPad *bin_find_unlinked_pad_to_ghost (GstBin * bin,
+    GstPadDirection direction);
+
+static gboolean
+find_unlinked_pad_to_ghost_fold (const GValue * item, GValue * ret,
+    gpointer user_data)
+{
+  GstElement *element = g_value_get_object (item);
+  GstPadDirection direction = GPOINTER_TO_INT (user_data);
+  GstPad *pad;
+
+  pad = element_find_unlinked_pad (element, direction);
+  /* The children of such bins are not in the datapath */
+  if (!pad && GST_IS_BIN (element) &&
+      !GST_OBJECT_FLAG_IS_SET (element, GST_BIN_FLAG_NO_AUTO_GHOSTPADS))
+    pad = bin_find_unlinked_pad_to_ghost (GST_BIN_CAST (element), direction);
+
+  if (!pad)
+    return TRUE;
+
+  g_value_take_object (ret, pad);
+  return FALSE;
+}
+
+/* Like gst_bin_find_unlinked_pad() but does not look inside bins with
+ * GST_BIN_FLAG_NO_AUTO_GHOSTPADS set */
+static GstPad *
+bin_find_unlinked_pad_to_ghost (GstBin * bin, GstPadDirection direction)
+{
+  GstIterator *iter;
+  GValue ret = G_VALUE_INIT;
+  GstPad *pad;
+
+  g_value_init (&ret, GST_TYPE_PAD);
+  iter = gst_bin_iterate_elements (bin);
+  while (gst_iterator_fold (iter, find_unlinked_pad_to_ghost_fold, &ret,
+          GINT_TO_POINTER (direction)) == GST_ITERATOR_RESYNC) {
+    g_value_reset (&ret);
+    gst_iterator_resync (iter);
+  }
+  gst_iterator_free (iter);
+
+  pad = g_value_dup_object (&ret);
+  g_value_unset (&ret);
+
+  return pad;
+}
+#endif
+
 /**
  * gst_parse_bin_from_description:
  * @bin_description: command line describing the bin
@@ -3456,6 +3511,10 @@ gst_bin_sync_children_states (GstBin * bin)
  * multiple unlinked source pads or multiple unlinked sink pads
  * and want them all ghosted, you will have to create the ghost pads
  * yourself).
+ *
+ * A bin inside @bin_description that has #GST_BIN_FLAG_NO_AUTO_GHOSTPADS
+ * set is linked through its own pads, and the pads of its children are
+ * never ghosted on the returned bin.
  *
  * Returns: (transfer floating) (type Gst.Bin): a
  *   newly-created bin, or %NULL if an error occurred.
@@ -3487,6 +3546,10 @@ gst_parse_bin_from_description (const gchar * bin_description,
  * multiple unlinked source pads or multiple unlinked sink pads
  * and want them all ghosted, you will have to create the ghost pads
  * yourself).
+ *
+ * A bin inside @bin_description that has #GST_BIN_FLAG_NO_AUTO_GHOSTPADS
+ * set is linked through its own pads, and the pads of its children are
+ * never ghosted on the returned bin.
  *
  * Returns: (transfer floating) (type Gst.Element): a newly-created
  *   element, which is guaranteed to be a bin unless
@@ -3532,11 +3595,11 @@ gst_parse_bin_from_description_full (const gchar * bin_description,
 
   /* find pads and ghost them if necessary */
   if (ghost_unlinked_pads) {
-    if ((pad = gst_bin_find_unlinked_pad (bin, GST_PAD_SRC))) {
+    if ((pad = bin_find_unlinked_pad_to_ghost (bin, GST_PAD_SRC))) {
       gst_element_add_pad (GST_ELEMENT (bin), gst_ghost_pad_new ("src", pad));
       gst_object_unref (pad);
     }
-    if ((pad = gst_bin_find_unlinked_pad (bin, GST_PAD_SINK))) {
+    if ((pad = bin_find_unlinked_pad_to_ghost (bin, GST_PAD_SINK))) {
       gst_element_add_pad (GST_ELEMENT (bin), gst_ghost_pad_new ("sink", pad));
       gst_object_unref (pad);
     }
@@ -4685,7 +4748,7 @@ gst_util_floor_log2 (guint32 v)
 /**
  * gst_calculate_linear_regression: (skip)
  * @xy: (array): Pairs of (x,y) values
- * @temp: Temporary scratch space used by the function
+ * @temp: (array) (nullable): Temporary scratch space used by the function
  * @n: number of (x,y) pairs
  * @m_num: (out): numerator of calculated slope
  * @m_denom: (out): denominator of calculated slope
@@ -5044,12 +5107,17 @@ gst_call_async_func (gpointer data, gpointer user_data)
   GstCallAsyncData *async_data = data;
 
   if (async_data->object) {
+    /* gst_element_call_async() or gst_object_call_async() */
     GstObjectCallAsyncFunc func = (GstObjectCallAsyncFunc) async_data->func;
     (*func) (async_data->object, async_data->user_data);
   } else {
+    /* gst_call_async() */
     async_data->func (async_data->user_data);
   }
 
+  /* gst_element_call_async() (deprecated) had a separate destroy callback
+   * for user_data, while newer APIs (gst_object_call_async() and
+   * gst_call_async()) do not */
   if (async_data->notify)
     async_data->notify (async_data->user_data);
   gst_clear_object (&async_data->object);
