@@ -90,7 +90,6 @@ option('aja', type : 'feature', value : 'auto', description : 'AJA audio/video s
 option('aom', type : 'feature', value : 'auto', description : 'AOM AV1 video codec plugin')
 option('avtp', type : 'feature', value : 'auto', description : 'Audio/Video Transport Protocol (AVTP) plugin')
 option('amfcodec', type : 'feature', value : 'auto', description : 'AMD AMF codec plugin')
-option('analyticsoverlay', type: 'feature', value : 'auto')
 option('androidmedia', type : 'feature', value : 'auto', description : 'Video capture and codec plugins for Android')
 option('applemedia', type : 'feature', value : 'auto', description : 'Video capture and codec access plugins for macOS and iOS')
 option('asio', type : 'feature', value : 'auto', description : 'Steinberg Audio Streaming Input Output (ASIO) plugin')
@@ -107,8 +106,9 @@ option('d3dvideosink', type : 'feature', value : 'auto', description : 'Direct3D
 option('d3d11', type : 'feature', value : 'auto', description : 'Direct3D11 plugin')
 option('d3d12', type : 'feature', value : 'auto', description : 'Direct3D12 plugin')
 option('dash', type : 'feature', value : 'auto', description : 'DASH demuxer plugin')
-option('dc1394', type : 'feature', value : 'auto', description : 'libdc1394 IIDC camera source plugin')
+option('dc1394', type : 'feature', value : 'disabled', description : 'libdc1394 IIDC camera source plugin')
 option('decklink', type : 'feature', value : 'auto', description : 'DeckLink audio/video source/sink plugin')
+option('decklink2', type : 'feature', value : 'auto', description : 'DeckLink combined audio/video source/sink plugin')
 option('directfb', type : 'feature', value : 'auto', description : 'DirectFB video sink plugin')
 option('directsound', type : 'feature', value : 'auto', description : 'Directsound audio source plugin')
 option('directshow', type : 'feature', value : 'auto', description : 'Directshow audio/video plugins')
@@ -144,6 +144,7 @@ option('microdns', type : 'feature', value : 'auto', description : 'libmicrodns-
 option('modplug', type : 'feature', value : 'auto', description : 'ModPlug audio decoder plugin')
 option('mpeg2enc', type : 'feature', value : 'auto', description : 'mpeg2enc video encoder plugin (GPL - only built if gpl option is also enabled!)')
 option('mpeghdec', type : 'feature', value : 'auto', description : 'MPEG-H audio decoder plugin')
+option('mpeghuimanager', type : 'feature', value : 'auto', description : 'MPEG-H audio UI manager plugin')
 option('mplex', type : 'feature', value : 'auto', description : 'mplex audio/video multiplexer plugin (GPL - only built if gpl option is also enabled!)')
 option('msdk', type : 'feature', value : 'auto', description : 'Intel Media SDK video encoder/decoder plugin')
 option('musepack', type : 'feature', value : 'auto', description : 'libmpcdec Musepack decoder plugin')
@@ -264,8 +265,8 @@ option('nvds-lib-path', type: 'string', value : '',
        description : 'DeepStream SDK library directory')
 
 # onnx plugin options
-option('onnx-winml', type : 'feature', value : 'disabled', description : 'Use Microsoft.Windows.AI.MachineLearning package')
-option('onnx-require-eps', type : 'array', choices: ['none', 'cuda', 'hip', 'migraphx', 'vitisai', 'vsi'], value : ['none'],
+option('onnx-winml', type : 'feature', value : 'auto', description : 'Use Microsoft.Windows.AI.MachineLearning package')
+option('onnx-require-eps', type : 'array', choices: ['none', 'coreml', 'cuda', 'hip', 'migraphx', 'vitisai', 'vsi'], value : ['none'],
        description : 'HW-specific ONNX Execution Providers to require at build-time. By default, runtime auto-detection is used.')
 
 # QSV plugin options

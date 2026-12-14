@@ -84,7 +84,7 @@ struct _GstVulkanH264Picture
   StdVideoDecodeH264PictureInfo std_h264pic;
 
   gint32 slot_idx;
-  guint ref_count;
+  gatomicrefcount ref_count;
 };
 
 struct _GstVulkanH264Decoder
@@ -93,7 +93,7 @@ struct _GstVulkanH264Decoder
 
   GstVulkanInstance *instance;
   GstVulkanDevice *device;
-  GstVulkanQueue *graphic_queue, *decode_queue;
+  GstVulkanQueue *decode_queue;
 
   GstVulkanDecoder *decoder;
 
@@ -143,11 +143,6 @@ _find_queues (GstVulkanDevice * device, GstVulkanQueue * queue, gpointer data)
   guint32 codec =
       device->physical_device->queue_family_ops[queue->family].video;
 
-  if (!self->graphic_queue
-      && ((flags & VK_QUEUE_GRAPHICS_BIT) == VK_QUEUE_GRAPHICS_BIT)) {
-    self->graphic_queue = gst_object_ref (queue);
-  }
-
   if (!self->decode_queue
       && ((codec & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR)
           == VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR)
@@ -156,7 +151,7 @@ _find_queues (GstVulkanDevice * device, GstVulkanQueue * queue, gpointer data)
     self->decode_queue = gst_object_ref (queue);
   }
 
-  return !(self->decode_queue && self->graphic_queue);
+  return !self->decode_queue;
 }
 
 static gboolean
@@ -175,11 +170,6 @@ gst_vulkan_h264_decoder_open (GstVideoDecoder * decoder)
   if (!gst_vulkan_ensure_element_device (GST_ELEMENT (decoder), self->instance,
           &self->device, klass->device_index)) {
     return FALSE;
-  }
-
-  if (!gst_vulkan_queue_run_context_query (GST_ELEMENT (self),
-          &self->graphic_queue)) {
-    GST_DEBUG_OBJECT (self, "No graphic queue retrieved from peer elements");
   }
 
   gst_vulkan_device_foreach_queue (self->device, _find_queues, self);
@@ -208,7 +198,6 @@ gst_vulkan_h264_decoder_close (GstVideoDecoder * decoder)
 
   gst_clear_object (&self->decoder);
   gst_clear_object (&self->decode_queue);
-  gst_clear_object (&self->graphic_queue);
   gst_clear_object (&self->device);
   gst_clear_object (&self->instance);
 
@@ -252,7 +241,7 @@ _query_context (GstVulkanH264Decoder * self, GstQuery * query,
     return TRUE;
 
   if (gst_vulkan_queue_handle_context_query (GST_ELEMENT (self), query,
-          self->graphic_queue))
+          self->decode_queue))
     return TRUE;
 
   return FALSE;
@@ -261,39 +250,33 @@ _query_context (GstVulkanH264Decoder * self, GstQuery * query,
 static gboolean
 gst_vulkan_h264_decoder_src_query (GstVideoDecoder * decoder, GstQuery * query)
 {
-  gboolean ret = FALSE;
-
   switch (GST_QUERY_TYPE (query)) {
     case GST_QUERY_CONTEXT:
-      ret =
-          _query_context (GST_VULKAN_H264_DECODER (decoder), query,
-          GST_PAD_SINK);
+      if (_query_context (GST_VULKAN_H264_DECODER (decoder), query,
+              GST_PAD_SINK))
+        return TRUE;
       break;
     default:
-      ret = GST_VIDEO_DECODER_CLASS (parent_class)->src_query (decoder, query);
       break;
   }
 
-  return ret;
+  return GST_VIDEO_DECODER_CLASS (parent_class)->src_query (decoder, query);
 }
 
 static gboolean
 gst_vulkan_h264_decoder_sink_query (GstVideoDecoder * decoder, GstQuery * query)
 {
-  gboolean ret = FALSE;
-
   switch (GST_QUERY_TYPE (query)) {
     case GST_QUERY_CONTEXT:
-      ret =
-          _query_context (GST_VULKAN_H264_DECODER (decoder), query,
-          GST_PAD_SRC);
+      if (_query_context (GST_VULKAN_H264_DECODER (decoder), query,
+              GST_PAD_SRC))
+        return TRUE;
       break;
     default:
-      ret = GST_VIDEO_DECODER_CLASS (parent_class)->sink_query (decoder, query);
       break;
   }
 
-  return ret;
+  return GST_VIDEO_DECODER_CLASS (parent_class)->sink_query (decoder, query);
 }
 
 static gboolean
@@ -406,7 +389,6 @@ gst_vulkan_h264_decoder_decide_allocation (GstVideoDecoder * decoder,
   gst_vulkan_image_buffer_pool_config_set_decode_caps (config, profile_caps);
 
   gst_caps_unref (profile_caps);
-  gst_caps_unref (new_caps);
 
   if (!gst_buffer_pool_set_config (pool, config))
     goto bail;
@@ -416,9 +398,11 @@ gst_vulkan_h264_decoder_decide_allocation (GstVideoDecoder * decoder,
   else
     gst_query_add_allocation_pool (query, pool, size, min, max);
 
-  gst_object_unref (pool);
+  gst_clear_object (&pool);
 
-  gst_vulkan_decoder_create_dpb_pool (self->decoder, new_caps);
+  if (!gst_vulkan_decoder_create_dpb_pool (self->decoder, new_caps))
+    goto bail;
+  gst_caps_unref (new_caps);
 
   return TRUE;
 
@@ -436,7 +420,7 @@ gst_vulkan_h264_picture_new (GstVulkanH264Decoder * self, GstBuffer * out)
   GstVulkanH264Picture *pic;
 
   pic = g_new0 (GstVulkanH264Picture, 1);
-  g_atomic_int_inc (&pic->ref_count);
+  g_atomic_ref_count_init (&pic->ref_count);
   gst_vulkan_decoder_picture_init (self->decoder, &pic->base, out);
 
   return pic;
@@ -445,7 +429,7 @@ gst_vulkan_h264_picture_new (GstVulkanH264Decoder * self, GstBuffer * out)
 static inline gpointer
 gst_vulkan_h264_picture_ref (GstVulkanH264Picture * pic)
 {
-  g_atomic_int_inc (&pic->ref_count);
+  g_atomic_ref_count_inc (&pic->ref_count);
   return pic;
 }
 
@@ -462,7 +446,7 @@ static inline void
 gst_vulkan_h264_picture_unref (gpointer data)
 {
   GstVulkanH264Picture *pic = data;
-  if (g_atomic_int_dec_and_test (&pic->ref_count))
+  if (g_atomic_ref_count_dec (&pic->ref_count))
     gst_vulkan_h264_picture_free (data);
 }
 

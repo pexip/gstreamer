@@ -21,6 +21,10 @@
 # include <config.h>
 #endif
 
+#ifdef HAVE_VALGRIND
+# include <valgrind/valgrind.h>
+#endif
+
 #include <gst/check/gstcheck.h>
 #include <gst/check/gstharness.h>
 
@@ -39,6 +43,30 @@ static GstStaticPadTemplate srctemplate = GST_STATIC_PAD_TEMPLATE ("src",
 
 static GstElement *subparse;
 static GstPad *mysrcpad, *mysinkpad;
+static GList *sink_events;
+
+static gboolean
+store_sink_event (GstPad * pad, GstObject * parent, GstEvent * event)
+{
+  sink_events = g_list_append (sink_events, event);
+  return TRUE;
+}
+
+static gboolean
+reject_time_seek_event (GstPad * pad, GstObject * parent, GstEvent * event)
+{
+  if (GST_EVENT_TYPE (event) == GST_EVENT_SEEK) {
+    GstFormat format;
+
+    gst_event_parse_seek (event, NULL, &format, NULL, NULL, NULL, NULL, NULL);
+    if (format != GST_FORMAT_BYTES) {
+      gst_event_unref (event);
+      return FALSE;
+    }
+  }
+  gst_event_unref (event);
+  return TRUE;
+}
 
 static GstBuffer *
 buffer_from_static_string (const gchar * s)
@@ -233,6 +261,9 @@ teardown_subparse (void)
   g_list_free (buffers);
   buffers = NULL;
 
+  g_list_free_full (sink_events, (GDestroyNotify) gst_event_unref);
+  sink_events = NULL;
+
   gst_pad_set_active (mysrcpad, FALSE);
   gst_pad_set_active (mysinkpad, FALSE);
   gst_check_teardown_sink_pad (subparse);
@@ -402,6 +433,39 @@ GST_START_TEST (test_srt)
 
   /* try without an empty line at the end */
   test_srt_do_test (srt_input6, 0, G_N_ELEMENTS (srt_input6));
+}
+
+GST_END_TEST;
+
+/* A long run of '<' with no '>' must not make tag stripping quadratic.
+ * Regression test for oss-fuzz testcase 4813072133586944. */
+GST_START_TEST (test_subrip_unclosed_tags_perf)
+{
+  GString *input = g_string_new ("1\n00:00:01,000 --> 00:00:02,000\n");
+  gint64 start;
+  guint i;
+
+  for (i = 0; i < 200 * 1024; i++)
+    g_string_append_c (input, '<');
+  g_string_append (input, "\n\n");
+
+  setup_subparse ();
+  start = g_get_monotonic_time ();
+  fail_unless_equals_int (gst_pad_push (mysrcpad,
+          buffer_from_static_string (input->str)), GST_FLOW_OK);
+  gst_pad_push_event (mysrcpad, gst_event_new_eos ());
+  /* The '<' characters are escaped to '&lt;' and kept as text. */
+  fail_unless_equals_int (g_list_length (buffers), 1);
+#ifdef HAVE_VALGRIND
+  /* valgrind slows everything down enough that the wall-clock bound below
+   * is meaningless */
+  if (!RUNNING_ON_VALGRIND)
+#endif
+    fail_unless ((g_get_monotonic_time () - start) < 5 * G_USEC_PER_SEC,
+        "200KB of '<' took >5s (quadratic tag stripping?)");
+
+  teardown_subparse ();
+  g_string_free (input, TRUE);
 }
 
 GST_END_TEST;
@@ -970,6 +1034,116 @@ GST_START_TEST (test_sami_xml_entities)
 
 GST_END_TEST;
 
+/* Per HTML 4.01 tag syntax (which SAMI Sync-block markup follows), a
+ * dangling '<' turns everything up to the next '>' into one tag: the
+ * following <SYNC> is swallowed as part of the garbage tag, not an
+ * error. The parse must complete and simply yield no caption. */
+GST_START_TEST (test_sami_unclosed_tags_swallow)
+{
+  GString *garbage = g_string_new ("<SAMI>\n<BODY>\n");
+  guint i;
+
+  for (i = 0; i < 200; i++)
+    g_string_append (garbage, "<unclosed tag without end\n");
+
+  g_string_append (garbage,
+      "    <SYNC Start=5000>\n"
+      "        <P Class=CC>\n"
+      "            Swallowed caption.\n" "</BODY>\n" "</SAMI>\n");
+
+  setup_subparse ();
+  fail_unless_equals_int (gst_pad_push (mysrcpad,
+          buffer_from_static_string (garbage->str)), GST_FLOW_OK);
+  gst_pad_push_event (mysrcpad, gst_event_new_eos ());
+
+  fail_unless_equals_int (g_list_length (buffers), 0);
+
+  teardown_subparse ();
+  g_string_free (garbage, TRUE);
+}
+
+GST_END_TEST;
+
+/* The dangling '<' swallows at most the parser's pending-tag size cap:
+ * once the pending tag exceeds it and no '<' restarts it within the kept
+ * window, the pending tag is dropped and parsing resumes, so the caption
+ * after the garbage is still emitted. */
+GST_START_TEST (test_sami_unclosed_tags_recovery)
+{
+  GString *garbage = g_string_new ("<SAMI>\n<BODY>\n<x");
+  guint i;
+
+  for (i = 0; i < 5000; i++)
+    g_string_append_c (garbage, 'a');
+  g_string_append (garbage, "\n"
+      "    <SYNC Start=5000>\n"
+      "        <P Class=CC>\n"
+      "            Recovered caption.\n" "</BODY>\n" "</SAMI>\n");
+
+  setup_subparse ();
+  fail_unless_equals_int (gst_pad_push (mysrcpad,
+          buffer_from_static_string (garbage->str)), GST_FLOW_OK);
+  gst_pad_push_event (mysrcpad, gst_event_new_eos ());
+
+  fail_unless_equals_int (g_list_length (buffers), 1);
+  fail_unless_equals_uint64 (GST_BUFFER_TIMESTAMP (buffers->data),
+      5000 * GST_MSECOND);
+  {
+    GstMapInfo map;
+
+    gst_buffer_map (buffers->data, &map, GST_MAP_READ);
+    fail_unless_equals_int (map.size, strlen ("Recovered caption."));
+    fail_unless (!memcmp (map.data, "Recovered caption.", map.size));
+    gst_buffer_unmap (buffers->data, &map);
+  }
+
+  teardown_subparse ();
+  g_string_free (garbage, TRUE);
+}
+
+GST_END_TEST;
+
+/* Unclosed '<' lines must not make the HTML context buffer grow without
+ * bound nor cause quadratic rescanning: each call must do O(1) work.
+ * The header is sent once, then pure dangling-'<' lines in chunks, so the
+ * context buffer accumulates exactly like the fuzzing reproducer.
+ * Regression test for clusterfuzz-testcase-gst-subparse-5193624668405760. */
+GST_START_TEST (test_sami_unclosed_tags_perf)
+{
+  GString *chunk = g_string_new (NULL);
+  guint i;
+  gint64 start;
+
+  for (i = 0; i < 2000; i++)
+    g_string_append (chunk, "<unclosed\n");
+
+  setup_subparse ();
+  /* header once, so nothing later flushes the pending tag */
+  fail_unless_equals_int (gst_pad_push (mysrcpad,
+          buffer_from_static_string ("<SAMI>\n<BODY>\n")), GST_FLOW_OK);
+  start = g_get_monotonic_time ();
+  /* 500k dangling lines in ~20KB buffers */
+  for (i = 0; i < 250; i++) {
+    fail_unless_equals_int (gst_pad_push (mysrcpad,
+            buffer_from_static_string (chunk->str)), GST_FLOW_OK);
+  }
+  gst_pad_push_event (mysrcpad, gst_event_new_eos ());
+  /* no sync tag was ever reached */
+  fail_unless_equals_int (g_list_length (buffers), 0);
+#ifdef HAVE_VALGRIND
+  /* valgrind slows everything down enough that the wall-clock bound below
+   * is meaningless */
+  if (!RUNNING_ON_VALGRIND)
+#endif
+    fail_unless ((g_get_monotonic_time () - start) < 5 * G_USEC_PER_SEC,
+        "500k unclosed-tag lines took >5s (quadratic rescan / unbounded buffer?)");
+
+  teardown_subparse ();
+  g_string_free (chunk, TRUE);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_sami_html_entities)
 {
   SubParseInputChunk sami_input[] = {
@@ -1065,6 +1239,28 @@ GST_START_TEST (test_sami_self_contained_tags)
 
 GST_END_TEST;
 
+GST_START_TEST (test_sami_split_tag)
+{
+  SubParseInputChunk sami_input[] = {
+    {"<SAMI>\n"
+          "<BODY>\n"
+          "    <SYNC Start=1000>\n"
+          "        <P Class=CC>\n" "            This line splits a tag<b\n",
+          1000 * GST_MSECOND, 2000 * GST_MSECOND,
+        "This line splits a tag\nin the middle."},
+    {"r> in the middle.\n"
+          "    <SYNC Start=2000>\n"
+          "        <P Class=CC>\n"
+          "            Second line.\n" "</BODY>\n" "</SAMI>\n",
+          2000 * GST_MSECOND, GST_CLOCK_TIME_NONE,
+        "Second line."}
+  };
+
+  do_test (sami_input, G_N_ELEMENTS (sami_input), "pango-markup");
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_lrc)
 {
   SubParseInputChunk lrc_input[] = {
@@ -1080,6 +1276,123 @@ GST_START_TEST (test_lrc)
   };
 
   do_test (lrc_input, G_N_ELEMENTS (lrc_input), "utf8");
+}
+
+GST_END_TEST;
+
+static void
+do_test_eos_gap_for_uncovered_seek_segment (const gchar * input)
+{
+  GstEvent *event;
+  GstSegment segment;
+  GstBuffer *buf;
+  GList *l;
+  gboolean found_gap = FALSE;
+  gboolean found_time_segment = FALSE;
+
+  setup_subparse ();
+  gst_pad_set_event_function (mysinkpad, store_sink_event);
+  gst_pad_set_event_function (mysrcpad, reject_time_seek_event);
+
+  buf = buffer_from_static_string (input);
+  fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+  fail_unless_equals_int (g_list_length (buffers), 1);
+
+  /* the pipeline seeks into a window driven past the subtitle cue. */
+  event = gst_event_new_seek (1.0, GST_FORMAT_TIME, GST_SEEK_FLAG_FLUSH,
+      GST_SEEK_TYPE_SET, 10 * GST_SECOND, GST_SEEK_TYPE_SET, 20 * GST_SECOND);
+  fail_unless (gst_pad_push_event (mysinkpad, event));
+
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_flush_stop (TRUE)));
+  gst_segment_init (&segment, GST_FORMAT_BYTES);
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+
+  /* EOS */
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+
+  for (l = sink_events; l != NULL; l = l->next) {
+    GstEvent *e = l->data;
+
+    if (GST_EVENT_TYPE (e) == GST_EVENT_SEGMENT) {
+      const GstSegment *s;
+
+      gst_event_parse_segment (e, &s);
+      if (s->format == GST_FORMAT_TIME && s->start == 10 * GST_SECOND)
+        found_time_segment = TRUE;
+    } else if (GST_EVENT_TYPE (e) == GST_EVENT_GAP) {
+      GstClockTime timestamp, duration;
+
+      fail_unless (found_time_segment, "GAP sent before the seek segment");
+
+      gst_event_parse_gap (e, &timestamp, &duration);
+      fail_unless_equals_uint64 (timestamp, 10 * GST_SECOND);
+      fail_unless (duration == GST_CLOCK_TIME_NONE
+          || timestamp + duration >= 20 * GST_SECOND);
+      found_gap = TRUE;
+    }
+  }
+
+  fail_unless (found_gap, "subparse did not send a GAP event for the "
+      "uncovered seek segment before EOS");
+
+  teardown_subparse ();
+}
+
+GST_START_TEST (test_eos_sends_gap_for_uncovered_seek_segment)
+{
+  do_test_eos_gap_for_uncovered_seek_segment
+      ("1\n00:00:01,000 --> 00:00:02,000\nOne\n\n");
+}
+
+GST_END_TEST;
+
+/* formats that don't need their last chunk forced out on EOS */
+GST_START_TEST (test_eos_sends_gap_for_uncovered_seek_segment_lrc)
+{
+  do_test_eos_gap_for_uncovered_seek_segment ("[00:01.00]One\n");
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_eos_sends_gap_for_uncovered_seek_segment_sami)
+{
+  do_test_eos_gap_for_uncovered_seek_segment
+      ("<SAMI>\n<BODY>\n<SYNC Start=1000>\n<P>One\n</BODY>\n</SAMI>\n");
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_eos_gap_starts_after_last_subtitle)
+{
+  GstBuffer *buf;
+  GList *l;
+  gboolean found_gap = FALSE;
+
+  setup_subparse ();
+  gst_pad_set_event_function (mysinkpad, store_sink_event);
+
+  /* no trailing empty line: the cue is only pushed out on EOS */
+  buf = buffer_from_static_string ("1\n00:00:01,000 --> 00:00:02,000\nOne");
+  fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+  fail_unless_equals_int (g_list_length (buffers), 1);
+
+  for (l = sink_events; l != NULL; l = l->next) {
+    GstEvent *e = l->data;
+
+    if (GST_EVENT_TYPE (e) == GST_EVENT_GAP) {
+      GstClockTime timestamp, duration;
+
+      gst_event_parse_gap (e, &timestamp, &duration);
+      fail_unless_equals_uint64 (timestamp, 2 * GST_SECOND);
+      fail_unless (duration == GST_CLOCK_TIME_NONE);
+      found_gap = TRUE;
+    }
+  }
+
+  fail_unless (found_gap);
+
+  teardown_subparse ();
 }
 
 GST_END_TEST;
@@ -1125,6 +1438,7 @@ subparse_suite (void)
   suite_add_tcase (s, tc_chain);
 
   tcase_add_test (tc_chain, test_srt);
+  tcase_add_test (tc_chain, test_subrip_unclosed_tags_perf);
   tcase_add_test (tc_chain, test_webvtt);
   tcase_add_test (tc_chain, test_tmplayer_multiline);
   tcase_add_test (tc_chain, test_tmplayer_multiline_with_bogus_lines);
@@ -1142,12 +1456,20 @@ subparse_suite (void)
   tcase_add_test (tc_chain, test_dks);
   tcase_add_test (tc_chain, test_sami);
   tcase_add_test (tc_chain, test_sami_xml_entities);
+  tcase_add_test (tc_chain, test_sami_unclosed_tags_swallow);
+  tcase_add_test (tc_chain, test_sami_unclosed_tags_recovery);
+  tcase_add_test (tc_chain, test_sami_unclosed_tags_perf);
   tcase_add_test (tc_chain, test_sami_html_entities);
   tcase_add_test (tc_chain, test_sami_bad_entities);
   tcase_add_test (tc_chain, test_sami_comment);
   tcase_add_test (tc_chain, test_sami_self_contained_tags);
+  tcase_add_test (tc_chain, test_sami_split_tag);
   tcase_add_test (tc_chain, test_lrc);
   tcase_add_test (tc_chain, test_raw_conversion);
+  tcase_add_test (tc_chain, test_eos_sends_gap_for_uncovered_seek_segment);
+  tcase_add_test (tc_chain, test_eos_sends_gap_for_uncovered_seek_segment_lrc);
+  tcase_add_test (tc_chain, test_eos_sends_gap_for_uncovered_seek_segment_sami);
+  tcase_add_test (tc_chain, test_eos_gap_starts_after_last_subtitle);
   return s;
 }
 

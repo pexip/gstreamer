@@ -61,7 +61,7 @@ struct _GstVulkanAV1Decoder
 
   GstVulkanInstance *instance;
   GstVulkanDevice *device;
-  GstVulkanQueue *graphic_queue, *decode_queue;
+  GstVulkanQueue *decode_queue;
 
   GstVulkanDecoder *decoder;
 
@@ -168,7 +168,7 @@ _query_context (GstVulkanAV1Decoder * self, GstQuery * query,
     return TRUE;
 
   if (gst_vulkan_queue_handle_context_query (GST_ELEMENT (self), query,
-          self->graphic_queue))
+          self->decode_queue))
     return TRUE;
 
   return FALSE;
@@ -177,38 +177,32 @@ _query_context (GstVulkanAV1Decoder * self, GstQuery * query,
 static gboolean
 gst_vulkan_av1_decoder_src_query (GstVideoDecoder * decoder, GstQuery * query)
 {
-  gboolean ret = FALSE;
-
   switch (GST_QUERY_TYPE (query)) {
     case GST_QUERY_CONTEXT:
-      ret =
-          _query_context (GST_VULKAN_AV1_DECODER (decoder), query,
-          GST_PAD_SINK);
+      if (_query_context (GST_VULKAN_AV1_DECODER (decoder), query,
+              GST_PAD_SINK))
+        return TRUE;
       break;
     default:
-      ret = GST_VIDEO_DECODER_CLASS (parent_class)->src_query (decoder, query);
       break;
   }
 
-  return ret;
+  return GST_VIDEO_DECODER_CLASS (parent_class)->src_query (decoder, query);
 }
 
 static gboolean
 gst_vulkan_av1_decoder_sink_query (GstVideoDecoder * decoder, GstQuery * query)
 {
-  gboolean ret = FALSE;
-
   switch (GST_QUERY_TYPE (query)) {
     case GST_QUERY_CONTEXT:
-      ret =
-          _query_context (GST_VULKAN_AV1_DECODER (decoder), query, GST_PAD_SRC);
+      if (_query_context (GST_VULKAN_AV1_DECODER (decoder), query, GST_PAD_SRC))
+        return TRUE;
       break;
     default:
-      ret = GST_VIDEO_DECODER_CLASS (parent_class)->sink_query (decoder, query);
       break;
   }
 
-  return ret;
+  return GST_VIDEO_DECODER_CLASS (parent_class)->sink_query (decoder, query);
 }
 
 static gboolean
@@ -220,11 +214,6 @@ _find_queues (GstVulkanDevice * device, GstVulkanQueue * queue, gpointer data)
   guint32 codec =
       device->physical_device->queue_family_ops[queue->family].video;
 
-  if (!self->graphic_queue
-      && ((flags & VK_QUEUE_GRAPHICS_BIT) == VK_QUEUE_GRAPHICS_BIT)) {
-    self->graphic_queue = gst_object_ref (queue);
-  }
-
   if (!self->decode_queue
       && ((codec & VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR)
           == VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR)
@@ -233,7 +222,7 @@ _find_queues (GstVulkanDevice * device, GstVulkanQueue * queue, gpointer data)
     self->decode_queue = gst_object_ref (queue);
   }
 
-  return !(self->decode_queue && self->graphic_queue);
+  return !self->decode_queue;
 }
 
 static gboolean
@@ -251,11 +240,6 @@ gst_vulkan_av1_decoder_open (GstVideoDecoder * decoder)
   if (!gst_vulkan_ensure_element_device (GST_ELEMENT (decoder), self->instance,
           &self->device, 0)) {
     return FALSE;
-  }
-
-  if (!gst_vulkan_queue_run_context_query (GST_ELEMENT (self),
-          &self->graphic_queue)) {
-    GST_DEBUG_OBJECT (self, "No graphic queue retrieved from peer elements");
   }
 
   gst_vulkan_device_foreach_queue (self->device, _find_queues, self);
@@ -284,7 +268,6 @@ gst_vulkan_av1_decoder_close (GstVideoDecoder * decoder)
 
   gst_clear_object (&self->decoder);
   gst_clear_object (&self->decode_queue);
-  gst_clear_object (&self->graphic_queue);
   gst_clear_object (&self->device);
   gst_clear_object (&self->instance);
 
@@ -299,8 +282,7 @@ gst_vulkan_av1_decoder_stop (GstVideoDecoder * decoder)
   if (self->decoder)
     gst_vulkan_decoder_stop (self->decoder);
 
-  if (self->output_state)
-    gst_video_codec_state_unref (self->output_state);
+  g_clear_pointer (&self->output_state, gst_video_codec_state_unref);
 
   return GST_VIDEO_DECODER_CLASS (parent_class)->stop (decoder);
 }
@@ -420,7 +402,7 @@ gst_vulkan_av1_decoder_decide_allocation (GstVideoDecoder * decoder,
   else
     gst_query_add_allocation_pool (query, pool, size, min, max);
 
-  gst_object_unref (pool);
+  gst_clear_object (&pool);
 
   dpb_caps = gst_caps_copy (caps);
   gst_caps_set_simple (dpb_caps, "width", G_TYPE_INT,
@@ -1453,6 +1435,8 @@ gst_vulkan_av1_decoder_class_init (gpointer klass, gpointer class_data)
 
   g_free (long_name);
   g_free (cdata->description);
+  gst_clear_caps (&cdata->codec);
+  gst_clear_caps (&cdata->raw);
   g_free (cdata);
 }
 

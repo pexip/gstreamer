@@ -29,6 +29,8 @@ G_DECLARE_FINAL_TYPE (RTPTWCCManager, rtp_twcc_manager, RTP, TWCC_MANAGER, GObje
 #define RTP_TYPE_TWCC_MANAGER (rtp_twcc_manager_get_type())
 #define RTP_TWCC_MANAGER_CAST(obj) ((RTPTWCCManager *)(obj))
 
+#define RTP_TWCC_MIN_FEEDBACK_INTERVAL (1 * GST_MSECOND)
+
 /**
  * RTPTWCCManagerCaps:
  * @payload: the payload

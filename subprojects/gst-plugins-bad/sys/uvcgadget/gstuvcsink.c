@@ -77,6 +77,7 @@ static GstStateChangeReturn gst_uvc_sink_change_state (GstElement *
     element, GstStateChange transition);
 
 static void gst_uvc_sink_dispose (GObject * object);
+static void gst_uvc_sink_finalize (GObject * object);
 static gboolean gst_uvc_sink_prepare_configfs (GstUvcSink * self);
 
 static void
@@ -87,7 +88,9 @@ gst_uvc_sink_get_property (GObject * object, guint prop_id,
 
   switch (prop_id) {
     case PROP_STREAMING:
-      g_value_set_boolean (value, g_atomic_int_get (&self->streaming));
+      UVCSINK_STATE_LOCK (self);
+      g_value_set_boolean (value, self->streaming);
+      UVCSINK_STATE_UNLOCK (self);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -351,19 +354,144 @@ gst_uvc_sink_get_configured_caps (GstUvcSink * self)
 static gboolean gst_uvc_sink_to_fakesink (GstUvcSink * self);
 static gboolean gst_uvc_sink_to_v4l2sink (GstUvcSink * self);
 
+/* Called from the streaming thread to handle a STREAMOFF from the host */
+static void
+gst_uvc_sink_stop_streaming (GstUvcSink * self)
+{
+  /* Nothing to renegotiate when the host stops streaming. Switch back to
+   * the fakesink right away: this stops the v4l2sink, which does the
+   * VIDIOC_STREAMOFF the gadget driver waits for before it accepts the next
+   * STREAMON from the host. */
+  GST_DEBUG_OBJECT (self, "Stopping stream");
+  gst_uvc_sink_to_fakesink (self);
+  self->renegotiating = FALSE;
+
+  UVCSINK_STATE_LOCK (self);
+  self->streamoff = FALSE;
+  UVCSINK_STATE_UNLOCK (self);
+}
+
 static void
 gst_uvc_sink_update_streaming (GstUvcSink * self)
 {
-  if (self->streamon && !self->streaming)
+  gboolean streaming, streamon, streamoff;
+
+  UVCSINK_STATE_LOCK (self);
+  streaming = self->streaming;
+  streamon = self->streamon;
+  streamoff = self->streamoff;
+  self->streamon = FALSE;
+  UVCSINK_STATE_UNLOCK (self);
+
+  if (streamon && !streaming)
     GST_ERROR_OBJECT (self, "Unexpected STREAMON");
-  if (self->streamoff && self->streaming)
+  if (streamoff && streaming)
     GST_ERROR_OBJECT (self, "Unexpected STREAMOFF");
 
-  if (self->streamon)
-    gst_uvc_sink_to_v4l2sink (self);
+  self->renegotiating = FALSE;
 
-  g_atomic_int_set (&self->streamon, FALSE);
-  g_atomic_int_set (&self->streamoff, FALSE);
+  /* A STREAMOFF still pending happened before the STREAMON */
+  if (streamoff)
+    gst_uvc_sink_stop_streaming (self);
+
+  if (!streamon)
+    return;
+
+  gst_uvc_sink_to_v4l2sink (self);
+
+  /* The event thread only flushes the v4l2sink on STREAMOFF if it is linked
+   * at that time. A STREAMOFF that arrived while switching would thus not
+   * unblock it, so handle it before passing any buffer to the v4l2sink. */
+  UVCSINK_STATE_LOCK (self);
+  streamoff = self->streamoff;
+  UVCSINK_STATE_UNLOCK (self);
+
+  if (streamoff)
+    gst_uvc_sink_stop_streaming (self);
+}
+
+/* When the host stops streaming, the v4l2sink gets flushed to unblock it.
+ * That is internal to this element, so don't return the resulting FLUSHING
+ * upstream, it would stop the streaming thread of the source. */
+static GstFlowReturn
+gst_uvc_sink_fix_flow_return (GstUvcSink * self, GstPad * pad,
+    GstFlowReturn ret)
+{
+  gboolean streamoff;
+
+  if (ret != GST_FLOW_FLUSHING || GST_PAD_IS_FLUSHING (pad))
+    return ret;
+
+  UVCSINK_STATE_LOCK (self);
+  streamoff = self->streamoff;
+  UVCSINK_STATE_UNLOCK (self);
+
+  if (!streamoff)
+    return ret;
+
+  GST_DEBUG_OBJECT (self, "v4l2sink flushed for STREAMOFF, ignoring");
+  return GST_FLOW_OK;
+}
+
+static GstFlowReturn
+gst_uvc_sink_chain (GstPad * pad, GstObject * parent, GstBuffer * buffer)
+{
+  GstUvcSink *self = GST_UVCSINK (parent);
+  GstFlowReturn ret;
+
+  ret = gst_proxy_pad_chain_default (pad, parent, buffer);
+
+  return gst_uvc_sink_fix_flow_return (self, pad, ret);
+}
+
+static GstFlowReturn
+gst_uvc_sink_chain_list (GstPad * pad, GstObject * parent, GstBufferList * list)
+{
+  GstUvcSink *self = GST_UVCSINK (parent);
+  GstFlowReturn ret;
+
+  ret = gst_proxy_pad_chain_list_default (pad, parent, list);
+
+  return gst_uvc_sink_fix_flow_return (self, pad, ret);
+}
+
+/* The colorimetry the host uses is announced by the color matching
+ * descriptor of the gadget configuration. The gadget driver ignores the
+ * colorimetry set on the video device and always reports sRGB, which
+ * v4l2sink translates to 2:4:7:1 and then refuses to set any caps with a
+ * different colorimetry, e.g. bt601 as set by jpegenc. Remove the field
+ * from the caps passed to v4l2sink, as it has no effect on the stream. */
+static GstEvent *
+gst_uvc_sink_strip_colorimetry (GstUvcSink * self, GstEvent * event)
+{
+  GstCaps *caps;
+  GstEvent *new_event;
+  guint i;
+
+  gst_event_parse_caps (event, &caps);
+
+  for (i = 0; i < gst_caps_get_size (caps); i++) {
+    if (gst_structure_has_field (gst_caps_get_structure (caps, i),
+            "colorimetry"))
+      break;
+  }
+  if (i == gst_caps_get_size (caps))
+    return event;
+
+  caps = gst_caps_copy (caps);
+  for (i = 0; i < gst_caps_get_size (caps); i++)
+    gst_structure_remove_field (gst_caps_get_structure (caps, i),
+        "colorimetry");
+
+  GST_DEBUG_OBJECT (self, "Passing on caps without colorimetry: %"
+      GST_PTR_FORMAT, caps);
+
+  new_event = gst_event_new_caps (caps);
+  gst_event_set_seqnum (new_event, gst_event_get_seqnum (event));
+  gst_caps_unref (caps);
+  gst_event_unref (event);
+
+  return new_event;
 }
 
 static gboolean
@@ -373,8 +501,12 @@ gst_uvc_sink_event (GstPad * pad, GstObject * parent, GstEvent * event)
 
   switch (GST_EVENT_TYPE (event)) {
     case GST_EVENT_CAPS:
+    {
+      gboolean caps_changed;
+
       GST_DEBUG_OBJECT (self, "Handling %" GST_PTR_FORMAT, event);
 
+      UVCSINK_STATE_LOCK (self);
       /* If the UVC host did not yet commit a format, the cur_caps may contain
        * all probed caps. In this case, the element is not able to detect, if
        * the caps have changed when the stream is enabled. Take the caps from
@@ -388,19 +520,23 @@ gst_uvc_sink_event (GstPad * pad, GstObject * parent, GstEvent * event)
 
         GST_DEBUG_OBJECT (self,
             "UVC host didn't select a format, yet. Using upstream %"
-            GST_PTR_FORMAT, self->cur_caps);
+            GST_PTR_FORMAT, caps);
       }
 
       /* EVENT CAPS signals that the buffers after the event will use new caps.
        * If the UVC host requested a new format, we now must start the stream.
        */
-      if (self->caps_changed) {
-        if (self->streamon || self->streamoff)
-          g_atomic_int_set (&self->caps_changed, FALSE);
+      caps_changed = self->caps_changed;
+      if (caps_changed && (self->streamon || self->streamoff))
+        self->caps_changed = FALSE;
+      UVCSINK_STATE_UNLOCK (self);
 
+      if (caps_changed)
         gst_uvc_sink_update_streaming (self);
-      }
+
+      event = gst_uvc_sink_strip_colorimetry (self, event);
       break;
+    }
     default:
       break;
   }
@@ -416,17 +552,43 @@ gst_uvc_sink_query (GstPad * pad, GstObject * parent, GstQuery * query)
   switch (GST_QUERY_TYPE (query)) {
     case GST_QUERY_CAPS:
     {
-      if (gst_caps_is_empty (self->cur_caps))
+      GstCaps *filter, *cur_caps, *result;
+
+      UVCSINK_STATE_LOCK (self);
+      cur_caps = gst_caps_ref (self->cur_caps);
+      UVCSINK_STATE_UNLOCK (self);
+
+      if (gst_caps_is_empty (cur_caps)) {
+        gst_caps_unref (cur_caps);
         return gst_pad_query_default (pad, parent, query);
+      }
 
-      GST_DEBUG_OBJECT (self, "caps %" GST_PTR_FORMAT, self->cur_caps);
-      gst_query_set_caps_result (query, self->cur_caps);
+      /* Callers (e.g. basesrc) rely on the result being a subset of the
+       * filter. Before the host committed a format, cur_caps holds all the
+       * probed caps of the device, including memory:DMABuf/DMA_DRM ones that
+       * many upstream elements can't produce. */
+      gst_query_parse_caps (query, &filter);
+      if (filter) {
+        result = gst_caps_intersect_full (filter, cur_caps,
+            GST_CAPS_INTERSECT_FIRST);
+      } else {
+        result = gst_caps_ref (cur_caps);
+      }
 
-      if (!self->caps_changed)
-        gst_uvc_sink_update_streaming (self);
+      GST_DEBUG_OBJECT (self, "caps %" GST_PTR_FORMAT ", filter %"
+          GST_PTR_FORMAT ", result %" GST_PTR_FORMAT, cur_caps, filter, result);
+      gst_query_set_caps_result (query, result);
+      gst_caps_unref (result);
+      gst_caps_unref (cur_caps);
 
       return TRUE;
     }
+    case GST_QUERY_ACCEPT_CAPS:
+      /* As long as the host is not streaming, the ghost pad targets the
+       * fakesink, which accepts any caps. Ask the v4l2sink instead: caps that
+       * it would only refuse once the host starts streaming (e.g. image/jpeg
+       * without parsed=true) then already fail negotiation at startup. */
+      return gst_pad_query (self->v4l2sinkpad, query);
     case GST_QUERY_ALLOCATION:
       return TRUE;
     default:
@@ -453,6 +615,7 @@ gst_uvc_sink_class_init (GstUvcSinkClass * klass)
 
   gobject_class = G_OBJECT_CLASS (klass);
   gobject_class->dispose = gst_uvc_sink_dispose;
+  gobject_class->finalize = gst_uvc_sink_finalize;
   gobject_class->get_property = gst_uvc_sink_get_property;
 
   /**
@@ -516,50 +679,50 @@ gst_uvc_sink_to_v4l2sink (GstUvcSink * self)
 }
 
 static GstPadProbeReturn
-gst_uvc_sink_sinkpad_buffer_peer_probe (GstPad * pad,
-    GstPadProbeInfo * info, gpointer user_data)
-{
-  GstUvcSink *self = user_data;
-
-  if (self->streamon || self->streamoff)
-    return GST_PAD_PROBE_DROP;
-
-  self->buffer_peer_probe_id = 0;
-
-  return GST_PAD_PROBE_REMOVE;
-}
-
-static GstPadProbeReturn
 gst_uvc_sink_sinkpad_idle_probe (GstPad * pad,
     GstPadProbeInfo * info, gpointer user_data)
 {
   GstUvcSink *self = user_data;
+  gboolean streamon, streamoff, caps_changed;
 
-  if (self->streamon || self->streamoff) {
-    /* Drop all incoming buffers until the streamoff or streamon is done. */
-    self->buffer_peer_probe_id =
-        gst_pad_add_probe (pad, GST_PAD_PROBE_TYPE_BUFFER,
-        gst_uvc_sink_sinkpad_buffer_peer_probe, self, NULL);
+  UVCSINK_STATE_LOCK (self);
+  streamon = self->streamon;
+  streamoff = self->streamoff;
+  caps_changed = self->caps_changed;
+  UVCSINK_STATE_UNLOCK (self);
 
+  if (streamoff) {
+    gst_uvc_sink_stop_streaming (self);
+    return GST_PAD_PROBE_PASS;
+  }
+
+  if (!streamon)
+    return GST_PAD_PROBE_PASS;
+
+  if (!caps_changed) {
+    /* The negotiated caps already match the format selected by the host,
+     * so there is nothing to renegotiate. Switch to the v4l2sink right away
+     * instead of waiting for a CAPS query triggered by a RECONFIGURE event:
+     * that query is not guaranteed to reach us, e.g. parsers answer it
+     * without asking downstream. */
+    GST_DEBUG_OBJECT (self, "Caps unchanged, starting stream");
+    gst_uvc_sink_update_streaming (self);
+    return GST_PAD_PROBE_PASS;
+  }
+
+  if (!self->renegotiating) {
+    /* Ask upstream to renegotiate to the format selected by the host. The
+     * CAPS event with the new caps then switches to the v4l2sink. Until
+     * then, buffers in the old format keep going to the fakesink. They are
+     * not dropped: with a non-live source, that would make upstream run
+     * ahead of the clock, and as no data would arrive at the pad anymore,
+     * this probe would not be called again to handle a STREAMOFF. */
     GST_DEBUG_OBJECT (self, "Send reconfigure");
+    self->renegotiating = TRUE;
     gst_pad_push_event (self->sinkpad, gst_event_new_reconfigure ());
   }
 
-  if (self->streamoff)
-    gst_uvc_sink_to_fakesink (self);
-
   return GST_PAD_PROBE_PASS;
-}
-
-static void
-gst_uvc_sink_remove_buffer_peer_probe (GstUvcSink * self)
-{
-  GstPad *peerpad = gst_pad_get_peer (self->sinkpad);
-  if (peerpad && self->buffer_peer_probe_id) {
-    gst_pad_remove_probe (peerpad, self->buffer_peer_probe_id);
-    gst_object_unref (peerpad);
-    self->buffer_peer_probe_id = 0;
-  }
 }
 
 static void
@@ -635,13 +798,16 @@ gst_uvc_sink_init (GstUvcSink * self)
   self->sinkpad = gst_ghost_pad_new ("sink", self->fakesinkpad);
   gst_element_add_pad (GST_ELEMENT (self), self->sinkpad);
 
-  g_atomic_int_set (&self->streaming, FALSE);
-
-  g_atomic_int_set (&self->streamon, FALSE);
-  g_atomic_int_set (&self->streamoff, FALSE);
+  g_mutex_init (&self->state_lock);
+  self->streaming = FALSE;
+  self->streamon = FALSE;
+  self->streamoff = FALSE;
+  self->caps_changed = FALSE;
 
   gst_pad_set_query_function (self->sinkpad, gst_uvc_sink_query);
   gst_pad_set_event_function (self->sinkpad, gst_uvc_sink_event);
+  gst_pad_set_chain_function (self->sinkpad, gst_uvc_sink_chain);
+  gst_pad_set_chain_list_function (self->sinkpad, gst_uvc_sink_chain_list);
 
   self->request_error_code = REQUEST_ERROR_CODE_NO_ERROR;
 
@@ -654,8 +820,6 @@ gst_uvc_sink_dispose (GObject * object)
   GstUvcSink *self = GST_UVCSINK (object);
 
   if (self->sinkpad) {
-    gst_uvc_sink_remove_buffer_peer_probe (self);
-
     gst_pad_set_active (self->sinkpad, FALSE);
     gst_element_remove_pad (GST_ELEMENT (self), self->sinkpad);
     self->sinkpad = NULL;
@@ -666,6 +830,16 @@ gst_uvc_sink_dispose (GObject * object)
   gst_clear_caps (&self->cur_caps);
 
   G_OBJECT_CLASS (parent_class)->dispose (object);
+}
+
+static void
+gst_uvc_sink_finalize (GObject * object)
+{
+  GstUvcSink *self = GST_UVCSINK (object);
+
+  g_mutex_clear (&self->state_lock);
+
+  G_OBJECT_CLASS (parent_class)->finalize (object);
 }
 
 static gboolean gst_uvc_sink_unwatch (GstUvcSink * self);
@@ -721,19 +895,39 @@ gst_uvc_sink_task (gpointer data)
     switch (event.type) {
       case UVC_EVENT_STREAMON:
         GST_DEBUG_OBJECT (self, "UVC_EVENT_STREAMON");
-        GST_STATE_LOCK (GST_ELEMENT (self));
-        g_atomic_int_set (&self->streaming, TRUE);
-        g_atomic_int_set (&self->streamon, TRUE);
-        GST_STATE_UNLOCK (GST_ELEMENT (self));
+        UVCSINK_STATE_LOCK (self);
+        self->streaming = TRUE;
+        self->streamon = TRUE;
+        UVCSINK_STATE_UNLOCK (self);
         g_object_notify (G_OBJECT (self), "streaming");
         break;
       case UVC_EVENT_STREAMOFF:
       case UVC_EVENT_DISCONNECT:
         GST_DEBUG_OBJECT (self, "UVC_EVENT_STREAMOFF");
-        GST_STATE_LOCK (GST_ELEMENT (self));
-        g_atomic_int_set (&self->streaming, FALSE);
-        g_atomic_int_set (&self->streamoff, TRUE);
-        GST_STATE_UNLOCK (GST_ELEMENT (self));
+        UVCSINK_STATE_LOCK (self);
+        self->streaming = FALSE;
+        /* If the STREAMON wasn't handled yet, it is obsolete now. */
+        self->streamon = FALSE;
+        self->streamoff = TRUE;
+        UVCSINK_STATE_UNLOCK (self);
+
+        /* The streaming thread switches back to the fakesink once the current
+         * buffer is done. But the v4l2sink might never finish it: once all
+         * its buffers are queued, it waits for the driver to return one,
+         * which may not happen anymore now that the host stopped reading.
+         * Flush the v4l2sink to unblock it. The resulting FLUSHING flow
+         * return is not passed upstream, see gst_uvc_sink_chain().
+         *
+         * streamoff is set before checking the link, and the streaming thread
+         * checks streamoff after linking the v4l2sink, so a v4l2sink that is
+         * being switched to concurrently is either flushed here or switched
+         * away from again before it gets any buffer. A v4l2sink that was just
+         * deactivated ignores the flush. */
+        if (gst_pad_is_linked (self->v4l2sinkpad)) {
+          GST_DEBUG_OBJECT (self, "Flushing v4l2sink");
+          gst_pad_send_event (self->v4l2sinkpad, gst_event_new_flush_start ());
+        }
+
         g_object_notify (G_OBJECT (self), "streaming");
         break;
       case UVC_EVENT_SETUP:
@@ -758,7 +952,9 @@ gst_uvc_sink_task (gpointer data)
         uvc_events_process_data (self, &uvc_event->data);
         if (self->control == UVC_VS_COMMIT_CONTROL) {
           GstCaps *configured_caps;
+          GstCaps *cur_caps;
           GstCaps *prev_caps;
+          gboolean caps_changed;
 
           /* The configured caps are not sufficient for negotiation. Select caps
            * from the probed caps that match the configured caps.
@@ -773,23 +969,30 @@ gst_uvc_sink_task (gpointer data)
             return;
           }
 
-          gst_clear_caps (&self->cur_caps);
-          self->cur_caps =
+          cur_caps =
               gst_caps_intersect_full (self->probed_caps, configured_caps,
               GST_CAPS_INTERSECT_FIRST);
           GST_INFO_OBJECT (self, "UVC host selected %" GST_PTR_FORMAT,
-              self->cur_caps);
+              cur_caps);
           gst_caps_unref (configured_caps);
 
           prev_caps = gst_pad_get_current_caps (self->sinkpad);
-          if (prev_caps) {
-            if (!gst_caps_is_subset (prev_caps, self->cur_caps)) {
-              self->caps_changed = TRUE;
-              GST_DEBUG_OBJECT (self,
-                  "caps changed from %" GST_PTR_FORMAT, prev_caps);
-            }
-            gst_caps_unref (prev_caps);
-          }
+
+          /* Re-evaluate on every commit, so a stale result of an earlier
+           * commit, that never got streamed, doesn't stick. */
+          caps_changed = !prev_caps
+              || !gst_caps_is_subset (prev_caps, cur_caps);
+          if (caps_changed)
+            GST_DEBUG_OBJECT (self,
+                "caps changed from %" GST_PTR_FORMAT, prev_caps);
+
+          UVCSINK_STATE_LOCK (self);
+          gst_caps_replace (&self->cur_caps, cur_caps);
+          self->caps_changed = caps_changed;
+          UVCSINK_STATE_UNLOCK (self);
+
+          gst_clear_caps (&prev_caps);
+          gst_caps_unref (cur_caps);
         }
         break;
       default:
@@ -815,7 +1018,7 @@ gst_uvc_sink_watch (GstUvcSink * self)
 
   g_object_get (G_OBJECT (self->v4l2sink), "device-fd", &device_fd, NULL);
 
-  fd = dup3 (device_fd, device_fd + 1, O_CLOEXEC);
+  fd = fcntl (device_fd, F_DUPFD_CLOEXEC, 0);
   if (fd < 0)
     return FALSE;
 
@@ -969,7 +1172,9 @@ gst_uvc_sink_query_probed_caps (GstUvcSink * self)
 
   self->probed_caps = gst_caps_copy (query_caps);
 
+  UVCSINK_STATE_LOCK (self);
   gst_caps_replace (&self->cur_caps, self->probed_caps);
+  UVCSINK_STATE_UNLOCK (self);
 
   return TRUE;
 }

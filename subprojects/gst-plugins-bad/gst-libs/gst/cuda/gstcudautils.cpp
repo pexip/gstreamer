@@ -453,9 +453,9 @@ gst_cuda_graphics_resource_new (GstCudaContext *
 
 /**
  * gst_cuda_graphics_resource_register_gl_buffer: (skip)
- * @resource a #GstCudaGraphicsResource
+ * @resource: a #GstCudaGraphicsResource
  * @buffer: a GL buffer object
- * @flags: a `CUgraphicsRegisterFlags`
+ * @flags: (type gint): a `CUgraphicsRegisterFlags`
  *
  * Register the @buffer for access by CUDA.
  * Must be called from the gl context thread with current cuda context was
@@ -491,9 +491,9 @@ gst_cuda_graphics_resource_register_gl_buffer (GstCudaGraphicsResource *
 #ifdef G_OS_WIN32
 /**
  * gst_cuda_graphics_resource_register_d3d11_resource: (skip)
- * @resource a #GstCudaGraphicsResource
+ * @resource: a #GstCudaGraphicsResource
  * @d3d11_resource: a ID3D11Resource
- * @flags: a CUgraphicsRegisterFlags
+ * @flags: (type gint): a CUgraphicsRegisterFlags
  *
  * Register the @d3d11_resource for accessing by CUDA.
  * Must be called with d3d11 device lock with current cuda context was
@@ -559,12 +559,13 @@ gst_cuda_graphics_resource_unregister (GstCudaGraphicsResource * resource)
 /**
  * gst_cuda_graphics_resource_map: (skip)
  * @resource: a #GstCudaGraphicsResource
- * @stream: a CUstream
- * @flags: a CUgraphicsMapResourceFlags
+ * @stream: (type gpointer) (nullable): a CUstream
+ * @flags: (type gint): a CUgraphicsMapResourceFlags
  *
  * Map previously registered resource with map flags
  *
- * Returns: (nullable): the `CUgraphicsResource` if successful or %NULL when failed
+ * Returns: (type gpointer) (transfer none) (nullable): the `CUgraphicsResource`
+ * if successful or %NULL when failed
  *
  * Since: 1.22
  */
@@ -595,7 +596,7 @@ gst_cuda_graphics_resource_map (GstCudaGraphicsResource * resource,
 /**
  * gst_cuda_graphics_resource_unmap: (skip)
  * @resource: a #GstCudaGraphicsResource
- * @stream: a `CUstream`
+ * @stream: (type gpointer) (nullable): a `CUstream`
  *
  * Unmap previously mapped resource
  *
@@ -1096,6 +1097,20 @@ gst_cuda_buffer_copy_internal (GstBuffer * dst_buf,
     return FALSE;
   }
 
+  /* Mapping src_buf above may have queued an async upload on src's own stream
+   * (or upstream may have left pending work on it). Sync src before copying on
+   * a different stream. */
+  if (src_type == GST_CUDA_BUFFER_COPY_CUDA) {
+    GstMemory *src_mem = gst_buffer_peek_memory (src_buf, 0);
+    if (gst_is_cuda_memory (src_mem)) {
+      GstCudaMemory *src_cmem = GST_CUDA_MEMORY_CAST (src_mem);
+      CUstream src_stream =
+          gst_cuda_stream_get_handle (gst_cuda_memory_get_stream (src_cmem));
+      if (src_stream != stream)
+        gst_cuda_memory_sync (src_cmem);
+    }
+  }
+
   for (i = 0; i < GST_VIDEO_INFO_N_PLANES (dst_info); i++) {
     ret = gst_cuda_result (CuMemcpy2DAsync (&copy_params[i], stream));
     if (!ret) {
@@ -1122,20 +1137,88 @@ unmap_and_out:
 }
 
 #ifdef HAVE_CUDA_GST_GL
-static gboolean
-ensure_gl_interop (void)
+struct GLInteropCheckData
 {
+  GstCudaContext *context;
+  gboolean ret;
+};
+
+static void
+gl_interop_check_func (GstGLContext * gl_context, GLInteropCheckData * data)
+{
+  const GstGLFuncs *gl = gl_context->gl_vtable;
+  guint device_id = 0;
   guint device_count = 0;
   CUdevice device_list[1] = { 0, };
+  CUgraphicsResource resource;
+  GLuint pbo = 0;
   CUresult cuda_ret;
+  gchar *quark_name;
+  GQuark quark;
+  gpointer cached;
+
+  g_object_get (data->context, "cuda-device-id", &device_id, nullptr);
+  quark_name = g_strdup_printf ("GstCudaGLInterop-%u", device_id);
+  quark = g_quark_from_string (quark_name);
+  g_free (quark_name);
+
+  cached = g_object_get_qdata (G_OBJECT (gl_context), quark);
+  if (cached) {
+    data->ret = GPOINTER_TO_INT (cached) == 1;
+    return;
+  }
 
   cuda_ret = CuGLGetDevices (&device_count,
       device_list, 1, CU_GL_DEVICE_LIST_ALL);
+  if (cuda_ret == CUDA_SUCCESS && device_count > 0) {
+    data->ret = TRUE;
+  } else {
+    /* When CUDA runs on a MIG instance (a GPU partition), it reports the
+     * instance while GL reports the whole GPU, so cuGLGetDevices() finds no
+     * device even when interop works. Try registering a GL buffer instead. */
+    if (!gl->GenBuffers || !gst_cuda_context_push (data->context))
+      return;
 
-  if (cuda_ret != CUDA_SUCCESS || device_count == 0)
-    return FALSE;
+    gl->GenBuffers (1, &pbo);
+    gl->BindBuffer (GL_PIXEL_UNPACK_BUFFER, pbo);
+    gl->BufferData (GL_PIXEL_UNPACK_BUFFER, 16, nullptr, GL_STREAM_DRAW);
+    gl->BindBuffer (GL_PIXEL_UNPACK_BUFFER, 0);
 
-  return TRUE;
+    cuda_ret = CuGraphicsGLRegisterBuffer (&resource, pbo,
+        CU_GRAPHICS_REGISTER_FLAGS_NONE);
+    if (cuda_ret == CUDA_SUCCESS) {
+      CuGraphicsUnregisterResource (resource);
+      data->ret = TRUE;
+    }
+
+    gl->DeleteBuffers (1, &pbo);
+    gst_cuda_context_pop (nullptr);
+
+    GST_INFO_OBJECT (data->context, "No CUDA device found for %"
+        GST_PTR_FORMAT ", a GL buffer %s be registered", gl_context,
+        data->ret ? "can" : "cannot");
+  }
+
+  g_object_set_qdata (G_OBJECT (gl_context), quark,
+      GINT_TO_POINTER (data->ret ? 1 : 2));
+}
+
+/* Whether CUDA memory of @context can be shared with @gl_context */
+gboolean
+gst_cuda_context_supports_gl_interop (GstCudaContext * context,
+    GstGLContext * gl_context)
+{
+  GLInteropCheckData data = { context, FALSE };
+
+  g_return_val_if_fail (GST_IS_CUDA_CONTEXT (context), FALSE);
+  g_return_val_if_fail (GST_IS_GL_CONTEXT (gl_context), FALSE);
+
+  _init_debug ();
+
+  gst_gl_context_thread_add (gl_context,
+      (GstGLContextThreadFunc) gl_interop_check_func, &data);
+
+  return data.ret;
 }
 
 typedef struct _GLCopyData
@@ -1225,7 +1308,7 @@ gl_copy_thread_func (GstGLContext * gl_context, GLCopyData * data)
   data->ret = FALSE;
 
   /* Incompatible gl context */
-  if (!ensure_gl_interop ())
+  if (!gst_cuda_context_supports_gl_interop (context, gl_context))
     return;
 
   if (!gst_cuda_context_push (context)) {
@@ -1843,7 +1926,7 @@ _abort_on_error (CUresult result)
 
 /**
  * _gst_cuda_debug:
- * @result: CUDA result code
+ * @result: (type gint): CUDA result code
  * @cat: a #GstDebugCategory
  * @file: the file that checking the result code
  * @function: the function that checking the result code

@@ -122,6 +122,11 @@ GST_DEBUG_CATEGORY_EXTERN (adaptivedemux2_debug);
 #define DEFAULT_MIN_BITRATE 0
 #define DEFAULT_MAX_BITRATE 0
 
+#define DEFAULT_MAX_VIDEO_WIDTH 0
+#define DEFAULT_MAX_VIDEO_HEIGHT 0
+#define DEFAULT_MAX_VIDEO_FRAMERATE_N 0
+#define DEFAULT_MAX_VIDEO_FRAMERATE_D 1
+
 #define DEFAULT_MAX_BUFFERING_TIME (30 *  GST_SECOND)
 
 #define DEFAULT_BUFFERING_HIGH_WATERMARK_TIME (30 * GST_SECOND)
@@ -151,6 +156,9 @@ enum
   PROP_BUFFERING_LOW_WATERMARK_FRAGMENTS,
   PROP_CURRENT_LEVEL_TIME_VIDEO,
   PROP_CURRENT_LEVEL_TIME_AUDIO,
+  PROP_MAX_VIDEO_WIDTH,
+  PROP_MAX_VIDEO_HEIGHT,
+  PROP_MAX_VIDEO_FRAMERATE,
   PROP_LAST
 };
 
@@ -339,6 +347,16 @@ gst_adaptive_demux_set_property (GObject * object, guint prop_id,
     case PROP_RETRY_BACKOFF_MAX:
       demux->priv->retry_backoff_max = g_value_get_double (value);
       break;
+    case PROP_MAX_VIDEO_WIDTH:
+      demux->max_video_width = g_value_get_uint (value);
+      break;
+    case PROP_MAX_VIDEO_HEIGHT:
+      demux->max_video_height = g_value_get_uint (value);
+      break;
+    case PROP_MAX_VIDEO_FRAMERATE:
+      demux->max_video_framerate_n = gst_value_get_fraction_numerator (value);
+      demux->max_video_framerate_d = gst_value_get_fraction_denominator (value);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -404,6 +422,16 @@ gst_adaptive_demux_get_property (GObject * object, guint prop_id,
     case PROP_RETRY_BACKOFF_MAX:
       g_value_set_double (value, demux->priv->retry_backoff_max);
       break;
+    case PROP_MAX_VIDEO_WIDTH:
+      g_value_set_uint (value, demux->max_video_width);
+      break;
+    case PROP_MAX_VIDEO_HEIGHT:
+      g_value_set_uint (value, demux->max_video_height);
+      break;
+    case PROP_MAX_VIDEO_FRAMERATE:
+      gst_value_set_fraction (value, demux->max_video_framerate_n,
+          demux->max_video_framerate_d);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -418,6 +446,7 @@ gst_adaptive_demux_class_init (GstAdaptiveDemuxClass * klass)
   GObjectClass *gobject_class;
   GstElementClass *gstelement_class;
   GstBinClass *gstbin_class;
+  GParamSpec *pspec;
 
   gobject_class = G_OBJECT_CLASS (klass);
   gstelement_class = GST_ELEMENT_CLASS (klass);
@@ -435,11 +464,14 @@ gst_adaptive_demux_class_init (GstAdaptiveDemuxClass * klass)
   gobject_class->get_property = gst_adaptive_demux_get_property;
   gobject_class->finalize = gst_adaptive_demux_finalize;
 
-  g_object_class_install_property (gobject_class, PROP_CONNECTION_SPEED,
-      g_param_spec_uint ("connection-speed", "Connection Speed",
-          "Network connection speed to use in kbps (0 = calculate from downloaded"
-          " fragments)", 0, G_MAXUINT / 1000, DEFAULT_CONNECTION_BITRATE / 1000,
-          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+  pspec = g_param_spec_uint ("connection-speed", "Connection Speed",
+      "Network connection speed to use in kbps (0 = calculate from downloaded"
+      " fragments)", 0, G_MAXUINT / 1000, DEFAULT_CONNECTION_BITRATE / 1000,
+      G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+  gst_param_spec_set_kind (pspec, gst_structure_new (GST_PROP_KIND_BITRATE,
+          GST_PROP_KIND_FIELD_UNIT, G_TYPE_STRING,
+          GST_PROP_KIND_UNIT_KILOBITS_PER_SEC, NULL));
+  g_object_class_install_property (gobject_class, PROP_CONNECTION_SPEED, pspec);
 
   g_object_class_install_property (gobject_class, PROP_BANDWIDTH_TARGET_RATIO,
       g_param_spec_float ("bandwidth-target-ratio",
@@ -448,29 +480,98 @@ gst_adaptive_demux_class_init (GstAdaptiveDemuxClass * klass)
           0, 1, DEFAULT_BANDWIDTH_TARGET_RATIO,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
+  pspec = g_param_spec_uint ("connection-bitrate", "Connection Speed (bits/s)",
+      "Network connection speed to use (0 = automatic) (bits/s)",
+      0, G_MAXUINT, DEFAULT_CONNECTION_BITRATE,
+      G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+  gst_param_spec_set_kind (pspec, gst_structure_new (GST_PROP_KIND_BITRATE,
+          GST_PROP_KIND_FIELD_UNIT, G_TYPE_STRING,
+          GST_PROP_KIND_UNIT_BITS_PER_SEC, NULL));
   g_object_class_install_property (gobject_class, PROP_CONNECTION_BITRATE,
-      g_param_spec_uint ("connection-bitrate", "Connection Speed (bits/s)",
-          "Network connection speed to use (0 = automatic) (bits/s)",
-          0, G_MAXUINT, DEFAULT_CONNECTION_BITRATE,
-          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+      pspec);
 
-  g_object_class_install_property (gobject_class, PROP_MIN_BITRATE,
-      g_param_spec_uint ("min-bitrate", "Minimum Bitrate",
-          "Minimum bitrate to use when switching to alternates (bits/s)",
-          0, G_MAXUINT, DEFAULT_MIN_BITRATE,
-          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+  pspec = g_param_spec_uint ("min-bitrate", "Minimum Bitrate",
+      "Minimum bitrate to use when switching to alternates (bits/s)",
+      0, G_MAXUINT, DEFAULT_MIN_BITRATE,
+      G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+  gst_param_spec_set_kind (pspec, gst_structure_new (GST_PROP_KIND_BITRATE,
+          GST_PROP_KIND_FIELD_UNIT, G_TYPE_STRING,
+          GST_PROP_KIND_UNIT_BITS_PER_SEC, NULL));
+  g_object_class_install_property (gobject_class, PROP_MIN_BITRATE, pspec);
 
-  g_object_class_install_property (gobject_class, PROP_MAX_BITRATE,
-      g_param_spec_uint ("max-bitrate", "Maximum Bitrate",
-          "Maximum bitrate to use when switching to alternates (bits/s)",
-          0, G_MAXUINT, DEFAULT_MAX_BITRATE,
-          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+  pspec = g_param_spec_uint ("max-bitrate", "Maximum Bitrate",
+      "Maximum bitrate to use when switching to alternates (bits/s)",
+      0, G_MAXUINT, DEFAULT_MAX_BITRATE,
+      G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+  gst_param_spec_set_kind (pspec, gst_structure_new (GST_PROP_KIND_BITRATE,
+          GST_PROP_KIND_FIELD_UNIT, G_TYPE_STRING,
+          GST_PROP_KIND_UNIT_BITS_PER_SEC, NULL));
+  g_object_class_install_property (gobject_class, PROP_MAX_BITRATE, pspec);
 
+  pspec = g_param_spec_uint ("current-bandwidth",
+      "Current download bandwidth (bits/s)",
+      "Report of current download bandwidth (based on arriving data) (bits/s)",
+      0, G_MAXUINT, 0, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+  gst_param_spec_set_kind (pspec, gst_structure_new (GST_PROP_KIND_BITRATE,
+          GST_PROP_KIND_FIELD_UNIT, G_TYPE_STRING,
+          GST_PROP_KIND_UNIT_BITS_PER_SEC, NULL));
   g_object_class_install_property (gobject_class, PROP_CURRENT_BANDWIDTH,
-      g_param_spec_uint ("current-bandwidth",
-          "Current download bandwidth (bits/s)",
-          "Report of current download bandwidth (based on arriving data) (bits/s)",
-          0, G_MAXUINT, 0, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
+      pspec);
+
+  /**
+   * GstAdaptiveDemux2:max-video-width:
+   *
+   * Maximum width of the video variants to select. Variants with a larger
+   * width are not selected.
+   *
+   * If set, this limit takes precedence over min-bitrate property. Variants
+   * with no width information are not restricted. If no variant is within the
+   * video limits, the lowest bitrate variant is selected.
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (gobject_class, PROP_MAX_VIDEO_WIDTH,
+      g_param_spec_uint ("max-video-width", "Max video width",
+          "Max video width to select (0 = no maximum)",
+          0, G_MAXUINT, DEFAULT_MAX_VIDEO_WIDTH,
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+
+  /**
+   * GstAdaptiveDemux2:max-video-height:
+   *
+   * Maximum height of the video variants to select. Variants with a larger
+   * height are not selected.
+   *
+   * If set, this limit takes precedence over min-bitrate property. Variants
+   * with no height information are not restricted. If no variant is within the
+   * video limits, the lowest bitrate variant is selected.
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (gobject_class, PROP_MAX_VIDEO_HEIGHT,
+      g_param_spec_uint ("max-video-height", "Max video height",
+          "Max video height to select (0 = no maximum)",
+          0, G_MAXUINT, DEFAULT_MAX_VIDEO_HEIGHT,
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+
+  /**
+   * GstAdaptiveDemux2:max-video-framerate:
+   *
+   * Maximum framerate of the video variants to select. Variants with a
+   * higher framerate are not selected.
+   *
+   * If set, this limit takes precedence over min-bitrate property. Variants
+   * with no framerate information are not restricted. If no variant is within
+   * the video limits, the lowest bitrate variant is selected.
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property (gobject_class, PROP_MAX_VIDEO_FRAMERATE,
+      gst_param_spec_fraction ("max-video-framerate", "Max video framerate",
+          "Max video framerate to select (0/1 = no maximum)",
+          0, 1, G_MAXINT, 1, DEFAULT_MAX_VIDEO_FRAMERATE_N,
+          DEFAULT_MAX_VIDEO_FRAMERATE_D,
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
   g_object_class_install_property (gobject_class, PROP_MAX_BUFFERING_TIME,
       g_param_spec_uint64 ("max-buffering-time",
@@ -651,6 +752,10 @@ gst_adaptive_demux_init (GstAdaptiveDemux * demux,
   demux->connection_speed = DEFAULT_CONNECTION_BITRATE;
   demux->min_bitrate = DEFAULT_MIN_BITRATE;
   demux->max_bitrate = DEFAULT_MAX_BITRATE;
+  demux->max_video_width = DEFAULT_MAX_VIDEO_WIDTH;
+  demux->max_video_height = DEFAULT_MAX_VIDEO_HEIGHT;
+  demux->max_video_framerate_n = DEFAULT_MAX_VIDEO_FRAMERATE_N;
+  demux->max_video_framerate_d = DEFAULT_MAX_VIDEO_FRAMERATE_D;
 
   demux->max_buffering_time = DEFAULT_MAX_BUFFERING_TIME;
   demux->buffering_high_watermark_time = DEFAULT_BUFFERING_HIGH_WATERMARK_TIME;
@@ -752,7 +857,9 @@ gst_adaptive_demux_change_state (GstElement * element,
         GST_DEBUG_OBJECT (demux, "demuxer has stopped running");
       break;
     case GST_STATE_CHANGE_READY_TO_PAUSED:
+      GST_MANIFEST_LOCK (demux);
       gst_adaptive_demux_reset (demux);
+      GST_MANIFEST_UNLOCK (demux);
 
       gst_adaptive_demux_loop_start (demux->priv->scheduler_task);
       if (g_atomic_int_get (&demux->priv->have_manifest))
@@ -774,6 +881,14 @@ gst_adaptive_demux_change_state (GstElement * element,
       downloadhelper_start (demux->download_helper);
       break;
     case GST_STATE_CHANGE_PAUSED_TO_READY:
+      /* Stop the streams first. This wakes any thread waiting in
+       * gst_adaptive_demux2_stream_wait_prepared() so that it can release the
+       * scheduler and manifest locks before we stop the loop and take them. */
+      TRACKS_LOCK (demux);
+      g_queue_foreach (demux->priv->periods,
+          (GFunc) gst_adaptive_demux_period_stop_tasks, NULL);
+      TRACKS_UNLOCK (demux);
+
       gst_adaptive_demux_loop_stop (demux->priv->scheduler_task, TRUE);
       downloadhelper_stop (demux->download_helper);
 
@@ -785,7 +900,9 @@ gst_adaptive_demux_change_state (GstElement * element,
 
       gst_task_join (demux->priv->output_task);
 
+      GST_MANIFEST_LOCK (demux);
       gst_adaptive_demux_reset (demux);
+      GST_MANIFEST_UNLOCK (demux);
       break;
     default:
       break;
@@ -1070,6 +1187,12 @@ handle_incoming_manifest (GstAdaptiveDemux * demux)
       ret = FALSE;
       goto unlock_out;
     }
+
+    /* Only a local manifest may reference local files. A remote manifest
+     * must not be able to make us read file:// URIs (BaseURL, xlink:href,
+     * segment or key URLs). */
+    downloadhelper_set_allow_file_uris (demux->download_helper,
+        g_str_has_prefix (demux->manifest_uri, "file://"));
   } else {
     GST_WARNING_OBJECT (demux, "Upstream URI query failed.");
   }
@@ -1344,14 +1467,13 @@ gst_adaptive_demux_sink_event (GstPad * pad, GstObject * parent,
       struct http_headers_collector c = { demux, NULL };
 
       if (gst_structure_has_name (structure, "http-headers")) {
-        const gchar *uri = NULL;
+        const gchar *uri;
 
         /* Origin for cookies from these headers. Prefer the redirect target
          * since a redirected request's headers belong to it. */
-        gst_structure_get (structure, "redirection-uri", G_TYPE_STRING, &uri,
-            NULL);
+        uri = gst_structure_get_string (structure, "redirection-uri");
         if (uri == NULL)
-          gst_structure_get (structure, "uri", G_TYPE_STRING, &uri, NULL);
+          uri = gst_structure_get_string (structure, "uri");
         c.uri = uri;
 
         if (gst_structure_has_field (structure, "request-headers")) {
@@ -2560,6 +2682,7 @@ handle_stream_selection (GstAdaptiveDemux * demux, GList * streams,
     GST_WARNING_OBJECT (demux,
         "Stream selection while migrating between periods is not possible");
     TRACKS_UNLOCK (demux);
+    GST_ADAPTIVE_SCHEDULER_UNLOCK (demux);
     return FALSE;
   }
   /* Validate the streams and fill:
@@ -4163,4 +4286,27 @@ gst_adaptive_demux_retry_delay (GstAdaptiveDemux * self, gint retry,
   }
 
   return delay;
+}
+
+guint
+gst_adaptive_demux_clamp_bitrate (GstAdaptiveDemux * self, guint bitrate)
+{
+  GST_OBJECT_LOCK (self);
+  guint min_bitrate = self->min_bitrate;
+  guint max_bitrate = self->max_bitrate;
+  GST_OBJECT_UNLOCK (self);
+
+  if (min_bitrate > 0 && bitrate < min_bitrate) {
+    GST_LOG_OBJECT (self, "Bitrate %u adjusted due to min-bitrate : %u bps",
+        bitrate, min_bitrate);
+    bitrate = min_bitrate;
+  }
+
+  if (max_bitrate > 0 && bitrate > max_bitrate) {
+    GST_LOG_OBJECT (self, "Bitrate %u adjusted due to max-bitrate : %u bps",
+        bitrate, max_bitrate);
+    bitrate = max_bitrate;
+  }
+
+  return bitrate;
 }

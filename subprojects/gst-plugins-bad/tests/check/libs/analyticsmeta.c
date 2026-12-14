@@ -23,6 +23,35 @@
 #include <gst/check/gstcheck.h>
 #include <gst/analytics/analytics.h>
 
+static guint test_mtd_clear_count;
+
+static void
+test_mtd_clear (const GstAnalyticsMtd * mtd)
+{
+  test_mtd_clear_count++;
+}
+
+static const GstAnalyticsMtdImpl test_mtd_impl = {
+  "test",
+  NULL,
+  test_mtd_clear
+};
+
+/* mtd_meta_transform implementation that always rejects the copy, used to
+ * simulate a member mtd being dropped while merging into a group. */
+static gboolean
+test_mtd_reject_transform (GstBuffer * transbuf, GstAnalyticsMtd * transmtd,
+    GstBuffer * buffer, GQuark type, gpointer data)
+{
+  return FALSE;
+}
+
+static const GstAnalyticsMtdImpl drop_mtd_impl = {
+  "drop_test",
+  test_mtd_reject_transform,
+  NULL
+};
+
 GST_START_TEST (test_add_classification_meta)
 {
   /* Verify we can create a relation metadata
@@ -2704,6 +2733,633 @@ GST_START_TEST (test_group_mtd_iterate_member_data)
 
 GST_END_TEST;
 
+/* Test orientation metadata fields, typed retrieval and buffer copying */
+GST_START_TEST (test_orientation_mtd)
+{
+  GstBuffer *buf;
+  GstBuffer *copy;
+  GstAnalyticsRelationMeta *rmeta;
+  GstAnalyticsRelationMeta *copy_rmeta;
+  GstAnalyticsOrientationMtd orientation_mtd;
+  GstAnalyticsOrientationMtd retrieved_mtd;
+  GstAnalyticsClsMtd cls_mtd;
+  gfloat class_confidence = 1.0f;
+  GQuark class_quark = g_quark_from_static_string ("face");
+  gfloat yaw;
+  gfloat pitch;
+  gfloat confidence;
+  gboolean ret;
+
+  buf = gst_buffer_new ();
+  rmeta = gst_buffer_add_analytics_relation_meta (buf);
+  ret = gst_analytics_relation_meta_add_orientation_mtd (rmeta,
+      12.5f, -7.25f, 0.85f, &orientation_mtd);
+  fail_unless (ret);
+
+  ret = gst_analytics_orientation_mtd_get_angles (&orientation_mtd,
+      &yaw, &pitch);
+  fail_unless (ret);
+  fail_unless_equals_float (yaw, 12.5f);
+  fail_unless_equals_float (pitch, -7.25f);
+  ret = gst_analytics_orientation_mtd_get_confidence (&orientation_mtd,
+      &confidence);
+  fail_unless (ret);
+  fail_unless_equals_float (confidence, 0.85f);
+
+  ret = gst_analytics_relation_meta_get_orientation_mtd (rmeta,
+      orientation_mtd.id, &retrieved_mtd);
+  fail_unless (ret);
+  fail_unless (retrieved_mtd.meta == rmeta);
+  fail_unless_equals_int (retrieved_mtd.id, orientation_mtd.id);
+
+  ret = gst_analytics_relation_meta_add_cls_mtd (rmeta, 1,
+      &class_confidence, &class_quark, &cls_mtd);
+  fail_unless (ret);
+  fail_if (gst_analytics_relation_meta_get_orientation_mtd (rmeta,
+          cls_mtd.id, &retrieved_mtd));
+
+  copy = gst_buffer_copy_deep (buf);
+  copy_rmeta = gst_buffer_get_analytics_relation_meta (copy);
+  fail_unless (copy_rmeta != NULL);
+  ret = gst_analytics_relation_meta_get_orientation_mtd (copy_rmeta,
+      orientation_mtd.id, &retrieved_mtd);
+  fail_unless (ret);
+  ret = gst_analytics_orientation_mtd_get_angles (&retrieved_mtd, &yaw, &pitch);
+  fail_unless (ret);
+  fail_unless_equals_float (yaw, 12.5f);
+  fail_unless_equals_float (pitch, -7.25f);
+  ret = gst_analytics_orientation_mtd_get_confidence (&retrieved_mtd,
+      &confidence);
+  fail_unless (ret);
+  fail_unless_equals_float (confidence, 0.85f);
+
+  gst_buffer_unref (copy);
+  gst_buffer_unref (buf);
+}
+
+GST_END_TEST;
+
+/* Merge a buffer holding a group of keypoints into a buffer that already
+ * has an OD mtd, and verify the group's member ids are remapped */
+GST_START_TEST (test_group_mtd_id_remap_on_merge)
+{
+  GstBuffer *src_buf, *dst_buf;
+  GstAnalyticsRelationMeta *src_rmeta, *dst_rmeta;
+  GstAnalyticsGroupMtd src_group_mtd, dst_group_mtd;
+  GstAnalyticsKeypointMtd keypoint_mtd;
+  GstAnalyticsODMtd od_mtd;
+  GstAnalyticsMtd member;
+  gpointer state = NULL;
+  gboolean ret;
+  gint i, index;
+  gint expected_x[] = { 100, 110, 120 };
+  guint src_member_ids[3];
+  /* dst already has od_mtd at id 0; src copies group (src id 0 -> dst id 1)
+   * then the 3 keypoints (src ids 1,2,3 -> dst ids 2,3,4) in order */
+  guint expected_dst_member_ids[] = { 2, 3, 4 };
+
+  /* Destination buffer already has an OD mtd occupying id 0, so ids in the
+   * merged group will have to shift */
+  dst_buf = gst_buffer_new ();
+  dst_rmeta = gst_buffer_add_analytics_relation_meta (dst_buf);
+  ret = gst_analytics_relation_meta_add_od_mtd (dst_rmeta,
+      g_quark_from_string ("person"), 0, 0, 200, 200, 0.9f, &od_mtd);
+  fail_unless (ret == TRUE);
+
+  /* Source buffer has a group of 3 keypoints */
+  src_buf = gst_buffer_new ();
+  src_rmeta = gst_buffer_add_analytics_relation_meta (src_buf);
+
+  ret = gst_analytics_relation_meta_add_group_mtd_with_size (src_rmeta, 3,
+      &src_group_mtd);
+  fail_unless (ret == TRUE);
+
+  for (i = 0; i < 3; i++) {
+    ret = gst_analytics_relation_meta_add_keypoint_mtd (src_rmeta,
+        GST_ANALYTICS_KEYPOINT_DIMENSIONS_2D, expected_x[i], 0, 0,
+        GST_ANALYTICS_KEYPOINT_VISIBILITY_VISIBLE, 0.8f, &keypoint_mtd);
+    fail_unless (ret == TRUE);
+
+    ret = gst_analytics_group_mtd_add_member (&src_group_mtd, keypoint_mtd.id);
+    fail_unless (ret == TRUE);
+
+    src_member_ids[i] = keypoint_mtd.id;
+  }
+
+  /* Merge src into dst; this triggers gst_analytics_relation_meta_transform
+   * and the mtd_meta_update_ids pass */
+  ret = gst_buffer_copy_into (dst_buf, src_buf, GST_BUFFER_COPY_META, 0, -1);
+  fail_unless (ret == TRUE);
+
+  dst_rmeta = gst_buffer_get_analytics_relation_meta (dst_buf);
+  fail_unless (dst_rmeta != NULL);
+
+  /* The group's own id may also have shifted, so locate it by type rather
+   * than assuming its src-space id still applies */
+  state = NULL;
+  fail_unless (gst_analytics_relation_meta_iterate (dst_rmeta, &state,
+          gst_analytics_group_mtd_get_mtd_type (), &dst_group_mtd));
+
+  fail_unless_equals_int (gst_analytics_group_mtd_get_member_count
+      (&dst_group_mtd), 3);
+
+  /* Every member id must have been remapped away from its original src id,
+   * since the OD mtd already occupies id 0 in the destination */
+  index = 0;
+  state = NULL;
+  while (gst_analytics_group_mtd_iterate (&dst_group_mtd, &state,
+          GST_ANALYTICS_MTD_TYPE_ANY, &member)) {
+    gint x, y, z;
+    GstAnalyticsKeypointDimensions dim;
+
+    fail_if (member.id == src_member_ids[index]);
+    fail_unless_equals_int (member.id, expected_dst_member_ids[index]);
+
+    ret = gst_analytics_keypoint_mtd_get_position (
+        (GstAnalyticsKeypointMtd *) & member, &x, &y, &z, &dim);
+    fail_unless (ret == TRUE);
+    fail_unless_equals_int (x, expected_x[index]);
+
+    index++;
+  }
+  fail_unless_equals_int (index, 3);
+
+  /* Relations set on the src members (IS_PART_OF/CONTAIN) must still hold
+   * with the remapped ids in the destination buffer */
+  for (i = 0; i < 3; i++) {
+    ret = gst_analytics_group_mtd_get_member (&dst_group_mtd, i, &member);
+    fail_unless (ret == TRUE);
+
+    fail_unless (gst_analytics_relation_meta_exist (dst_rmeta, member.id,
+            dst_group_mtd.id, 1, GST_ANALYTICS_REL_TYPE_IS_PART_OF, NULL));
+    fail_unless (gst_analytics_relation_meta_exist (dst_rmeta,
+            dst_group_mtd.id, member.id, 1, GST_ANALYTICS_REL_TYPE_CONTAIN,
+            NULL));
+  }
+
+  gst_buffer_unref (src_buf);
+  gst_buffer_unref (dst_buf);
+}
+
+GST_END_TEST;
+
+/* Merging a group into a buffer with a mtd type lacking mtd_meta_update_ids
+ * must not crash */
+GST_START_TEST (test_group_mtd_merge_null_update_ids)
+{
+  GstBuffer *src_buf, *dst_buf;
+  GstAnalyticsRelationMeta *src_rmeta, *dst_rmeta;
+  GstAnalyticsGroupMtd group_mtd;
+  GstAnalyticsMtd test_mtd;
+  gboolean ret;
+
+  dst_buf = gst_buffer_new ();
+  dst_rmeta = gst_buffer_add_analytics_relation_meta (dst_buf);
+
+  /* test_mtd_impl has a NULL mtd_meta_update_ids vfunc */
+  fail_unless (gst_analytics_relation_meta_add_mtd (dst_rmeta, &test_mtd_impl,
+          0, &test_mtd) != NULL);
+
+  src_buf = gst_buffer_new ();
+  src_rmeta = gst_buffer_add_analytics_relation_meta (src_buf);
+
+  ret = gst_analytics_relation_meta_add_group_mtd_with_size (src_rmeta, 1,
+      &group_mtd);
+  fail_unless (ret == TRUE);
+
+  ret = gst_buffer_copy_into (dst_buf, src_buf, GST_BUFFER_COPY_META, 0, -1);
+  fail_unless (ret == TRUE);
+
+  gst_buffer_unref (src_buf);
+  gst_buffer_unref (dst_buf);
+}
+
+GST_END_TEST;
+
+/* Verify group ID remapping after relation meta storage grows during a merge */
+GST_START_TEST (test_group_mtd_id_remap_after_reallocation)
+{
+  GstBuffer *src_buf, *dst_buf;
+  GstAnalyticsRelationMeta *src_rmeta, *dst_rmeta;
+  GstAnalyticsGroupMtd src_group_mtd, dst_group_mtd;
+  GstAnalyticsKeypointMtd keypoint_mtd;
+  GstAnalyticsODMtd od_mtd;
+  GstAnalyticsMtd member;
+  gboolean ret;
+  guint i;
+
+  dst_buf = gst_buffer_new ();
+  dst_rmeta = gst_buffer_add_analytics_relation_meta (dst_buf);
+  ret = gst_analytics_relation_meta_add_od_mtd (dst_rmeta,
+      g_quark_from_string ("person"), 0, 0, 200, 200, 0.9f, &od_mtd);
+  fail_unless (ret == TRUE);
+
+  src_buf = gst_buffer_new ();
+  src_rmeta = gst_buffer_add_analytics_relation_meta (src_buf);
+  ret = gst_analytics_relation_meta_add_group_mtd_with_size (src_rmeta, 32,
+      &src_group_mtd);
+  fail_unless (ret == TRUE);
+
+  for (i = 0; i < 32; i++) {
+    ret = gst_analytics_relation_meta_add_keypoint_mtd (src_rmeta,
+        GST_ANALYTICS_KEYPOINT_DIMENSIONS_2D, i, 0, 0,
+        GST_ANALYTICS_KEYPOINT_VISIBILITY_VISIBLE, 0.8f, &keypoint_mtd);
+    fail_unless (ret == TRUE);
+    ret = gst_analytics_group_mtd_add_member (&src_group_mtd, keypoint_mtd.id);
+    fail_unless (ret == TRUE);
+  }
+
+  ret = gst_buffer_copy_into (dst_buf, src_buf, GST_BUFFER_COPY_META, 0, -1);
+  fail_unless (ret == TRUE);
+
+  dst_rmeta = gst_buffer_get_analytics_relation_meta (dst_buf);
+  fail_unless (dst_rmeta != NULL);
+  ret = gst_analytics_relation_meta_get_group_mtd (dst_rmeta, 1,
+      &dst_group_mtd);
+  fail_unless (ret == TRUE);
+
+  for (i = 0; i < 32; i++) {
+    ret = gst_analytics_group_mtd_get_member (&dst_group_mtd, i, &member);
+    fail_unless (ret == TRUE);
+    fail_unless_equals_int (member.id, i + 2);
+  }
+
+  gst_buffer_unref (src_buf);
+  gst_buffer_unref (dst_buf);
+}
+
+GST_END_TEST;
+
+/* A group created on a copy, referencing a keypoint copied from the source
+ * plus a keypoint added on the copy, must be correctly remapped when that
+ * copy is merged back into the original source buffer. */
+GST_START_TEST (test_group_mtd_copied_back_into_source)
+{
+  GstBuffer *src_buf, *copy_buf;
+  GstAnalyticsRelationMeta *src_rmeta, *copy_rmeta;
+  GstAnalyticsGroupMtd group_mtd;
+  GstAnalyticsKeypointMtd keypoint_mtd[2];
+  GstAnalyticsMtd member;
+  gpointer state = NULL;
+  gboolean ret;
+  gint index;
+  gint expected_x[] = { 100, 200 };
+  gint x, y, z;
+  GstAnalyticsKeypointDimensions dim;
+
+  /* Source buffer starts with a single keypoint */
+  src_buf = gst_buffer_new ();
+  src_rmeta = gst_buffer_add_analytics_relation_meta (src_buf);
+  ret = gst_analytics_relation_meta_add_keypoint_mtd (src_rmeta,
+      GST_ANALYTICS_KEYPOINT_DIMENSIONS_2D, expected_x[0], 0, 0,
+      GST_ANALYTICS_KEYPOINT_VISIBILITY_VISIBLE, 0.8f, &keypoint_mtd[0]);
+  fail_unless (ret == TRUE);
+
+  fail_unless_equals_int (gst_analytics_relation_get_length (src_rmeta), 1);
+
+  /* Copy source into a new buffer */
+  copy_buf = gst_buffer_new ();
+  ret = gst_buffer_copy_into (copy_buf, src_buf, GST_BUFFER_COPY_META, 0, -1);
+  fail_unless (ret == TRUE);
+
+  copy_rmeta = gst_buffer_get_analytics_relation_meta (copy_buf);
+  fail_unless (copy_rmeta != NULL);
+
+  /* In the copy, add a 2nd keypoint and a group referencing both */
+  ret = gst_analytics_relation_meta_add_keypoint_mtd (copy_rmeta,
+      GST_ANALYTICS_KEYPOINT_DIMENSIONS_2D, expected_x[1], 0, 0,
+      GST_ANALYTICS_KEYPOINT_VISIBILITY_VISIBLE, 0.8f, &keypoint_mtd[1]);
+  fail_unless (ret == TRUE);
+
+  ret = gst_analytics_relation_meta_add_group_mtd_with_size (copy_rmeta, 2,
+      &group_mtd);
+  fail_unless (ret == TRUE);
+  ret = gst_analytics_group_mtd_add_member (&group_mtd, keypoint_mtd[0].id);
+  fail_unless (ret == TRUE);
+  ret = gst_analytics_group_mtd_add_member (&group_mtd, keypoint_mtd[1].id);
+  fail_unless (ret == TRUE);
+
+  fail_unless_equals_int (gst_analytics_relation_get_length (copy_rmeta), 3);
+
+  /* Copy the copy's content back into the source buffer */
+  ret = gst_buffer_copy_into (src_buf, copy_buf, GST_BUFFER_COPY_META, 0, -1);
+  fail_unless (ret == TRUE);
+
+  fail_unless (src_rmeta == gst_buffer_get_analytics_relation_meta (src_buf));
+  fail_unless_equals_int (gst_analytics_relation_get_length (src_rmeta), 3);
+
+  /* The original source keypoint must still be intact */
+  fail_unless (gst_analytics_relation_meta_get_mtd (src_rmeta,
+          keypoint_mtd[0].id, gst_analytics_keypoint_mtd_get_mtd_type (),
+          &member));
+
+  /* The merged group, correctly remapped, must reference both keypoints */
+  state = NULL;
+  fail_unless (gst_analytics_relation_meta_iterate (src_rmeta, &state,
+          gst_analytics_group_mtd_get_mtd_type (), &group_mtd));
+
+  fail_unless_equals_int (gst_analytics_group_mtd_get_member_count
+      (&group_mtd), 2);
+
+  index = 0;
+  state = NULL;
+  while (gst_analytics_group_mtd_iterate (&group_mtd, &state,
+          GST_ANALYTICS_MTD_TYPE_ANY, &member)) {
+    ret = gst_analytics_keypoint_mtd_get_position (
+        (GstAnalyticsKeypointMtd *) & member, &x, &y, &z, &dim);
+    fail_unless (ret == TRUE);
+    fail_unless_equals_int (x, expected_x[index]);
+
+    index++;
+  }
+  fail_unless_equals_int (index, 2);
+
+  gst_buffer_unref (src_buf);
+  gst_buffer_unref (copy_buf);
+}
+
+GST_END_TEST;
+
+/* When one of a group's members fails to be copied over during a merge
+ * (its mtd_meta_transform rejects the copy), the corresponding member id
+ * must become an empty slot (G_MAXUINT) rather than a dangling/out-of-range
+ * id, and other members must still be remapped correctly. */
+GST_START_TEST (test_group_mtd_dropped_member_becomes_empty)
+{
+  GstBuffer *src_buf, *dst_buf;
+  GstAnalyticsRelationMeta *src_rmeta, *dst_rmeta;
+  GstAnalyticsGroupMtd src_group_mtd, dst_group_mtd;
+  GstAnalyticsKeypointMtd keypoint_mtd[3];
+  GstAnalyticsMtd drop_mtd, member;
+  gpointer state = NULL;
+  gboolean ret;
+  gint index;
+  gint expected_x[] = { 100, 110, 120 };
+
+  src_buf = gst_buffer_new ();
+  src_rmeta = gst_buffer_add_analytics_relation_meta (src_buf);
+
+  ret = gst_analytics_relation_meta_add_group_mtd_with_size (src_rmeta, 4,
+      &src_group_mtd);
+  fail_unless (ret == TRUE);
+
+  ret = gst_analytics_relation_meta_add_keypoint_mtd (src_rmeta,
+      GST_ANALYTICS_KEYPOINT_DIMENSIONS_2D, expected_x[0], 0, 0,
+      GST_ANALYTICS_KEYPOINT_VISIBILITY_VISIBLE, 0.8f, &keypoint_mtd[0]);
+  fail_unless (ret == TRUE);
+  ret = gst_analytics_group_mtd_add_member (&src_group_mtd, keypoint_mtd[0].id);
+  fail_unless (ret == TRUE);
+
+  ret = gst_analytics_relation_meta_add_keypoint_mtd (src_rmeta,
+      GST_ANALYTICS_KEYPOINT_DIMENSIONS_2D, expected_x[1], 0, 0,
+      GST_ANALYTICS_KEYPOINT_VISIBILITY_VISIBLE, 0.8f, &keypoint_mtd[1]);
+  fail_unless (ret == TRUE);
+  ret = gst_analytics_group_mtd_add_member (&src_group_mtd, keypoint_mtd[1].id);
+  fail_unless (ret == TRUE);
+
+  /* This member's mtd will be rejected during transform and must end up
+   * as an empty member slot in the destination group */
+  fail_unless (gst_analytics_relation_meta_add_mtd (src_rmeta, &drop_mtd_impl,
+          0, &drop_mtd) != NULL);
+  ret = gst_analytics_group_mtd_add_member (&src_group_mtd, drop_mtd.id);
+  fail_unless (ret == TRUE);
+
+  ret = gst_analytics_relation_meta_add_keypoint_mtd (src_rmeta,
+      GST_ANALYTICS_KEYPOINT_DIMENSIONS_2D, expected_x[2], 0, 0,
+      GST_ANALYTICS_KEYPOINT_VISIBILITY_VISIBLE, 0.8f, &keypoint_mtd[2]);
+  fail_unless (ret == TRUE);
+  ret = gst_analytics_group_mtd_add_member (&src_group_mtd, keypoint_mtd[2].id);
+  fail_unless (ret == TRUE);
+
+  dst_buf = gst_buffer_new ();
+  ret = gst_buffer_copy_into (dst_buf, src_buf, GST_BUFFER_COPY_META, 0, -1);
+  fail_unless (ret == TRUE);
+
+  dst_rmeta = gst_buffer_get_analytics_relation_meta (dst_buf);
+  fail_unless (dst_rmeta != NULL);
+
+  state = NULL;
+  fail_unless (gst_analytics_relation_meta_iterate (dst_rmeta, &state,
+          gst_analytics_group_mtd_get_mtd_type (), &dst_group_mtd));
+
+  /* The empty slot from the dropped mtd still counts towards the member
+   * count: it is not resized away, only marked empty */
+  fail_unless_equals_int (gst_analytics_group_mtd_get_member_count
+      (&dst_group_mtd), 4);
+
+  /* Direct index access: the 3rd member (index 2) must now be empty */
+  ret = gst_analytics_group_mtd_get_member (&dst_group_mtd, 2, &member);
+  fail_unless (ret == FALSE);
+
+  /* Iterating skips the empty slot and yields the 3 surviving keypoints,
+   * still correctly remapped and in their original relative order */
+  index = 0;
+  state = NULL;
+  while (gst_analytics_group_mtd_iterate (&dst_group_mtd, &state,
+          GST_ANALYTICS_MTD_TYPE_ANY, &member)) {
+    gint x, y, z;
+    GstAnalyticsKeypointDimensions dim;
+
+    ret = gst_analytics_keypoint_mtd_get_position (
+        (GstAnalyticsKeypointMtd *) & member, &x, &y, &z, &dim);
+    fail_unless (ret == TRUE);
+    fail_unless_equals_int (x, expected_x[index]);
+
+    index++;
+  }
+  fail_unless_equals_int (index, 3);
+
+  gst_buffer_unref (src_buf);
+  gst_buffer_unref (dst_buf);
+}
+
+GST_END_TEST;
+
+/* Test orientation metadata horizontal flip matrix transformation */
+GST_START_TEST (test_orientation_mtd_transform_hflip)
+{
+  GstBuffer *src_buf, *dst_buf;
+  GstAnalyticsRelationMeta *src_rmeta, *dst_rmeta;
+  GstAnalyticsOrientationMtd orientation_mtd, retrieved_mtd;
+  GstVideoInfo vinfo;
+  GstVideoRectangle rect = { 0, 0, 100, 100 };
+  GstVideoMetaTransformMatrix trans;
+  gfloat yaw, pitch, confidence;
+  gboolean ret;
+  GstMeta *src_meta;
+
+  gst_video_info_init (&vinfo);
+  gst_video_info_set_format (&vinfo, GST_VIDEO_FORMAT_I420, 100, 100);
+
+  src_buf = gst_buffer_new ();
+  src_rmeta = gst_buffer_add_analytics_relation_meta (src_buf);
+  ret = gst_analytics_relation_meta_add_orientation_mtd (src_rmeta,
+      20.0f, 10.0f, 0.9f, &orientation_mtd);
+  fail_unless (ret);
+
+  dst_buf = gst_buffer_new ();
+  gst_video_meta_transform_matrix_init (&trans, &vinfo, &rect, &vinfo, &rect);
+  trans.matrix[0][0] = -1.0f;
+
+  src_meta =
+      gst_buffer_get_meta (src_buf, GST_ANALYTICS_RELATION_META_API_TYPE);
+  fail_unless (src_meta != NULL);
+  ret = src_meta->info->transform_func (dst_buf, src_meta, src_buf,
+      gst_video_meta_transform_matrix_get_quark (), &trans);
+  fail_unless (ret);
+
+  dst_rmeta = gst_buffer_get_analytics_relation_meta (dst_buf);
+  fail_unless (dst_rmeta != NULL);
+
+  ret = gst_analytics_relation_meta_get_orientation_mtd (dst_rmeta,
+      orientation_mtd.id, &retrieved_mtd);
+  fail_unless (ret);
+  ret = gst_analytics_orientation_mtd_get_angles (&retrieved_mtd, &yaw, &pitch);
+  fail_unless (ret);
+  fail_unless_equals_float (yaw, -20.0f);
+  fail_unless_equals_float (pitch, 10.0f);
+  ret = gst_analytics_orientation_mtd_get_confidence (&retrieved_mtd,
+      &confidence);
+  fail_unless (ret);
+  fail_unless_equals_float (confidence, 0.9f);
+
+  gst_buffer_unref (dst_buf);
+  gst_buffer_unref (src_buf);
+}
+
+GST_END_TEST;
+
+/* Test orientation metadata vertical flip matrix transformation */
+GST_START_TEST (test_orientation_mtd_transform_vflip)
+{
+  GstBuffer *src_buf, *dst_buf;
+  GstAnalyticsRelationMeta *src_rmeta, *dst_rmeta;
+  GstAnalyticsOrientationMtd orientation_mtd, retrieved_mtd;
+  GstVideoInfo vinfo;
+  GstVideoRectangle rect = { 0, 0, 100, 100 };
+  GstVideoMetaTransformMatrix trans;
+  gfloat yaw, pitch, confidence;
+  gboolean ret;
+  GstMeta *src_meta;
+
+  gst_video_info_init (&vinfo);
+  gst_video_info_set_format (&vinfo, GST_VIDEO_FORMAT_I420, 100, 100);
+
+  src_buf = gst_buffer_new ();
+  src_rmeta = gst_buffer_add_analytics_relation_meta (src_buf);
+  ret = gst_analytics_relation_meta_add_orientation_mtd (src_rmeta,
+      15.0f, 12.0f, 0.85f, &orientation_mtd);
+  fail_unless (ret);
+
+  dst_buf = gst_buffer_new ();
+  gst_video_meta_transform_matrix_init (&trans, &vinfo, &rect, &vinfo, &rect);
+  trans.matrix[1][1] = -1.0f;
+
+  src_meta =
+      gst_buffer_get_meta (src_buf, GST_ANALYTICS_RELATION_META_API_TYPE);
+  fail_unless (src_meta != NULL);
+  ret = src_meta->info->transform_func (dst_buf, src_meta, src_buf,
+      gst_video_meta_transform_matrix_get_quark (), &trans);
+  fail_unless (ret);
+
+  dst_rmeta = gst_buffer_get_analytics_relation_meta (dst_buf);
+  fail_unless (dst_rmeta != NULL);
+
+  ret = gst_analytics_relation_meta_get_orientation_mtd (dst_rmeta,
+      orientation_mtd.id, &retrieved_mtd);
+  fail_unless (ret);
+  ret = gst_analytics_orientation_mtd_get_angles (&retrieved_mtd, &yaw, &pitch);
+  fail_unless (ret);
+  fail_unless_equals_float (yaw, 15.0f);
+  fail_unless_equals_float (pitch, -12.0f);
+  ret = gst_analytics_orientation_mtd_get_confidence (&retrieved_mtd,
+      &confidence);
+  fail_unless (ret);
+  fail_unless_equals_float (confidence, 0.85f);
+
+  gst_buffer_unref (dst_buf);
+  gst_buffer_unref (src_buf);
+}
+
+GST_END_TEST;
+
+static void
+orientation_test (gfloat matrix_0_0, gfloat matrix_0_1, gfloat matrix_1_0,
+    gfloat matrix_1_1,
+    gfloat in_yaw, gfloat in_pitch, gfloat out_yaw, gfloat out_pitch)
+{
+  GstBuffer *src_buf, *dst_buf;
+  GstAnalyticsRelationMeta *src_rmeta, *dst_rmeta;
+  GstAnalyticsOrientationMtd orientation_mtd, retrieved_mtd;
+  GstVideoInfo vinfo;
+  GstVideoRectangle rect = { 0, 0, 100, 100 };
+  GstVideoMetaTransformMatrix trans;
+  gfloat yaw, pitch, confidence;
+  gboolean ret;
+  GstMeta *src_meta;
+
+  gst_video_info_init (&vinfo);
+  gst_video_info_set_format (&vinfo, GST_VIDEO_FORMAT_I420, 100, 100);
+
+  src_buf = gst_buffer_new ();
+  src_rmeta = gst_buffer_add_analytics_relation_meta (src_buf);
+  ret = gst_analytics_relation_meta_add_orientation_mtd (src_rmeta,
+      in_yaw, in_pitch, 0.95f, &orientation_mtd);
+  fail_unless (ret);
+
+  dst_buf = gst_buffer_new ();
+  gst_video_meta_transform_matrix_init (&trans, &vinfo, &rect, &vinfo, &rect);
+  trans.matrix[0][0] = matrix_0_0;
+  trans.matrix[0][1] = matrix_0_1;
+  trans.matrix[1][0] = matrix_1_0;
+  trans.matrix[1][1] = matrix_1_1;
+
+  src_meta =
+      gst_buffer_get_meta (src_buf, GST_ANALYTICS_RELATION_META_API_TYPE);
+  fail_unless (src_meta != NULL);
+  ret = src_meta->info->transform_func (dst_buf, src_meta, src_buf,
+      gst_video_meta_transform_matrix_get_quark (), &trans);
+  fail_unless (ret);
+
+  dst_rmeta = gst_buffer_get_analytics_relation_meta (dst_buf);
+  fail_unless (dst_rmeta != NULL);
+
+  ret = gst_analytics_relation_meta_get_orientation_mtd (dst_rmeta,
+      orientation_mtd.id, &retrieved_mtd);
+  fail_unless (ret);
+  ret = gst_analytics_orientation_mtd_get_angles (&retrieved_mtd, &yaw, &pitch);
+  fail_unless (ret);
+  fail_unless (fabsf (yaw - out_yaw) < 0.00001f, "yaw=%f out_yaw=%f", yaw,
+      out_yaw);
+  fail_unless (fabsf (pitch - out_pitch) < 0.00001f, "pitch=%f out_pitch=%f",
+      pitch, out_pitch);
+  ret = gst_analytics_orientation_mtd_get_confidence (&retrieved_mtd,
+      &confidence);
+  fail_unless (ret);
+  fail_unless_equals_float (confidence, 0.95f);
+
+  gst_buffer_unref (dst_buf);
+  gst_buffer_unref (src_buf);
+}
+
+/* Test orientation metadata general homography matrix transformation (rotation + scale) */
+GST_START_TEST (test_orientation_mtd_transform_homography)
+{
+  /* Formula for matrix: [[s*cos(θ), -sin(θ), 0], [sin(θ), s*cos(θ), 0], [0, 0, 1]] */
+
+  /* Rotation 30° + scale 1.5 */
+  orientation_test (1.2990381057f, -0.5000000000f, 0.5000000000f, 1.2990381057f,
+      10.0f, 8.0f, 16.663803f, 5.392991f);
+
+  /* Rotation 90° */
+  orientation_test (0, 1, -1, 0, 10, 8, -8, 10);
+
+  /* Rotation 180° */
+  orientation_test (-1, 0, 0, -1, 10, 8, -10, -8);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_add_keypoint_mtd_2d)
 {
   /* Verify we can create a 2D keypoint metadata */
@@ -3450,6 +4106,402 @@ GST_START_TEST (test_mtd_semantic_tag_survives_copy)
 
 GST_END_TEST;
 
+GST_START_TEST (test_properties_mtd)
+{
+  GstBuffer *buf;
+  GstAnalyticsRelationMeta *rmeta;
+  GstAnalyticsPropertiesMtd props_mtd, props_mtd2;
+  GValue val = G_VALUE_INIT;
+  const GValue *rval;
+
+  buf = gst_buffer_new ();
+  rmeta = gst_buffer_add_analytics_relation_meta (buf);
+
+  fail_unless (gst_analytics_relation_meta_add_properties_mtd (rmeta,
+          &props_mtd));
+
+  g_value_init (&val, G_TYPE_STRING);
+  g_value_set_string (&val, "red");
+  fail_unless (gst_analytics_properties_mtd_set_value (&props_mtd, "color",
+          &val));
+  g_value_unset (&val);
+
+  fail_unless (gst_analytics_properties_mtd_has_key (&props_mtd, "color"));
+
+  g_value_init (&val, G_TYPE_DOUBLE);
+  g_value_set_double (&val, 12.5);
+  fail_unless (gst_analytics_properties_mtd_set_value (&props_mtd, "speed",
+          &val));
+  g_value_unset (&val);
+
+  fail_unless_equals_int (gst_analytics_properties_mtd_get_length (&props_mtd),
+      2);
+  fail_if (gst_analytics_properties_mtd_has_key (&props_mtd, "weight"));
+  fail_unless (gst_analytics_properties_mtd_get_value (&props_mtd,
+          "weight") == NULL);
+  fail_unless_equals_string (gst_analytics_properties_mtd_get_nth_key
+      (&props_mtd, 0), "color");
+  fail_unless_equals_string (gst_analytics_properties_mtd_get_nth_key
+      (&props_mtd, 1), "speed");
+  fail_unless (gst_analytics_properties_mtd_get_nth_key (&props_mtd,
+          2) == NULL);
+
+  rval = gst_analytics_properties_mtd_get_value (&props_mtd, "color");
+  fail_unless (G_VALUE_HOLDS_STRING (rval));
+  fail_unless_equals_string (g_value_get_string (rval), "red");
+
+  /* Replace existing value */
+  g_value_init (&val, G_TYPE_STRING);
+  g_value_set_string (&val, "blue");
+  fail_unless (gst_analytics_properties_mtd_set_value (&props_mtd, "color",
+          &val));
+  g_value_unset (&val);
+  fail_unless_equals_int (gst_analytics_properties_mtd_get_length (&props_mtd),
+      2);
+  rval = gst_analytics_properties_mtd_get_value (&props_mtd, "color");
+  fail_unless_equals_string (g_value_get_string (rval), "blue");
+
+  fail_unless (gst_analytics_properties_mtd_remove_key (&props_mtd, "color"));
+  fail_unless_equals_int (gst_analytics_properties_mtd_get_length (&props_mtd),
+      1);
+  fail_if (gst_analytics_properties_mtd_has_key (&props_mtd, "color"));
+
+  fail_unless (gst_structure_has_field_typed
+      (gst_analytics_properties_mtd_get_structure (&props_mtd), "speed",
+          G_TYPE_DOUBLE));
+
+  fail_unless (gst_analytics_relation_meta_get_properties_mtd (rmeta,
+          props_mtd.id, &props_mtd2));
+  fail_unless_equals_int (gst_analytics_properties_mtd_get_length (&props_mtd2),
+      1);
+
+  gst_buffer_unref (buf);
+}
+
+GST_END_TEST;
+
+/* Test removal leaves holes without hiding later metadata or stale relations */
+GST_START_TEST (test_remove_mtd_middle)
+{
+  GstAnalyticsRelationMetaInitParams init_params = { 3, 150 };
+  GstAnalyticsRelationMeta *rmeta;
+  GstAnalyticsMtd mtd[3], iter_mtd;
+  GstBuffer *buf;
+  gpointer state = NULL;
+  guint i;
+
+  test_mtd_clear_count = 0;
+  buf = gst_buffer_new ();
+  rmeta = gst_buffer_add_analytics_relation_meta_full (buf, &init_params);
+
+  for (i = 0; i < G_N_ELEMENTS (mtd); i++)
+    fail_unless (gst_analytics_relation_meta_add_mtd (rmeta, &test_mtd_impl,
+            sizeof (guint), &mtd[i]) != NULL);
+
+  fail_unless (gst_analytics_relation_meta_set_relation (rmeta,
+          GST_ANALYTICS_REL_TYPE_RELATE_TO, mtd[0].id, mtd[1].id));
+  fail_unless (gst_analytics_relation_meta_set_relation (rmeta,
+          GST_ANALYTICS_REL_TYPE_IS_PART_OF, mtd[1].id, mtd[2].id));
+  fail_unless (gst_analytics_relation_meta_set_relation (rmeta,
+          GST_ANALYTICS_REL_TYPE_CONTAIN, mtd[0].id, mtd[2].id));
+
+  fail_unless (gst_analytics_relation_meta_remove_mtd (rmeta, mtd[1].id));
+  fail_unless_equals_int (gst_analytics_relation_get_length (rmeta), 2);
+  fail_unless_equals_int (test_mtd_clear_count, 1);
+  fail_unless (!gst_analytics_relation_meta_get_mtd (rmeta, mtd[1].id,
+          GST_ANALYTICS_MTD_TYPE_ANY, &iter_mtd));
+  fail_unless (gst_analytics_relation_meta_get_mtd (rmeta, mtd[2].id,
+          GST_ANALYTICS_MTD_TYPE_ANY, &iter_mtd));
+
+  fail_unless (gst_analytics_relation_meta_iterate (rmeta, &state,
+          GST_ANALYTICS_MTD_TYPE_ANY, &iter_mtd));
+  fail_unless_equals_int (iter_mtd.id, mtd[0].id);
+  fail_unless (gst_analytics_relation_meta_iterate (rmeta, &state,
+          GST_ANALYTICS_MTD_TYPE_ANY, &iter_mtd));
+  fail_unless_equals_int (iter_mtd.id, mtd[2].id);
+  fail_unless (!gst_analytics_relation_meta_iterate (rmeta, &state,
+          GST_ANALYTICS_MTD_TYPE_ANY, &iter_mtd));
+
+  fail_unless_equals_int (gst_analytics_relation_meta_get_relation (rmeta,
+          mtd[0].id, mtd[1].id), GST_ANALYTICS_REL_TYPE_NONE);
+  fail_unless_equals_int (gst_analytics_relation_meta_get_relation (rmeta,
+          mtd[1].id, mtd[2].id), GST_ANALYTICS_REL_TYPE_NONE);
+  fail_unless_equals_int (gst_analytics_relation_meta_get_relation (rmeta,
+          mtd[0].id, mtd[2].id), GST_ANALYTICS_REL_TYPE_CONTAIN);
+  fail_unless (!gst_analytics_relation_meta_set_relation (rmeta,
+          GST_ANALYTICS_REL_TYPE_RELATE_TO, mtd[0].id, mtd[1].id));
+
+  gst_buffer_unref (buf);
+  fail_unless_equals_int (test_mtd_clear_count, 3);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_properties_mtd_helpers)
+{
+  GstBuffer *buf;
+  GstAnalyticsRelationMeta *rmeta;
+  GstAnalyticsPropertiesMtd props_mtd;
+  const GstStructure *s;
+  gdouble speed;
+  gint lane;
+
+  buf = gst_buffer_new ();
+  rmeta = gst_buffer_add_analytics_relation_meta (buf);
+
+  fail_unless (gst_analytics_relation_meta_add_properties_mtd (rmeta,
+          &props_mtd));
+
+  fail_unless (gst_analytics_properties_mtd_set_string (&props_mtd, "color",
+          "red"));
+  fail_unless (gst_analytics_properties_mtd_set (&props_mtd,
+          "license-plate", G_TYPE_STRING, "AB-123-CD",
+          "speed", G_TYPE_DOUBLE, 12.5, "lane", G_TYPE_INT, 3, NULL));
+
+  fail_unless_equals_int (gst_analytics_properties_mtd_get_length (&props_mtd),
+      4);
+  fail_unless_equals_string (gst_analytics_properties_mtd_get_string
+      (&props_mtd, "color"), "red");
+  fail_unless_equals_string (gst_analytics_properties_mtd_get_string
+      (&props_mtd, "license-plate"), "AB-123-CD");
+  /* Not a string */
+  fail_unless (gst_analytics_properties_mtd_get_string (&props_mtd,
+          "speed") == NULL);
+  /* Doesn't exist */
+  fail_unless (gst_analytics_properties_mtd_get_string (&props_mtd,
+          "weight") == NULL);
+
+  s = gst_analytics_properties_mtd_get_structure (&props_mtd);
+  fail_unless (gst_structure_get_double (s, "speed", &speed));
+  fail_unless_equals_float (speed, 12.5);
+  fail_unless (gst_structure_get_int (s, "lane", &lane));
+  fail_unless_equals_int (lane, 3);
+
+  /* Replace with the string helper */
+  fail_unless (gst_analytics_properties_mtd_set_string (&props_mtd, "color",
+          "blue"));
+  fail_unless_equals_string (gst_analytics_properties_mtd_get_string
+      (&props_mtd, "color"), "blue");
+  fail_unless_equals_int (gst_analytics_properties_mtd_get_length (&props_mtd),
+      4);
+
+  gst_buffer_unref (buf);
+}
+
+GST_END_TEST;
+
+/* Test adding after removal grows storage for the next monotonic ID */
+GST_START_TEST (test_remove_mtd_then_add)
+{
+  GstAnalyticsRelationMetaInitParams init_params = { 2, 150 };
+  GstAnalyticsRelationMeta *rmeta;
+  GstAnalyticsMtd mtd[3];
+  GstBuffer *buf;
+  guint i;
+
+  test_mtd_clear_count = 0;
+  buf = gst_buffer_new ();
+  rmeta = gst_buffer_add_analytics_relation_meta_full (buf, &init_params);
+
+  for (i = 0; i < 2; i++)
+    fail_unless (gst_analytics_relation_meta_add_mtd (rmeta, &test_mtd_impl,
+            sizeof (guint), &mtd[i]) != NULL);
+
+  fail_unless (gst_analytics_relation_meta_remove_mtd (rmeta, mtd[0].id));
+  fail_unless (gst_analytics_relation_meta_add_mtd (rmeta, &test_mtd_impl,
+          sizeof (guint), &mtd[2]) != NULL);
+  fail_unless_equals_int (mtd[2].id, 2);
+  fail_unless_equals_int (gst_analytics_relation_get_length (rmeta), 2);
+  fail_unless (gst_analytics_relation_meta_get_mtd (rmeta, mtd[2].id,
+          GST_ANALYTICS_MTD_TYPE_ANY, &mtd[0]));
+
+  gst_buffer_unref (buf);
+  fail_unless_equals_int (test_mtd_clear_count, 3);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_properties_mtd_relate_to_od)
+{
+  GstBuffer *buf, *buf2;
+  GstAnalyticsRelationMeta *rmeta, *rmeta2;
+  GstAnalyticsODMtd od_mtd;
+  GstAnalyticsPropertiesMtd props_mtd;
+  gpointer state = NULL;
+  gboolean ret;
+
+  buf = gst_buffer_new ();
+  rmeta = gst_buffer_add_analytics_relation_meta (buf);
+
+  ret = gst_analytics_relation_meta_add_od_mtd (rmeta,
+      g_quark_from_string ("car"), 5, 10, 50, 60, 0.85f, &od_mtd);
+  fail_unless (ret == TRUE);
+
+  ret = gst_analytics_relation_meta_add_properties_mtd (rmeta, &props_mtd);
+  fail_unless (ret == TRUE);
+
+  fail_unless (gst_analytics_properties_mtd_set_string (&props_mtd,
+          "license-plate", "AB-123-CD"));
+
+  ret = gst_analytics_relation_meta_set_relation (rmeta,
+      GST_ANALYTICS_REL_TYPE_RELATE_TO, od_mtd.id, props_mtd.id);
+  fail_unless (ret == TRUE);
+
+  /* Copy to new buffer, properties must be deep-copied */
+  buf2 = gst_buffer_new ();
+  ret = gst_buffer_copy_into (buf2, buf, GST_BUFFER_COPY_META, 0, -1);
+  fail_unless (ret == TRUE);
+  gst_buffer_unref (buf);
+
+  rmeta2 = gst_buffer_get_analytics_relation_meta (buf2);
+  fail_unless (rmeta2 != NULL);
+
+  ret = gst_analytics_relation_meta_iterate (rmeta2, &state,
+      gst_analytics_od_mtd_get_mtd_type (), &od_mtd);
+  fail_unless (ret == TRUE);
+
+  state = NULL;
+  ret = gst_analytics_relation_meta_get_direct_related (rmeta2, od_mtd.id,
+      GST_ANALYTICS_REL_TYPE_RELATE_TO,
+      gst_analytics_properties_mtd_get_mtd_type (), &state, &props_mtd);
+  fail_unless (ret == TRUE);
+
+  fail_unless_equals_string (gst_analytics_properties_mtd_get_string
+      (&props_mtd, "license-plate"), "AB-123-CD");
+
+  gst_buffer_unref (buf2);
+}
+
+GST_END_TEST;
+
+/* Test copying metadata skips holes and remaps surviving relations */
+GST_START_TEST (test_copy_metas_with_removed_mtd)
+{
+  GstAnalyticsRelationMetaInitParams init_params = { 3, 150 };
+  GstAnalyticsRelationMeta *rmeta, *rmeta2;
+  GstAnalyticsMtd mtd[3], iter_mtd[2];
+  GstBuffer *buf, *buf2;
+  gpointer state = NULL;
+  gboolean ret;
+  guint *value;
+  guint i;
+
+  test_mtd_clear_count = 0;
+  buf = gst_buffer_new ();
+  rmeta = gst_buffer_add_analytics_relation_meta_full (buf, &init_params);
+
+  for (i = 0; i < G_N_ELEMENTS (mtd); i++) {
+    value = gst_analytics_relation_meta_add_mtd (rmeta, &test_mtd_impl,
+        sizeof (guint), &mtd[i]);
+    fail_unless (value != NULL);
+    *value = i + 1;
+  }
+
+  fail_unless (gst_analytics_relation_meta_set_relation (rmeta,
+          GST_ANALYTICS_REL_TYPE_RELATE_TO, mtd[0].id, mtd[2].id));
+  fail_unless (gst_analytics_relation_meta_remove_mtd (rmeta, mtd[1].id));
+
+  buf2 = gst_buffer_new ();
+  ret = gst_buffer_copy_into (buf2, buf, GST_BUFFER_COPY_META, 0, -1);
+  fail_unless (ret);
+  rmeta2 = gst_buffer_get_analytics_relation_meta (buf2);
+  fail_unless (rmeta2 != NULL);
+  fail_unless_equals_int (gst_analytics_relation_get_length (rmeta2), 2);
+
+  for (i = 0; i < G_N_ELEMENTS (iter_mtd); i++) {
+    fail_unless (gst_analytics_relation_meta_iterate (rmeta2, &state,
+            GST_ANALYTICS_MTD_TYPE_ANY, &iter_mtd[i]));
+    value = gst_analytics_relation_meta_get_mtd_data (rmeta2, iter_mtd[i].id);
+    fail_unless_equals_int (*value, i * 2 + 1);
+  }
+  fail_unless (!gst_analytics_relation_meta_iterate (rmeta2, &state,
+          GST_ANALYTICS_MTD_TYPE_ANY, &iter_mtd[0]));
+  fail_unless_equals_int (gst_analytics_relation_meta_get_relation (rmeta2,
+          iter_mtd[0].id, iter_mtd[1].id), GST_ANALYTICS_REL_TYPE_RELATE_TO);
+
+  gst_buffer_unref (buf);
+  gst_buffer_unref (buf2);
+  fail_unless_equals_int (test_mtd_clear_count, 5);
+}
+
+GST_END_TEST;
+
+/* Test merging sibling copies deduplicates shared metadata and joins relations */
+GST_START_TEST (test_merge_copied_metas)
+{
+  GstAnalyticsRelationMeta *original_rmeta, *left_rmeta, *right_rmeta;
+  GstAnalyticsRelationMeta *merged_rmeta;
+  GstAnalyticsMtd original_mtd, left_mtd, right_mtd, iter_mtd[3];
+  GstBuffer *original, *left, *right, *merged;
+  gpointer state = NULL;
+  guint *value;
+  guint i;
+
+  original = gst_buffer_new ();
+  original_rmeta = gst_buffer_add_analytics_relation_meta (original);
+  value = gst_analytics_relation_meta_add_mtd (original_rmeta, &test_mtd_impl,
+      sizeof (guint), &original_mtd);
+  fail_unless (value != NULL);
+  *value = 1;
+
+  left = gst_buffer_new ();
+  fail_unless (gst_buffer_copy_into (left, original, GST_BUFFER_COPY_META,
+          0, -1));
+  left_rmeta = gst_buffer_get_analytics_relation_meta (left);
+  fail_unless (left_rmeta != NULL);
+  value = gst_analytics_relation_meta_add_mtd (left_rmeta, &test_mtd_impl,
+      sizeof (guint), &left_mtd);
+  fail_unless (value != NULL);
+  *value = 2;
+  fail_unless (gst_analytics_relation_meta_set_relation (left_rmeta,
+          GST_ANALYTICS_REL_TYPE_RELATE_TO, original_mtd.id, left_mtd.id));
+
+  right = gst_buffer_new ();
+  fail_unless (gst_buffer_copy_into (right, original, GST_BUFFER_COPY_META,
+          0, -1));
+  right_rmeta = gst_buffer_get_analytics_relation_meta (right);
+  fail_unless (right_rmeta != NULL);
+  value = gst_analytics_relation_meta_add_mtd (right_rmeta, &test_mtd_impl,
+      sizeof (guint), &right_mtd);
+  fail_unless (value != NULL);
+  *value = 3;
+  fail_unless (gst_analytics_relation_meta_set_relation (right_rmeta,
+          GST_ANALYTICS_REL_TYPE_CONTAIN, original_mtd.id, right_mtd.id));
+
+  merged = gst_buffer_new ();
+  fail_unless (gst_buffer_copy_into (merged, left, GST_BUFFER_COPY_META,
+          0, -1));
+  fail_unless (gst_buffer_copy_into (merged, right, GST_BUFFER_COPY_META,
+          0, -1));
+  merged_rmeta = gst_buffer_get_analytics_relation_meta (merged);
+  fail_unless (merged_rmeta != NULL);
+  fail_unless_equals_int (gst_analytics_relation_get_length (merged_rmeta), 3);
+
+  for (i = 0; i < G_N_ELEMENTS (iter_mtd); i++) {
+    fail_unless (gst_analytics_relation_meta_iterate (merged_rmeta, &state,
+            GST_ANALYTICS_MTD_TYPE_ANY, &iter_mtd[i]));
+    value = gst_analytics_relation_meta_get_mtd_data (merged_rmeta,
+        iter_mtd[i].id);
+    fail_unless_equals_int (*value, i + 1);
+  }
+  fail_unless (!gst_analytics_relation_meta_iterate (merged_rmeta, &state,
+          GST_ANALYTICS_MTD_TYPE_ANY, &iter_mtd[0]));
+
+  fail_unless_equals_int (gst_analytics_relation_meta_get_relation
+      (merged_rmeta, iter_mtd[0].id, iter_mtd[1].id),
+      GST_ANALYTICS_REL_TYPE_RELATE_TO);
+  fail_unless_equals_int (gst_analytics_relation_meta_get_relation
+      (merged_rmeta, iter_mtd[0].id, iter_mtd[2].id),
+      GST_ANALYTICS_REL_TYPE_CONTAIN);
+
+  gst_buffer_unref (original);
+  gst_buffer_unref (left);
+  gst_buffer_unref (right);
+  gst_buffer_unref (merged);
+}
+
+GST_END_TEST;
+
 static Suite *
 analyticmeta_suite (void)
 {
@@ -3466,7 +4518,9 @@ analyticmeta_suite (void)
   TCase *tc_chain_tensor_mtd;
   TCase *tc_chain_group;
   TCase *tc_chain_keypoint;
+  TCase *tc_chain_orientation;
   TCase *tc_chain_semantic_tag;
+  TCase *tc_chain_properties;
 
   s = suite_create ("Analytic Meta Library");
 
@@ -3487,6 +4541,10 @@ analyticmeta_suite (void)
   tcase_add_test (tc_chain_relation, test_cyclic_relation_meta);
   tcase_add_test (tc_chain_relation, test_verify_mtd_clear);
   tcase_add_test (tc_chain_relation, test_copy_metas);
+  tcase_add_test (tc_chain_relation, test_remove_mtd_middle);
+  tcase_add_test (tc_chain_relation, test_remove_mtd_then_add);
+  tcase_add_test (tc_chain_relation, test_copy_metas_with_removed_mtd);
+  tcase_add_test (tc_chain_relation, test_merge_copied_metas);
 
   tc_chain_od = tcase_create ("Object Detection Mtd");
   suite_add_tcase (s, tc_chain_od);
@@ -3541,6 +4599,11 @@ analyticmeta_suite (void)
   tcase_add_test (tc_chain_group, test_group_mtd_iterate_with_type_filter);
   tcase_add_test (tc_chain_group, test_group_mtd_iterate_empty);
   tcase_add_test (tc_chain_group, test_group_mtd_iterate_member_data);
+  tcase_add_test (tc_chain_group, test_group_mtd_id_remap_on_merge);
+  tcase_add_test (tc_chain_group, test_group_mtd_merge_null_update_ids);
+  tcase_add_test (tc_chain_group, test_group_mtd_id_remap_after_reallocation);
+  tcase_add_test (tc_chain_group, test_group_mtd_copied_back_into_source);
+  tcase_add_test (tc_chain_group, test_group_mtd_dropped_member_becomes_empty);
 
   tc_chain_keypoint = tcase_create ("Keypoint Mtd");
   suite_add_tcase (s, tc_chain_keypoint);
@@ -3555,6 +4618,14 @@ analyticmeta_suite (void)
   tcase_add_test (tc_chain_keypoint, test_keypoints_group_without_confidences);
   tcase_add_test (tc_chain_keypoint, test_keypoint_group_2d_vs_3d);
 
+  tc_chain_orientation = tcase_create ("Orientation Mtd");
+  suite_add_tcase (s, tc_chain_orientation);
+  tcase_add_test (tc_chain_orientation, test_orientation_mtd);
+  tcase_add_test (tc_chain_orientation, test_orientation_mtd_transform_hflip);
+  tcase_add_test (tc_chain_orientation, test_orientation_mtd_transform_vflip);
+  tcase_add_test (tc_chain_orientation,
+      test_orientation_mtd_transform_homography);
+
   tc_chain_semantic_tag = tcase_create ("Semantic Tag");
   suite_add_tcase (s, tc_chain_semantic_tag);
   tcase_add_test (tc_chain_semantic_tag, test_mtd_semantic_tag_on_od);
@@ -3563,6 +4634,12 @@ analyticmeta_suite (void)
   tcase_add_test (tc_chain_semantic_tag,
       test_mtd_semantic_tag_multiple_on_same_buffer);
   tcase_add_test (tc_chain_semantic_tag, test_mtd_semantic_tag_survives_copy);
+
+  tc_chain_properties = tcase_create ("Properties");
+  suite_add_tcase (s, tc_chain_properties);
+  tcase_add_test (tc_chain_properties, test_properties_mtd);
+  tcase_add_test (tc_chain_properties, test_properties_mtd_helpers);
+  tcase_add_test (tc_chain_properties, test_properties_mtd_relate_to_od);
 
   return s;
 }

@@ -1013,6 +1013,11 @@ gst_h264_parse_process_nal (GstH264Parse * h264parse, GstH264NalUnit * nalu)
     return TRUE;
   }
 
+  if (G_UNLIKELY (nalu->data[nalu->offset] & 0x80)) {
+    GST_WARNING_OBJECT (h264parse, "NAL has forbidden_zero_bit set");
+    return FALSE;
+  }
+
   /* we have a peek as well */
   nal_type = nalu->type;
 
@@ -1524,6 +1529,8 @@ gst_h264_parse_handle_frame (GstBaseParse * parse,
           goto skip;
         }
         break;
+      case GST_H264_PARSER_BROKEN_DATA:
+        goto broken;
       case GST_H264_PARSER_NO_NAL:
         /* we don't have enough bytes to make any decisions yet */
         goto more;
@@ -1554,6 +1561,18 @@ gst_h264_parse_handle_frame (GstBaseParse * parse,
         /* In NAL alignment, assume the NAL is broken */
         if (h264parse->in_align == GST_H264_PARSE_ALIGN_NAL ||
             h264parse->in_align == GST_H264_PARSE_ALIGN_AU) {
+          /* There is no start code between current_off and the end of the
+           * buffer. gst_h264_parser_identify_nalu() leaves nalu zeroed in
+           * that case, so it still describes the previous NAL (or nothing at
+           * all when this is the first iteration of a resumed parse). Make it
+           * describe the unparseable tail instead, so that "broken" below
+           * skips all of it at the start of a frame, or terminates the AU
+           * right after the last good NAL. Terminating at a stale sc_offset
+           * of 0 finishes a zero-sized frame, which leaves baseparse with a
+           * consumed frame->buffer leading to a crash. */
+          nalu.sc_offset = current_off;
+          nalu.offset = size;
+          nalu.size = 0;
           goto broken;
         }
         goto more;
@@ -1617,6 +1636,12 @@ gst_h264_parse_handle_frame (GstBaseParse * parse,
 
     GST_DEBUG_OBJECT (h264parse, "%p complete nal found. Off: %u, Size: %u",
         data, nalu.offset, nalu.size);
+
+    if (G_UNLIKELY (nalu.data[nalu.offset] & 0x80)) {
+      GST_WARNING_OBJECT (h264parse, "NAL has forbidden_zero_bit set");
+      /* Keep any complete NALs collected before this malformed one. */
+      goto broken;
+    }
 
     if (gst_h264_parse_collect_nal (h264parse, &nalu)) {
       h264parse->aud_needed = TRUE;
@@ -2336,6 +2361,19 @@ gst_h264_parse_update_src_caps (GstH264Parse * h264parse, GstCaps * caps)
       fps_num = vui->time_scale;
       /* We need a framerate, this is a field rate */
       fps_den = vui->num_units_in_tick * 2;
+
+      /* time_scale and num_units_in_tick are 32-bit unsigned in the
+       * bitstream, so they can exceed the range of the gint used for the
+       * framerate, and num_units_in_tick * 2 can wrap. Such values are
+       * not a valid framerate; treat them as unknown. */
+      if (fps_num <= 0 || fps_den <= 0) {
+        if (fps_num != 0 || fps_den != 1) {
+          GST_INFO_OBJECT (h264parse, "Invalid framerate %d/%d from timing "
+              "information; using 0/1", fps_num, fps_den);
+        }
+        fps_num = 0;
+        fps_den = 1;
+      }
     }
 
     /* Checks whether given framerate makes sense or not
@@ -2345,7 +2383,7 @@ gst_h264_parse_update_src_caps (GstH264Parse * h264parse, GstCaps * caps)
     if (fps_num > 0 && fps_den > 0 && sps->width > 0 && sps->height > 0 &&
         sps->vui_parameters_present_flag &&
         sps->vui_parameters.timing_info_present_flag) {
-      guint luma_samples = sps->width * sps->height;
+      guint64 luma_samples = (guint64) sps->width * sps->height;
       guint max_samples = get_max_samples_per_second (sps);
       gdouble max_fps, cur_fps;
 
@@ -2382,23 +2420,38 @@ gst_h264_parse_update_src_caps (GstH264Parse * h264parse, GstCaps * caps)
       }
     }
 
-    if (vui->video_signal_type_present_flag &&
-        vui->colour_description_present_flag) {
+    if (vui->video_signal_type_present_flag) {
       GstVideoColorimetry ci = { 0, };
       gchar *old_colorimetry = NULL;
 
-      ci.matrix = gst_video_color_matrix_from_iso (vui->matrix_coefficients);
-      ci.transfer =
-          gst_video_transfer_function_from_iso (vui->transfer_characteristics);
-      ci.primaries = gst_video_color_primaries_from_iso (vui->colour_primaries);
+      /* video_full_range_flag is signalled by video_signal_type_present_flag
+       * alone, independently of colour_description_present_flag. */
+      if (vui->video_full_range_flag)
+        ci.range = GST_VIDEO_COLOR_RANGE_0_255;
+      else
+        ci.range = GST_VIDEO_COLOR_RANGE_16_235;
 
-      if (ci.matrix != GST_VIDEO_COLOR_MATRIX_UNKNOWN
-          && ci.transfer != GST_VIDEO_TRANSFER_UNKNOWN
-          && ci.primaries != GST_VIDEO_COLOR_PRIMARIES_UNKNOWN) {
-        if (vui->video_full_range_flag)
-          ci.range = GST_VIDEO_COLOR_RANGE_0_255;
-        else
-          ci.range = GST_VIDEO_COLOR_RANGE_16_235;
+      if (vui->colour_description_present_flag) {
+        ci.matrix = gst_video_color_matrix_from_iso (vui->matrix_coefficients);
+        ci.transfer =
+            gst_video_transfer_function_from_iso
+            (vui->transfer_characteristics);
+        ci.primaries =
+            gst_video_color_primaries_from_iso (vui->colour_primaries);
+      } else {
+        /* No colour description present: guess matrix/transfer/primaries from
+         * the resolution (matching GstVideoInfo's default colorimetry) so that
+         * downstream gets a complete colorimetry instead of a partial one with
+         * unknown fields, which can break negotiation. */
+        if (h264parse->height > 576) {
+          ci.matrix = GST_VIDEO_COLOR_MATRIX_BT709;
+          ci.transfer = GST_VIDEO_TRANSFER_BT709;
+          ci.primaries = GST_VIDEO_COLOR_PRIMARIES_BT709;
+        } else {
+          ci.matrix = GST_VIDEO_COLOR_MATRIX_BT601;
+          ci.transfer = GST_VIDEO_TRANSFER_BT601;
+          ci.primaries = GST_VIDEO_COLOR_PRIMARIES_SMPTE170M;
+        }
       }
 
       old_colorimetry =
@@ -3227,10 +3280,11 @@ gst_h264_parse_create_pic_timing_sei (GstH264Parse * h264parse,
     return NULL;
   }
 
-  if (h264parse->align != GST_H264_PARSE_ALIGN_NAL && sei_end < 0) {
-    GST_ELEMENT_WARNING (h264parse, STREAM, NOT_IMPLEMENTED, (NULL),
-        ("timecode update was requested but end of pic_timing SEI not found"));
-  }
+  /* The end position is recorded from the start of the NAL that follows the
+   * SEI. An SEI that is the last NAL of the access unit has no such NAL, and
+   * the access unit then ends with the SEI itself. */
+  if (h264parse->align != GST_H264_PARSE_ALIGN_NAL && sei_end < 0)
+    sei_end = (gint) gst_buffer_get_size (buffer);
 
   g_assert (h264parse->sei_pic_struct <=
       GST_H264_SEI_PIC_STRUCT_FRAME_TRIPLING);

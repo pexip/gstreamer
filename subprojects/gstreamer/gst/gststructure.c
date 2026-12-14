@@ -192,7 +192,7 @@ typedef struct
 
 #define IS_MUTABLE(structure) \
     (!GST_STRUCTURE_REFCOUNT(structure) || \
-     g_atomic_int_get (GST_STRUCTURE_REFCOUNT(structure)) == 1)
+     g_atomic_ref_count_compare ((gatomicrefcount *) GST_STRUCTURE_REFCOUNT(structure), 1))
 
 #define IS_TAGLIST(structure) \
     (((const GstIdStrPrivate *) GST_STRUCTURE_NAME (structure))->s.string_type.t == 0 && \
@@ -3282,7 +3282,7 @@ gst_structure_serialize_full (const GstStructure * structure,
 
 static gboolean
 gst_structure_parse_field (gchar * str,
-    gchar ** after, GstStructureField * field)
+    gchar ** after, GstStructureField * field, gint depth)
 {
   gchar *name;
   gchar *name_end;
@@ -3316,7 +3316,7 @@ gst_structure_parse_field (gchar * str,
   *name_end = c;
 
   if (G_UNLIKELY (!_priv_gst_value_parse_value (s, &s, &field->value,
-              G_TYPE_INVALID, NULL))) {
+              G_TYPE_INVALID, NULL, depth))) {
     GST_WARNING ("failed to parse value %s", str);
     return FALSE;
   }
@@ -3327,10 +3327,11 @@ gst_structure_parse_field (gchar * str,
 
 gboolean
 priv_gst_structure_parse_name (gchar * str, gchar ** start, gchar ** end,
-    gchar ** next, gboolean check_valid)
+    gchar ** next)
 {
   char *w;
   char *r;
+  gchar save;
 
   r = str;
 
@@ -3346,16 +3347,18 @@ priv_gst_structure_parse_name (gchar * str, gchar ** start, gchar ** end,
     return FALSE;
   }
 
-  if (check_valid) {
-    gchar save = *w;
+  /* Reject names that gst_structure_new_empty() would refuse. Callers pass
+   * untrusted input, and the precondition check in gst_structure_new_empty()
+   * is a programming-contract check, not input validation: it aborts debug
+   * builds and is compiled out when G_DISABLE_CHECKS is set. */
+  save = *w;
 
-    *w = '\0';
-    if (!gst_structure_validate_name (*start)) {
-      *w = save;
-      return FALSE;
-    }
+  *w = '\0';
+  if (!gst_structure_validate_name (*start)) {
     *w = save;
+    return FALSE;
   }
+  *w = save;
 
   *end = w;
   *next = r;
@@ -3365,7 +3368,7 @@ priv_gst_structure_parse_name (gchar * str, gchar ** start, gchar ** end,
 
 gboolean
 priv_gst_structure_parse_fields (gchar * str, gchar ** end,
-    GstStructure * structure)
+    GstStructure * structure, gint depth)
 {
   gchar *r;
   GstStructureField field;
@@ -3403,7 +3406,7 @@ priv_gst_structure_parse_fields (gchar * str, gchar ** end,
     }
 
     memset (&field, 0, sizeof (field));
-    if (G_UNLIKELY (!gst_structure_parse_field (r, &r, &field))) {
+    if (G_UNLIKELY (!gst_structure_parse_field (r, &r, &field, depth))) {
       GST_WARNING ("Failed to parse field, r=%s", r);
       return FALSE;
     }
@@ -3460,6 +3463,12 @@ gst_structure_new_from_string (const gchar * string)
 GstStructure *
 gst_structure_from_string (const gchar * string, gchar ** end)
 {
+  return priv_gst_structure_from_string (string, end, 1);
+}
+
+GstStructure *
+priv_gst_structure_from_string (const gchar * string, gchar ** end, gint depth)
+{
   char *name;
   char *copy;
   char *w;
@@ -3469,10 +3478,13 @@ gst_structure_from_string (const gchar * string, gchar ** end)
 
   g_return_val_if_fail (string != NULL, NULL);
 
+  if (_priv_gst_value_parse_depth_exceeded (depth))
+    return NULL;
+
   copy = g_strdup (string);
   r = copy;
 
-  if (!priv_gst_structure_parse_name (r, &name, &w, &r, FALSE))
+  if (!priv_gst_structure_parse_name (r, &name, &w, &r))
     goto error;
 
   save = *w;
@@ -3483,7 +3495,7 @@ gst_structure_from_string (const gchar * string, gchar ** end)
   if (G_UNLIKELY (structure == NULL))
     goto error;
 
-  if (!priv_gst_structure_parse_fields (r, &r, structure))
+  if (!priv_gst_structure_parse_fields (r, &r, structure, depth))
     goto error;
 
   if (end)

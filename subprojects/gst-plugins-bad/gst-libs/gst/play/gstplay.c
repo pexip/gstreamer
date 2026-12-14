@@ -163,10 +163,13 @@ struct _GstPlay
   GCond cond;
   GMainContext *context;
   GMainLoop *loop;
+  gboolean dispose_deferred;    /* Only accessed from the GstPlay thread */
 
   GstBus *api_bus;
 
   GstElement *playbin;
+  GstPad *video_sink_pad;
+  gulong video_sink_caps_handler;
   GstBus *bus;
   GstState target_state, current_state;
   gboolean is_live, is_eos;
@@ -470,7 +473,19 @@ gst_play_dispose (GObject * object)
 
   GST_TRACE_OBJECT (self, "Stopping main thread");
 
-  gst_bus_set_flushing (self->api_bus, TRUE);
+  if (self->api_bus)
+    gst_bus_set_flushing (self->api_bus, TRUE);
+
+  /* The last reference was dropped from the GstPlay thread itself, which is
+   * still running one of our callbacks. Keep the object alive until
+   * gst_play_main() is done with it and drops this reference. */
+  if (self->thread == g_thread_self () && !self->dispose_deferred) {
+    GST_DEBUG_OBJECT (self, "Disposed from the GstPlay thread, deferring");
+    self->dispose_deferred = TRUE;
+    g_main_loop_quit (self->loop);
+    gst_object_ref (self);
+    return;
+  }
 
   if (self->loop) {
     g_main_loop_quit (self->loop);
@@ -1385,6 +1400,22 @@ notify_caps_cb (G_GNUC_UNUSED GObject * object,
   check_video_dimensions_changed (self);
 }
 
+/* Only called on the GstPlay main thread. */
+static void
+watch_video_sink_pad (GstPlay * self, GstPad * pad)
+{
+  if (self->video_sink_pad == pad)
+    return;
+
+  if (self->video_sink_pad)
+    g_clear_signal_handler (&self->video_sink_caps_handler,
+        self->video_sink_pad);
+  gst_object_replace ((GstObject **) & self->video_sink_pad, GST_OBJECT (pad));
+  if (pad)
+    self->video_sink_caps_handler = g_signal_connect (pad, "notify::caps",
+        (GCallback) notify_caps_cb, self);
+}
+
 static void
 on_duration_changed (GstPlay * self, GstClockTime duration)
 {
@@ -1447,7 +1478,7 @@ state_changed_cb (G_GNUC_UNUSED GstBus * bus, GstMessage * msg,
     if (old_state == GST_STATE_READY && new_state == GST_STATE_PAUSED
         && pending_state == GST_STATE_VOID_PENDING) {
       GstElement *video_sink;
-      GstPad *video_sink_pad;
+      GstPad *video_sink_pad = NULL;
       gint64 duration = -1;
 
       GST_DEBUG_OBJECT (self, "Initial PAUSED - pre-rolled");
@@ -1463,15 +1494,11 @@ state_changed_cb (G_GNUC_UNUSED GstBus * bus, GstMessage * msg,
 
       if (video_sink) {
         video_sink_pad = gst_element_get_static_pad (video_sink, "sink");
-
-        if (video_sink_pad) {
-          g_signal_connect (video_sink_pad, "notify::caps",
-              (GCallback) notify_caps_cb, self);
-          gst_object_unref (video_sink_pad);
-        }
         gst_object_unref (video_sink);
       }
 
+      watch_video_sink_pad (self, video_sink_pad);
+      gst_clear_object (&video_sink_pad);
       check_video_dimensions_changed (self);
       if (gst_element_query_duration (self->playbin, GST_FORMAT_TIME,
               &duration)) {
@@ -2766,6 +2793,7 @@ gst_play_main (gpointer data)
 
   self->target_state = GST_STATE_NULL;
   self->current_state = GST_STATE_NULL;
+  watch_video_sink_pad (self, NULL);
   if (self->playbin) {
     gst_element_set_state (self->playbin, GST_STATE_NULL);
     gst_object_unref (self->playbin);
@@ -2773,6 +2801,9 @@ gst_play_main (gpointer data)
   }
 
   GST_TRACE_OBJECT (self, "Stopped main thread");
+
+  if (self->dispose_deferred)
+    gst_object_unref (self);
 
   return NULL;
 }

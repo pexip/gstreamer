@@ -18,6 +18,7 @@
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301  USA
 import overrides_hack
 import sys
+import warnings
 from common import TestCase, unittest
 from gi.repository import Gst
 import gi
@@ -44,6 +45,13 @@ class TimeArgsTest(TestCase):
 
 
 class TestCaps(TestCase):
+
+    def test_new_no_deprecation_warning(self):
+        Gst.init(None)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            caps = Gst.Caps("foo")
+        self.assertEqual(caps.to_string(), "foo")
 
     def test_writable_make_writable_no_copy(self):
         Gst.init(None)
@@ -178,6 +186,17 @@ class TestCaps(TestCase):
 
 
 class TestStructure(TestCase):
+
+    def test_new_no_deprecation_warning(self):
+        Gst.init(None)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            s1 = Gst.Structure("foo, bar=1")
+            s2 = Gst.Structure("foo", bar=1)
+            s3 = Gst.Structure(s1)
+        self.assertEqual(s1.to_string(), "foo, bar=(int)1;")
+        self.assertEqual(s2.to_string(), "foo, bar=(int)1;")
+        self.assertEqual(s3.to_string(), "foo, bar=(int)1;")
 
     def test_new(self):
         Gst.init(None)
@@ -315,6 +334,38 @@ class TestBuffer(TestCase):
             self.assertEqual(info.data[0], 42)
         with self.assertRaises(ValueError):
             info.data[0]
+
+    def test_custom_meta(self):
+        Gst.init(None)
+        Gst.Meta.register_custom_simple("test-custom-meta")
+        buf = Gst.Buffer.new()
+
+        meta = buf.add_custom_meta("test-custom-meta")
+        s = meta.get_structure()
+        s["one"] = 1
+        s["two"] = "two"
+
+        meta = buf.get_custom_meta("test-custom-meta")
+        s = meta.get_structure()
+        self.assertEqual(s.get_name(), "test-custom-meta")
+        self.assertEqual(s["one"], 1)
+        self.assertEqual(s["two"], "two")
+
+        make_not_writable = buf.mini_object
+        meta = buf.get_custom_meta("test-custom-meta")
+        with self.assertRaises(Gst.NotWritableStructure):
+            meta.get_structure()["three"] = 3
+        del make_not_writable
+
+        self.assertIsInstance(meta, Gst.CustomMeta)
+        self.assertTrue(meta.has_name("test-custom-meta"))
+        self.assertTrue(Gst.CustomMeta.has_name(meta, "test-custom-meta"))
+
+        # The structure keeps the buffer alive
+        s = meta.get_structure()
+        del meta
+        del buf
+        self.assertEqual(s["one"], 1)
 
 
 class TestPadProbe(TestCase):

@@ -290,22 +290,70 @@ typedef struct _GstLineCache GstLineCache;
 
 #define SCALE    (8)
 #define SCALE_F  ((float) (1 << SCALE))
+/* half a unit, to round rather than truncate in video_orc_matrix8() */
+#define MATRIX8_ROUND (1 << (SCALE - 1))
 
 typedef struct _MatrixData MatrixData;
 
+// A conversion matrix to be applied to translate from the input components
+// to the output components.
+//
+// For example, this is what the double matrix may look like when going from AYUV
+// to ARGB (full range):
+//
+//    Y        U         V         offset
+// R [1.000000 0.000000 1.400000 -179.200011]
+// G [1.000000 -0.331864 -0.711864 133.597296]
+// B [1.000000 1.780000 0.000000 -227.840013]
+//
+// This row is unused in practice:
+// A [0.000000 0.000000  0.000000  1.000000]
+//
+// Walkthrough of the conversion of a bright red AYUV pixel:
+// pixel value: (0xff, 0x4c, 0x55, 0xff) == (255, 76, 85, 255)
+//
+// Red component:
+// (1.000000 * 76) + (0.000000 * 85) + (1.400000 * 255) + (-179.200011) = 253.79 (~= 254)
+// Green component:
+// (1.000000 * 76) + (-0.331864 * 85) + (-0.711864 * 255) + (133.597296) = -0.13 (clamped to 0)
+// Blue component:
+// (1.000000 * 76) + (1.780000 * 85) + (0.000000 * 255) + (-227.840013) = -0.54 (clamped to 0)
+//
+// This results in a RGB pixel value of (0xfe, 0x00, 0x00)
+//
+// The contents of the matrix are computed by accumulating operations, for instance application
+// of input colorimetry range, then (optionally) conversion to RGB, then (optionally) conversion
+// to YUV and finally application of output colorimetry range. This means the matrix can be applied
+// only once, instead of going through all these steps one at a time.
+//
+// The double matrix (dm) is not applied as is, as performing integer arithmetics is faster, the
+// matrix that is used is the integer matrix (im), computed by shifting dm to a wider domain. This
+// introduces some rounding accuracy error.
+//
+// When going through the fast paths, the translation column isn't actually used, instead the
+// conversion routines center on 128 before applying the conversion, then add the offset back
+// at the end. This is significantly faster, but results in some inaccuracy as well, which is
+// only within an acceptable range because the currently supported ranges are mostly centered
+// on 128 too (0_255 and 0_235).
 struct _MatrixData
 {
+  // The double matrix, accumulates conversion operations
   gdouble dm[4][4];
+  // The integer matrix, a scaled version of the double matrix
   gint im[4][4];
   gint width;
+  // When going through video_orc_matrix8, the columns of the matrix are stored in
+  // these fields and passed as parameters
   guint64 orc_p1;
   guint64 orc_p2;
   guint64 orc_p3;
   guint64 orc_p4;
+  // When the matrix does not clip, look up tables are stored in these fields
   gint64 *t_r;
   gint64 *t_g;
   gint64 *t_b;
   gint64 t_c;
+  // The function called to apply the matrix
   void (*matrix_func) (MatrixData * data, gpointer pixels);
 };
 
@@ -797,6 +845,7 @@ get_opt_enum (GstVideoConverter * convert, const gchar * opt, GType type,
 #define DEFAULT_OPT_DITHER_METHOD GST_VIDEO_DITHER_BAYER
 #define DEFAULT_OPT_DITHER_QUANTIZATION 1
 #define DEFAULT_OPT_ASYNC_TASKS FALSE
+#define DEFAULT_OPT_USE_FASTPATHS TRUE
 
 #define GET_OPT_FILL_BORDER(c) get_opt_bool(c, \
     GST_VIDEO_CONVERTER_OPT_FILL_BORDER, DEFAULT_OPT_FILL_BORDER)
@@ -829,6 +878,8 @@ get_opt_enum (GstVideoConverter * convert, const gchar * opt, GType type,
     GST_VIDEO_CONVERTER_OPT_DITHER_QUANTIZATION, DEFAULT_OPT_DITHER_QUANTIZATION)
 #define GET_OPT_ASYNC_TASKS(c) get_opt_bool(c, \
     GST_VIDEO_CONVERTER_OPT_ASYNC_TASKS, DEFAULT_OPT_ASYNC_TASKS)
+#define GET_OPT_USE_FASTPATHS(c) get_opt_bool(c, \
+    GST_VIDEO_CONVERTER_OPT_USE_FASTPATHS, DEFAULT_OPT_USE_FASTPATHS)
 
 #define CHECK_ALPHA_COPY(c) (GET_OPT_ALPHA_MODE(c) == GST_VIDEO_ALPHA_MODE_COPY)
 #define CHECK_ALPHA_SET(c) (GET_OPT_ALPHA_MODE(c) == GST_VIDEO_ALPHA_MODE_SET)
@@ -1164,17 +1215,20 @@ _custom_video_orc_matrix8 (guint8 * ORC_RESTRICT d1,
   a23 = (gint16) (p4 >> 48);
 
   for (i = 0; i < n; i++) {
-    r = s1[i * 4 + 1];
-    g = s1[i * 4 + 2];
-    b = s1[i * 4 + 3];
+    r = s1[i * 4 + 1] - 128;
+    g = s1[i * 4 + 2] - 128;
+    b = s1[i * 4 + 3] - 128;
 
-    y = ((a00 * r + a01 * g + a02 * b) >> SCALE) + a03;
-    u = ((a10 * r + a11 * g + a12 * b) >> SCALE) + a13;
-    v = ((a20 * r + a21 * g + a22 * b) >> SCALE) + a23;
+    y = ((a00 * r) >> SCALE) + ((a01 * g) >> SCALE) + ((a02 * b) >> SCALE) +
+        a03;
+    u = ((a10 * r) >> SCALE) + ((a11 * g) >> SCALE) + ((a12 * b) >> SCALE) +
+        a13;
+    v = ((a20 * r) >> SCALE) + ((a21 * g) >> SCALE) + ((a22 * b) >> SCALE) +
+        a23;
 
-    d1[i * 4 + 1] = CLAMP (y, 0, 255);
-    d1[i * 4 + 2] = CLAMP (u, 0, 255);
-    d1[i * 4 + 3] = CLAMP (v, 0, 255);
+    d1[i * 4 + 1] = CLAMP (y, -128, 127) + 128;
+    d1[i * 4 + 2] = CLAMP (u, -128, 127) + 128;
+    d1[i * 4 + 3] = CLAMP (v, -128, 127) + 128;
   }
 }
 
@@ -1206,28 +1260,6 @@ video_converter_matrix8_table (MatrixData * data, gpointer pixels)
     p[i + 2] = x >> (16 + SCALE);
     p[i + 3] = x >> (0 + SCALE);
   }
-}
-
-static void
-video_converter_matrix8_AYUV_ARGB (MatrixData * data, gpointer pixels)
-{
-  gpointer d = pixels;
-
-  video_orc_convert_AYUV_ARGB (d, 0, pixels, 0,
-      data->im[0][0], data->im[0][2],
-      data->im[2][1], data->im[1][1], data->im[1][2], data->width, 1);
-}
-
-static gboolean
-is_ayuv_to_rgb_matrix (MatrixData * data)
-{
-  if (data->im[0][0] != data->im[1][0] || data->im[1][0] != data->im[2][0])
-    return FALSE;
-
-  if (data->im[0][1] != 0 || data->im[2][2] != 0)
-    return FALSE;
-
-  return TRUE;
 }
 
 static gboolean
@@ -1365,6 +1397,23 @@ is_float_format (GstVideoFormat format)
   return GST_VIDEO_FORMAT_INFO_IS_FLOAT (finfo);
 }
 
+/* video_orc_matrix8() works on values recentred around 128 and truncates each
+ * product term on its own, so the translation column has to absorb both the
+ * recentring and a rounding bias for every truncation that can lose a bit. */
+static gint
+matrix8_offset (MatrixData * data, gint row)
+{
+  gint i, sum = 0, bias = MATRIX8_ROUND;
+
+  for (i = 0; i < 3; i++) {
+    sum += data->im[row][i];
+    if (data->im[row][i] != 0)
+      bias += MATRIX8_ROUND;
+  }
+
+  return ((data->im[row][3] + 128 * sum + bias) >> SCALE) - 128;
+}
+
 static void
 prepare_matrix (GstVideoConverter * convert, MatrixData * data)
 {
@@ -1385,11 +1434,7 @@ prepare_matrix (GstVideoConverter * convert, MatrixData * data)
   color_matrix_convert (data);
 
   if (convert->current_bits == 8) {
-    if (!convert->unpack_rgb && convert->pack_rgb
-        && is_ayuv_to_rgb_matrix (data)) {
-      GST_LOG ("use fast AYUV -> RGB matrix");
-      data->matrix_func = video_converter_matrix8_AYUV_ARGB;
-    } else if (is_no_clip_matrix (data)) {
+    if (is_no_clip_matrix (data)) {
       GST_LOG ("use 8bit table");
       data->matrix_func = video_converter_matrix8_table;
       videoconvert_convert_init_tables (data);
@@ -1409,9 +1454,9 @@ prepare_matrix (GstVideoConverter * convert, MatrixData * data)
           (((guint64) (guint16) data->im[1][2]) << 32) |
           (((guint64) (guint16) data->im[0][2]) << 16);
 
-      a03 = data->im[0][3] >> SCALE;
-      a13 = data->im[1][3] >> SCALE;
-      a23 = data->im[2][3] >> SCALE;
+      a03 = matrix8_offset (data, 0);
+      a13 = matrix8_offset (data, 1);
+      a23 = matrix8_offset (data, 2);
 
       data->orc_p4 = (((guint64) (guint16) a23) << 48) |
           (((guint64) (guint16) a13) << 32) | (((guint64) (guint16) a03) << 16);
@@ -2535,6 +2580,7 @@ setup_borderline (GstVideoConverter * convert)
     gint strides[GST_VIDEO_MAX_PLANES];
     gsize alloc_stride;
     gfloat border_float[4] = { 0, };
+    guint16 border_ayuv64[4] = { 0, };
 
     if (convert->unpack_bits > 16 || convert->pack_bits > 16)
       alloc_stride = sizeof (guint32) * 4 * width;
@@ -2588,19 +2634,33 @@ setup_borderline (GstVideoConverter * convert)
         v = (r * cm.im[2][0] + g * cm.im[2][1] + b * cm.im[2][2] +
             cm.im[2][3]) >> SCALE;
 
-        a = CLAMP (a, 0, 255);
-        y = CLAMP (y, 0, 255);
-        u = CLAMP (u, 0, 255);
-        v = CLAMP (v, 0, 255);
+        if (convert->pack_bits == 16) {
+          a |= (a << 8);
+          border_ayuv64[0] = CLAMP (a, 0, G_MAXUINT16);
+          border_ayuv64[1] = CLAMP (y, 0, G_MAXUINT16);
+          border_ayuv64[2] = CLAMP (u, 0, G_MAXUINT16);
+          border_ayuv64[3] = CLAMP (v, 0, G_MAXUINT16);
+        } else {
+          y = CLAMP (y, 0, 255);
+          u = CLAMP (u, 0, 255);
+          v = CLAMP (v, 0, 255);
 
-        border_val = (guint32) (a | (y << 8) | (u << 16) | (v << 24));
+          border_val = (guint32) (a | (y << 8) | (u << 16) | (v << 24));
+        }
       }
     }
 
     if (convert->pack_bits == 8) {
       video_orc_splat_u32 (convert->borderline, border_val, width);
     } else if (convert->pack_bits == 16) {
-      video_orc_splat2_u64 (convert->borderline, border_val, width);
+      if (GST_VIDEO_FORMAT_INFO_IS_YUV (out_pack_finfo)) {
+        guint64 ayuv64;
+
+        memcpy (&ayuv64, border_ayuv64, sizeof (ayuv64));
+        video_orc_splat_u64 (convert->borderline, ayuv64, width);
+      } else {
+        video_orc_splat2_u64 (convert->borderline, border_val, width);
+      }
     } else if (convert->pack_bits == 32) {
       gfloat argb[4];
       guint8 *d = convert->borderline;
@@ -3250,8 +3310,8 @@ video_converter_compute_resample (GstVideoConverter * convert, gint idx)
   if (sfinfo->w_sub[2] != dfinfo->w_sub[2] ||
       sfinfo->h_sub[2] != dfinfo->h_sub[2] ||
       in_info->chroma_site != out_info->chroma_site ||
-      in_info->width != out_info->width ||
-      in_info->height != out_info->height) {
+      convert->in_width != convert->out_width ||
+      convert->in_height != convert->out_height) {
     if (GST_VIDEO_INFO_IS_INTERLACED (in_info)
         && GST_VIDEO_INFO_INTERLACE_MODE (in_info) !=
         GST_VIDEO_INTERLACE_MODE_ALTERNATE) {
@@ -10429,6 +10489,9 @@ video_converter_lookup_fastpath (GstVideoConverter * convert)
   gboolean need_copy, need_set, need_mult;
   gint width, height;
   guint in_bpp, out_bpp;
+
+  if (!GET_OPT_USE_FASTPATHS (convert))
+    return FALSE;
 
   width = GST_VIDEO_INFO_WIDTH (&convert->in_info);
   height = GST_VIDEO_INFO_FIELD_HEIGHT (&convert->in_info);

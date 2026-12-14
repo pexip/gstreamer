@@ -210,11 +210,6 @@ static guint gst_pad_signals[LAST_SIGNAL] = { 0 };
 
 static GParamSpec *pspec_caps = NULL;
 
-/* quarks for probe signals */
-static GQuark buffer_quark;
-static GQuark buffer_list_quark;
-static GQuark event_quark;
-
 typedef struct
 {
   const gint ret;
@@ -348,10 +343,6 @@ gst_pad_link_get_name (GstPadLinkReturn ret)
 #define _do_init \
 { \
   gint i; \
-  \
-  buffer_quark = g_quark_from_static_string ("buffer"); \
-  buffer_list_quark = g_quark_from_static_string ("bufferlist"); \
-  event_quark = g_quark_from_static_string ("event"); \
   \
   for (i = 0; i < G_N_ELEMENTS (flow_quarks); i++) {			\
     flow_quarks[i].quark = g_quark_from_static_string (flow_quarks[i].name); \
@@ -604,6 +595,28 @@ remove_event_by_type (GstPad * pad, GstEventType type)
     continue;
 
   next:
+    i++;
+  }
+}
+
+/* Remove the sticky events that don't survive a flush */
+static void
+remove_flushed_events (GstPad * pad)
+{
+  GArray *events = pad->priv->events;
+  PadEvent *ev;
+  guint i = 0;
+
+  while (i < events->len) {
+    ev = &g_array_index (events, PadEvent, i);
+
+    if (ev->event && GST_EVENT_IS_STICKY_FLUSHED (ev->event)) {
+      gst_event_unref (ev->event);
+      g_array_remove_index (events, i);
+      pad->priv->events_cookie++;
+      continue;
+    }
+
     i++;
   }
 }
@@ -3000,7 +3013,9 @@ gst_pad_get_single_internal_link (GstPad * pad)
         break;
       case GST_ITERATOR_ERROR:
         GST_ERROR_OBJECT (pad, "Could not iterate over internally linked pads");
-        return NULL;
+        gst_clear_object (&ret);
+        done = TRUE;
+        break;
       case GST_ITERATOR_DONE:
         if (ret == NULL) {
           GST_DEBUG_OBJECT (pad,
@@ -4859,6 +4874,10 @@ gst_pad_push_data (GstPad * pad, GstPadProbeType type, void *data)
   if (G_UNLIKELY ((ret = check_sticky (pad, NULL))) != GST_FLOW_OK)
     goto events_error;
 
+  /* Sticky event handling and probes can release the pad lock. */
+  if (G_UNLIKELY (GST_PAD_IS_FLUSHING (pad)))
+    goto flushing;
+
   /* do block probes */
   PROBE_HANDLE (pad, type | GST_PAD_PROBE_TYPE_BLOCK, data, probe_stopped,
       probe_handled);
@@ -4867,12 +4886,18 @@ gst_pad_push_data (GstPad * pad, GstPadProbeType type, void *data)
   if (G_UNLIKELY ((ret = check_sticky (pad, NULL))) != GST_FLOW_OK)
     goto events_error;
 
+  if (G_UNLIKELY (GST_PAD_IS_FLUSHING (pad)))
+    goto flushing;
+
   /* do post-blocking probes */
   PROBE_HANDLE (pad, type, data, probe_stopped, probe_handled);
 
   /* recheck sticky events because the probe might have cause a relink */
   if (G_UNLIKELY ((ret = check_sticky (pad, NULL))) != GST_FLOW_OK)
     goto events_error;
+
+  if (G_UNLIKELY (GST_PAD_IS_FLUSHING (pad)))
+    goto flushing;
 
   if (G_UNLIKELY ((peer = GST_PAD_PEER (pad)) == NULL))
     goto not_linked;
@@ -5665,12 +5690,8 @@ gst_pad_push_event_unchecked (GstPad * pad, GstEvent * event,
 
       GST_PAD_UNSET_FLUSHING (pad);
 
-      /* Remove sticky events that don't survive a flush */
       GST_LOG_OBJECT (pad, "Removing pending EOS and SEGMENT related events");
-      remove_event_by_type (pad, GST_EVENT_EOS);
-      remove_event_by_type (pad, GST_EVENT_STREAM_GROUP_DONE);
-      remove_event_by_type (pad, GST_EVENT_SEGMENT);
-      remove_event_by_type (pad, GST_EVENT_INSTANT_RATE_CHANGE);
+      remove_flushed_events (pad);
       GST_OBJECT_FLAG_UNSET (pad, GST_PAD_FLAG_EOS);
       gst_pad_set_last_flowret (pad, GST_FLOW_OK);
 
@@ -6011,12 +6032,8 @@ gst_pad_send_event_unchecked (GstPad * pad, GstEvent * event,
 
       GST_PAD_UNSET_FLUSHING (pad);
       GST_CAT_DEBUG_OBJECT (GST_CAT_EVENT, pad, "cleared flush flag");
-      /* Remove sticky events that don't survive a flush */
       GST_LOG_OBJECT (pad, "Removing pending EOS and SEGMENT related events");
-      remove_event_by_type (pad, GST_EVENT_EOS);
-      remove_event_by_type (pad, GST_EVENT_STREAM_GROUP_DONE);
-      remove_event_by_type (pad, GST_EVENT_SEGMENT);
-      remove_event_by_type (pad, GST_EVENT_INSTANT_RATE_CHANGE);
+      remove_flushed_events (pad);
       GST_OBJECT_FLAG_UNSET (pad, GST_PAD_FLAG_EOS);
       gst_pad_set_last_flowret (pad, GST_FLOW_OK);
 

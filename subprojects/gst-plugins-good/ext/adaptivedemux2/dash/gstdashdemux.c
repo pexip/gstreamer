@@ -306,19 +306,12 @@ GST_DEBUG_CATEGORY (gst_dash_demux2_debug);
 enum
 {
   PROP_0,
-  PROP_MAX_VIDEO_WIDTH,
-  PROP_MAX_VIDEO_HEIGHT,
-  PROP_MAX_VIDEO_FRAMERATE,
   PROP_PRESENTATION_DELAY,
   PROP_START_BITRATE,
   PROP_LAST
 };
 
 /* Default values for properties */
-#define DEFAULT_MAX_VIDEO_WIDTH           0
-#define DEFAULT_MAX_VIDEO_HEIGHT          0
-#define DEFAULT_MAX_VIDEO_FRAMERATE_N     0
-#define DEFAULT_MAX_VIDEO_FRAMERATE_D     1
 #define DEFAULT_PRESENTATION_DELAY     "10s"    /* 10s */
 #define DEFAULT_START_BITRATE             0
 
@@ -605,6 +598,7 @@ gst_dash_demux2_class_init (GstDashDemux2Class * klass)
   GObjectClass *gobject_class;
   GstElementClass *gstelement_class;
   GstAdaptiveDemuxClass *gstadaptivedemux_class;
+  GParamSpec *pspec;
 
   gobject_class = (GObjectClass *) klass;
   gstelement_class = (GstElementClass *) klass;
@@ -613,25 +607,6 @@ gst_dash_demux2_class_init (GstDashDemux2Class * klass)
   gobject_class->set_property = gst_dash_demux_set_property;
   gobject_class->get_property = gst_dash_demux_get_property;
   gobject_class->dispose = gst_dash_demux_dispose;
-
-  g_object_class_install_property (gobject_class, PROP_MAX_VIDEO_WIDTH,
-      g_param_spec_uint ("max-video-width", "Max video width",
-          "Max video width to select (0 = no maximum)",
-          0, G_MAXUINT, DEFAULT_MAX_VIDEO_WIDTH,
-          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
-
-  g_object_class_install_property (gobject_class, PROP_MAX_VIDEO_HEIGHT,
-      g_param_spec_uint ("max-video-height", "Max video height",
-          "Max video height to select (0 = no maximum)",
-          0, G_MAXUINT, DEFAULT_MAX_VIDEO_HEIGHT,
-          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
-
-  g_object_class_install_property (gobject_class, PROP_MAX_VIDEO_FRAMERATE,
-      gst_param_spec_fraction ("max-video-framerate", "Max video framerate",
-          "Max video framerate to select (0/1 = no maximum)",
-          0, 1, G_MAXINT, 1, DEFAULT_MAX_VIDEO_FRAMERATE_N,
-          DEFAULT_MAX_VIDEO_FRAMERATE_D,
-          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
   g_object_class_install_property (gobject_class, PROP_PRESENTATION_DELAY,
       g_param_spec_string ("presentation-delay", "Presentation delay",
@@ -644,11 +619,14 @@ gst_dash_demux2_class_init (GstDashDemux2Class * klass)
    *
    * Since: 1.24
    */
-  g_object_class_install_property (gobject_class, PROP_START_BITRATE,
-      g_param_spec_uint ("start-bitrate", "Starting Bitrate",
-          "Initial bitrate to use to choose first alternate (0 = automatic) (bits/s)",
-          0, G_MAXUINT, DEFAULT_START_BITRATE,
-          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+  pspec = g_param_spec_uint ("start-bitrate", "Starting Bitrate",
+      "Initial bitrate to use to choose first alternate (0 = automatic) (bits/s)",
+      0, G_MAXUINT, DEFAULT_START_BITRATE,
+      G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+  gst_param_spec_set_kind (pspec, gst_structure_new (GST_PROP_KIND_BITRATE,
+          GST_PROP_KIND_FIELD_UNIT, G_TYPE_STRING,
+          GST_PROP_KIND_UNIT_BITS_PER_SEC, NULL));
+  g_object_class_install_property (gobject_class, PROP_START_BITRATE, pspec);
 
   gst_element_class_add_static_pad_template (gstelement_class, &sinktemplate);
 
@@ -684,10 +662,6 @@ static void
 gst_dash_demux2_init (GstDashDemux2 * demux)
 {
   /* Properties */
-  demux->max_video_width = DEFAULT_MAX_VIDEO_WIDTH;
-  demux->max_video_height = DEFAULT_MAX_VIDEO_HEIGHT;
-  demux->max_video_framerate_n = DEFAULT_MAX_VIDEO_FRAMERATE_N;
-  demux->max_video_framerate_d = DEFAULT_MAX_VIDEO_FRAMERATE_D;
   demux->default_presentation_delay = g_strdup (DEFAULT_PRESENTATION_DELAY);
   demux->start_bitrate = DEFAULT_START_BITRATE;
 
@@ -701,16 +675,6 @@ gst_dash_demux_set_property (GObject * object, guint prop_id,
   GstDashDemux2 *demux = GST_DASH_DEMUX (object);
 
   switch (prop_id) {
-    case PROP_MAX_VIDEO_WIDTH:
-      demux->max_video_width = g_value_get_uint (value);
-      break;
-    case PROP_MAX_VIDEO_HEIGHT:
-      demux->max_video_height = g_value_get_uint (value);
-      break;
-    case PROP_MAX_VIDEO_FRAMERATE:
-      demux->max_video_framerate_n = gst_value_get_fraction_numerator (value);
-      demux->max_video_framerate_d = gst_value_get_fraction_denominator (value);
-      break;
     case PROP_PRESENTATION_DELAY:
       g_free (demux->default_presentation_delay);
       demux->default_presentation_delay = g_value_dup_string (value);
@@ -731,16 +695,6 @@ gst_dash_demux_get_property (GObject * object, guint prop_id, GValue * value,
   GstDashDemux2 *demux = GST_DASH_DEMUX (object);
 
   switch (prop_id) {
-    case PROP_MAX_VIDEO_WIDTH:
-      g_value_set_uint (value, demux->max_video_width);
-      break;
-    case PROP_MAX_VIDEO_HEIGHT:
-      g_value_set_uint (value, demux->max_video_height);
-      break;
-    case PROP_MAX_VIDEO_FRAMERATE:
-      gst_value_set_fraction (value, demux->max_video_framerate_n,
-          demux->max_video_framerate_d);
-      break;
     case PROP_PRESENTATION_DELAY:
       if (demux->default_presentation_delay == NULL)
         g_value_set_static_string (value, "");
@@ -761,6 +715,7 @@ gst_dash_demux_setup_mpdparser_streams (GstDashDemux2 * demux,
     GstMPDClient2 * client)
 {
   gboolean has_streams = FALSE;
+  GstAdaptiveDemux *base_demux = GST_ADAPTIVE_DEMUX_CAST (demux);
   GList *adapt_sets, *iter;
   guint start_bitrate = demux->start_bitrate;
 
@@ -769,13 +724,18 @@ gst_dash_demux_setup_mpdparser_streams (GstDashDemux2 * demux,
     g_object_get (demux, "connection-bitrate", &start_bitrate, NULL);
   }
 
+  if (start_bitrate > 0)
+    start_bitrate = gst_adaptive_demux_clamp_bitrate (base_demux,
+        start_bitrate);
+
   adapt_sets = gst_mpd_client2_get_adaptation_sets (client);
   for (iter = adapt_sets; iter; iter = g_list_next (iter)) {
     GstMPDAdaptationSetNode *adapt_set_node = iter->data;
 
     has_streams |= gst_mpd_client2_setup_streaming (client, adapt_set_node,
-        start_bitrate, demux->max_video_width, demux->max_video_height,
-        demux->max_video_framerate_n, demux->max_video_framerate_d);
+        start_bitrate, base_demux->max_video_width,
+        base_demux->max_video_height, base_demux->max_video_framerate_n,
+        base_demux->max_video_framerate_d);
   }
 
   if (!has_streams) {
@@ -2038,9 +1998,9 @@ gst_dash_demux_stream_get_target_time (GstDashDemux2 * dashdemux,
 
     min_run_dist = min_skip / ABS (play_rate);
 
-    if (dashdemux->max_video_framerate_n != 0) {
-      max_fps_n = dashdemux->max_video_framerate_n;
-      max_fps_d = dashdemux->max_video_framerate_d;
+    if (demux->max_video_framerate_n != 0) {
+      max_fps_n = demux->max_video_framerate_n;
+      max_fps_d = demux->max_video_framerate_d;
     } else {
       /* more than 10 fps is not very useful if we're skipping anyway */
       max_fps_n = 10;
@@ -2417,14 +2377,14 @@ gst_dash_demux_stream_select_bitrate (GstAdaptiveDemux2Stream * stream,
       ABS (play_rate) <= 1.0) {
     new_index =
         gst_mpd_client2_get_rep_idx_with_max_bandwidth (rep_list, bitrate,
-        demux->max_video_width, demux->max_video_height,
-        demux->max_video_framerate_n, demux->max_video_framerate_d);
+        base_demux->max_video_width, base_demux->max_video_height,
+        base_demux->max_video_framerate_n, base_demux->max_video_framerate_d);
   } else {
     new_index =
         gst_mpd_client2_get_rep_idx_with_max_bandwidth (rep_list,
-        bitrate / ABS (play_rate), demux->max_video_width,
-        demux->max_video_height, demux->max_video_framerate_n,
-        demux->max_video_framerate_d);
+        bitrate / ABS (play_rate), base_demux->max_video_width,
+        base_demux->max_video_height, base_demux->max_video_framerate_n,
+        base_demux->max_video_framerate_d);
   }
 
   /* if no representation has the required bandwidth, take the lowest one */

@@ -264,6 +264,13 @@ gst_vulkan_encoder_picture_init (GstVulkanEncoderPicture * pic,
 
   pic->img_view = gst_vulkan_video_image_create_view (pic->in_buffer,
       priv->layered_dpb, TRUE, NULL);
+  if (!pic->img_view) {
+    GST_WARNING_OBJECT (self, "Couldn't create an encode view of the input");
+    gst_clear_buffer (&pic->in_buffer);
+    gst_clear_buffer (&pic->dpb_buffer);
+    gst_clear_buffer (&pic->out_buffer);
+    return FALSE;
+  }
 
   if (priv->layered_dpb) {
     pic->dpb_view = gst_vulkan_image_view_ref (priv->layered_view);
@@ -913,6 +920,30 @@ gst_vulkan_encoder_video_session_parameters_overrides (GstVulkanEncoder * self,
   return TRUE;
 }
 
+static gboolean
+dpb_caps_is_equal (const GstCaps * a, const GstCaps * b)
+{
+  const GstStructure *as, *bs;
+  const gchar *afmt, *bfmt;
+  gint aw, ah, bw, bh;
+
+  as = gst_caps_get_structure (a, 0);
+  bs = gst_caps_get_structure (b, 0);
+
+  if (!gst_structure_get_int (as, "width", &aw)
+      || !gst_structure_get_int (as, "height", &ah)
+      || !gst_structure_get_int (bs, "width", &bw)
+      || !gst_structure_get_int (bs, "height", &bh))
+    return FALSE;
+
+  afmt = gst_structure_get_string (as, "format");
+  bfmt = gst_structure_get_string (bs, "format");
+  if (!(afmt && bfmt))
+    return FALSE;
+
+  return aw == bw && ah == bh && g_strcmp0 (afmt, bfmt) == 0;
+}
+
 /**
  * gst_vulkan_encoder_create_dpb_pool:
  * @self: a #GstVulkanEncoder
@@ -937,12 +968,27 @@ gst_vulkan_encoder_create_dpb_pool (GstVulkanEncoder * self, GstCaps * caps)
 
   priv = gst_vulkan_encoder_get_instance_private (self);
 
-  if (!priv->started)
+  if (!priv->started) {
+    GST_ERROR_OBJECT (self, "Encoder not started");
     return FALSE;
+  }
 
-  if ((!priv->layered_dpb && priv->dpb_pool)
-      || (priv->layered_dpb && priv->layered_buffer))
+  if (priv->dpb_pool) {
+    GstCaps *old_caps = NULL;
+    gboolean keep_pool;
+
+    config = gst_buffer_pool_get_config (priv->dpb_pool);
+    gst_buffer_pool_config_get_params (config, &old_caps, NULL, NULL, NULL);
+    keep_pool = dpb_caps_is_equal (caps, old_caps);
+    gst_structure_free (config);
+
+    if (keep_pool) {
+      GST_INFO_OBJECT (self, "Reusing existing DPB pool");
+      return TRUE;
+    }
+
     _clear_dpb_pool (self);
+  }
 
   if (priv->layered_dpb) {
     min_buffers = max_buffers = 1;
@@ -969,22 +1015,27 @@ gst_vulkan_encoder_create_dpb_pool (GstVulkanEncoder * self, GstCaps * caps)
   gst_vulkan_image_buffer_pool_config_set_encode_caps (config, profile_caps);
   gst_caps_unref (profile_caps);
 
-  if (!gst_buffer_pool_set_config (priv->dpb_pool, config))
+  if (!gst_buffer_pool_set_config (priv->dpb_pool, config)) {
+    GST_ERROR_OBJECT (self, "Failed to set config on DPB pool");
     goto bail;
-  if (!gst_buffer_pool_set_active (priv->dpb_pool, TRUE))
+  }
+  if (!gst_buffer_pool_set_active (priv->dpb_pool, TRUE)) {
+    GST_ERROR_OBJECT (self, "Failed to activate DPB pool");
     goto bail;
+  }
 
   if (priv->layered_dpb) {
     ret = gst_buffer_pool_acquire_buffer (priv->dpb_pool, &priv->layered_buffer,
         NULL);
-    if (ret != GST_FLOW_OK)
+    if (ret != GST_FLOW_OK) {
+      GST_ERROR_OBJECT (self, "Failed to acquire layered DPB buffer (%s)",
+          gst_flow_get_name (ret));
       goto bail;
+    }
 
     priv->layered_view =
         gst_vulkan_video_image_create_view (priv->layered_buffer,
         priv->layered_dpb, FALSE, NULL);
-
-    gst_clear_object (&priv->dpb_pool);
   }
 
   return TRUE;
@@ -1013,15 +1064,23 @@ _setup_rate_control (GstVulkanEncoder * self, GstVulkanEncoderPicture * pic,
   /* *INDENT-ON* */
 
   if (priv->rc_mode > VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR) {
-    /* *INDENT-OFF* */
+    guint32 fps_n = GST_VIDEO_INFO_FPS_N (info);
+    guint32 fps_d = GST_VIDEO_INFO_FPS_D (info);
+
+    if (fps_n == 0 || fps_d == 0) {
+      fps_n = 30;
+      fps_d = 1;
+    }
+
     *rc_layer = (VkVideoEncodeRateControlLayerInfoKHR) {
+      /* *INDENT-OFF* */
       .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_RATE_CONTROL_LAYER_INFO_KHR,
       .averageBitrate = 0, /* to be filled in callback */
       .maxBitrate = 0, /* to be filled in callback */
-      .frameRateNumerator = GST_VIDEO_INFO_FPS_N (info),
-      .frameRateDenominator = GST_VIDEO_INFO_FPS_D (info),
+      .frameRateNumerator = fps_n,
+      .frameRateDenominator = fps_d,
+      /* *INDENT-ON* */
     };
-    /* *INDENT-ON* */
 
     rc_info->layerCount++;
     rc_info->pLayers = rc_layer;
@@ -1279,6 +1338,18 @@ again:
   /* 41.5 4. vkCmdEndVideoCodingKHR signals the end of the recording of the
    * Vulkan Video Context, as established by vkCmdBeginVideoCodingKHR. */
   priv->vk.CmdEndVideoCoding (cmd_buf->cmd, &end_coding);
+
+  /* Release the video access of the input picture as consumers outside of
+   * the encoder do not use video stages. */
+  if (!gst_vulkan_operation_add_frame_barrier (priv->exec, pic->in_buffer,
+          VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR,
+          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+          VK_ACCESS_2_MEMORY_READ_BIT, VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR,
+          NULL))
+    goto reset_and_error;
+
+  if (!gst_vulkan_barrier_state_pipeline_barrier (barriers, cmd_buf, 0))
+    goto reset_and_error;
 
   if (!gst_vulkan_operation_end (priv->exec, &err)) {
     if (g_error_matches (err, GST_VULKAN_ERROR, VK_ERROR_OUT_OF_DATE_KHR)) {

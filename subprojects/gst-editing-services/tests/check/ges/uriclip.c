@@ -21,6 +21,7 @@
 #include <ges/ges.h>
 #include <gst/check/gstcheck.h>
 #include <stdarg.h>
+#include <glib/gstdio.h>
 
 /* This test uri will eventually have to be fixed */
 #define TEST_URI "http://nowhere/blahblahblah"
@@ -274,6 +275,148 @@ GST_START_TEST (test_filesource_images)
 
 GST_END_TEST;
 
+static GESVideoSource *
+_add_video_source (GESLayer * layer, const gchar * uri)
+{
+  GESAsset *asset;
+  GESClip *clip;
+
+  asset = GES_ASSET (ges_uri_clip_asset_request_sync (uri, NULL));
+  fail_unless (asset != NULL);
+  clip = ges_layer_add_asset (layer, asset, 0, 0, GST_SECOND,
+      GES_TRACK_TYPE_VIDEO);
+  fail_unless (clip != NULL);
+  gst_object_unref (asset);
+
+  return GES_VIDEO_SOURCE (GES_CONTAINER_CHILDREN (clip)->data);
+}
+
+GST_START_TEST (test_filesource_natural_size_transposed)
+{
+  GESTimeline *timeline;
+  GESLayer *layer;
+  GESVideoSource *source;
+  GstElement *pipeline, *sink;
+  GstMessage *msg;
+  GError *error = NULL;
+  gchar *tmpdir, *path, *uri;
+  gint width, height;
+
+  ges_init ();
+
+  timeline = ges_timeline_new_audio_video ();
+  layer = ges_timeline_append_layer (timeline);
+
+  source = _add_video_source (layer, image_uri);
+  fail_unless (ges_video_source_get_natural_size (source, &width, &height));
+  assert_equals_int (width, 1920);
+  assert_equals_int (height, 1080);
+
+  ges_timeline_element_set_child_properties (GES_TIMELINE_ELEMENT (source),
+      "video-direction", GST_VIDEO_ORIENTATION_UL_LR, NULL);
+  fail_unless (ges_video_source_get_natural_size (source, &width, &height));
+  assert_equals_int (width, 1080);
+  assert_equals_int (height, 1920);
+
+  ges_timeline_element_set_child_properties (GES_TIMELINE_ELEMENT (source),
+      "video-direction", GST_VIDEO_ORIENTATION_UR_LL, NULL);
+  fail_unless (ges_video_source_get_natural_size (source, &width, &height));
+  assert_equals_int (width, 1080);
+  assert_equals_int (height, 1920);
+
+  ges_timeline_element_set_child_properties (GES_TIMELINE_ELEMENT (source),
+      "video-direction", GST_VIDEO_ORIENTATION_180, NULL);
+  fail_unless (ges_video_source_get_natural_size (source, &width, &height));
+  assert_equals_int (width, 1920);
+  assert_equals_int (height, 1080);
+
+  /* A mirrored quarter turn from the file's orientation tag transposes too */
+  tmpdir = g_dir_make_tmp ("ges-uriclip-XXXXXX", NULL);
+  fail_unless (tmpdir != NULL);
+  path = g_build_filename (tmpdir, "flip-rotate-90.mkv", NULL);
+  pipeline = gst_parse_launch ("videotestsrc num-buffers=1 "
+      "! video/x-raw,format=I420,width=320,height=240 "
+      "! taginject tags=\"image-orientation=flip-rotate-90\" "
+      "! matroskamux ! filesink name=sink", &error);
+  fail_unless (error == NULL, "%s", error ? error->message : "");
+  sink = gst_bin_get_by_name (GST_BIN (pipeline), "sink");
+  g_object_set (sink, "location", path, NULL);
+  gst_object_unref (sink);
+  fail_unless (gst_element_set_state (pipeline, GST_STATE_PLAYING) !=
+      GST_STATE_CHANGE_FAILURE);
+  msg = gst_bus_timed_pop_filtered (GST_ELEMENT_BUS (pipeline),
+      GST_CLOCK_TIME_NONE, GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
+  assert_equals_int (GST_MESSAGE_TYPE (msg), GST_MESSAGE_EOS);
+  gst_message_unref (msg);
+  gst_element_set_state (pipeline, GST_STATE_NULL);
+  gst_object_unref (pipeline);
+
+  uri = gst_filename_to_uri (path, NULL);
+  source = _add_video_source (ges_timeline_append_layer (timeline), uri);
+  fail_unless (ges_video_source_get_natural_size (source, &width, &height));
+  assert_equals_int (width, 240);
+  assert_equals_int (height, 320);
+
+  gst_object_unref (timeline);
+  g_unlink (path);
+  g_rmdir (tmpdir);
+  g_free (uri);
+  g_free (path);
+  g_free (tmpdir);
+
+  ges_deinit ();
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_filesource_direction_set_after_creation)
+{
+  GESTimeline *timeline;
+  GESTrack *v;
+  GESTimelineElement *source;
+  GstCaps *caps;
+  gint width, height;
+
+  ges_init ();
+
+  timeline = ges_timeline_new ();
+  v = GES_TRACK (ges_video_track_new ());
+  caps = gst_caps_from_string ("video/x-raw,width=1280,height=720");
+  ges_track_set_restriction_caps (v, caps);
+  gst_caps_unref (caps);
+  fail_unless (ges_timeline_add_track (timeline, v));
+  source = GES_TIMELINE_ELEMENT (_add_video_source (ges_timeline_append_layer
+          (timeline), image_uri));
+
+  /* The 1920x1080 image is scaled down to fill the 1280x720 track */
+  ges_timeline_element_get_child_properties (source, "width", &width,
+      "height", &height, NULL);
+  assert_equals_int (width, 1280);
+  assert_equals_int (height, 720);
+
+  /* Turned a quarter, the frame is 1080x1920: keeping its aspect ratio, it
+   * is scaled to the track's height */
+  ges_timeline_element_set_child_properties (source, "video-direction",
+      GST_VIDEO_ORIENTATION_90R, NULL);
+  ges_timeline_element_get_child_properties (source, "width", &width,
+      "height", &height, NULL);
+  assert_equals_int (width, 1080 * 720 / 1920);
+  assert_equals_int (height, 720);
+
+  ges_timeline_element_set_child_properties (source, "video-direction",
+      GST_VIDEO_ORIENTATION_IDENTITY, NULL);
+  ges_timeline_element_get_child_properties (source, "width", &width,
+      "height", &height, NULL);
+  assert_equals_int (width, 1280);
+  assert_equals_int (height, 720);
+
+  gst_object_unref (timeline);
+
+  ges_deinit ();
+}
+
+GST_END_TEST;
+
 /* A hermetic multi-stream URI: two audio streams and one video stream, so a
  * single URI exposes several streams of the same type - which is what stream
  * selection to distinct tracks is about. */
@@ -477,6 +620,130 @@ GST_START_TEST (test_filesource_stream_selection_prune)
 
   gst_object_unref (asset);
   gst_object_unref (timeline);
+
+  ges_deinit ();
+}
+
+GST_END_TEST;
+
+static guint
+_n_parent_notify_handlers (gpointer object)
+{
+  guint id = g_signal_lookup ("notify", G_TYPE_OBJECT);
+  GQuark detail = g_quark_from_static_string ("parent");
+  guint n = g_signal_handlers_block_matched (object,
+      G_SIGNAL_MATCH_ID | G_SIGNAL_MATCH_DETAIL, id, detail, NULL, NULL, NULL);
+
+  g_signal_handlers_unblock_matched (object,
+      G_SIGNAL_MATCH_ID | G_SIGNAL_MATCH_DETAIL, id, detail, NULL, NULL, NULL);
+
+  return n;
+}
+
+/* A stream routed to no track gives a core child that never enters the
+ * timeline: the timeline must stop following it with its clip. */
+GST_START_TEST (test_filesource_stream_selection_unplaced_untracked)
+{
+  GESTimeline *timeline;
+  GESTrack *audio;
+  GESLayer *layer;
+  GESClip *clip;
+  GESUriClipAsset *asset;
+  GESUriSourceAsset *a0, *a1;
+  GESTrackElement *placed, *unplaced;
+  guint n_handlers;
+  GList *created;
+  GError *error = NULL;
+
+  ges_init ();
+
+  asset = ges_uri_clip_asset_request_sync (MULTI_STREAM_URI, &error);
+  fail_unless (asset != NULL);
+  a0 = _nth_stream_asset (asset, GES_TRACK_TYPE_AUDIO, 0);
+  a1 = _nth_stream_asset (asset, GES_TRACK_TYPE_AUDIO, 1);
+  fail_unless (a0 && a1);
+
+  timeline = ges_timeline_new ();
+  audio = GES_TRACK (ges_audio_track_new ());
+  fail_unless (ges_timeline_add_track (timeline, audio));
+  layer = ges_timeline_append_layer (timeline);
+
+  clip = GES_CLIP (ges_asset_extract (GES_ASSET (asset), NULL));
+  ges_timeline_element_set_duration (GES_TIMELINE_ELEMENT (clip), GST_SECOND);
+  created = _route (clip, a0, audio, a1, NULL, NULL);
+  g_list_free_full (created, gst_object_unref);
+  placed = _core_source_for_stream (clip, a0);
+  unplaced = _core_source_for_stream (clip, a1);
+  fail_unless (placed && unplaced);
+  gst_object_ref (unplaced);
+  n_handlers = _n_parent_notify_handlers (unplaced);
+
+  fail_unless (ges_layer_add_clip (layer, gst_object_ref (clip)));
+  fail_unless (ges_track_element_get_track (placed) == audio);
+  fail_unless (ges_track_element_get_track (unplaced) == NULL);
+  fail_unless (GES_TIMELINE_ELEMENT_TIMELINE (unplaced) == NULL);
+  assert_equals_int (_n_parent_notify_handlers (unplaced), n_handlers + 1);
+
+  fail_unless (ges_layer_remove_clip (layer, clip));
+  assert_equals_int (_n_parent_notify_handlers (unplaced), n_handlers);
+
+  /* Changing its parent once the timeline is gone must not touch it */
+  gst_object_unref (timeline);
+  fail_unless (ges_container_remove (GES_CONTAINER (clip),
+          GES_TIMELINE_ELEMENT (unplaced)));
+
+  gst_object_unref (unplaced);
+  gst_object_unref (clip);
+  gst_object_unref (asset);
+
+  ges_deinit ();
+}
+
+GST_END_TEST;
+
+/* Removed from its clip, an unplaced core child is not followed anymore */
+GST_START_TEST (test_filesource_stream_selection_unplaced_removed)
+{
+  GESTimeline *timeline;
+  GESTrack *audio;
+  GESLayer *layer;
+  GESClip *clip;
+  GESUriClipAsset *asset;
+  GESUriSourceAsset *a0, *a1;
+  GESTrackElement *unplaced;
+  guint n_handlers;
+  GList *created;
+  GError *error = NULL;
+
+  ges_init ();
+
+  asset = ges_uri_clip_asset_request_sync (MULTI_STREAM_URI, &error);
+  fail_unless (asset != NULL);
+  a0 = _nth_stream_asset (asset, GES_TRACK_TYPE_AUDIO, 0);
+  a1 = _nth_stream_asset (asset, GES_TRACK_TYPE_AUDIO, 1);
+  fail_unless (a0 && a1);
+
+  timeline = ges_timeline_new ();
+  audio = GES_TRACK (ges_audio_track_new ());
+  fail_unless (ges_timeline_add_track (timeline, audio));
+  layer = ges_timeline_append_layer (timeline);
+
+  clip = GES_CLIP (ges_asset_extract (GES_ASSET (asset), NULL));
+  ges_timeline_element_set_duration (GES_TIMELINE_ELEMENT (clip), GST_SECOND);
+  created = _route (clip, a0, audio, a1, NULL, NULL);
+  g_list_free_full (created, gst_object_unref);
+  unplaced = gst_object_ref (_core_source_for_stream (clip, a1));
+  n_handlers = _n_parent_notify_handlers (unplaced);
+
+  fail_unless (ges_layer_add_clip (layer, clip));
+  assert_equals_int (_n_parent_notify_handlers (unplaced), n_handlers + 1);
+  fail_unless (ges_container_remove (GES_CONTAINER (clip),
+          GES_TIMELINE_ELEMENT (unplaced)));
+  assert_equals_int (_n_parent_notify_handlers (unplaced), n_handlers);
+
+  gst_object_unref (unplaced);
+  gst_object_unref (timeline);
+  gst_object_unref (asset);
 
   ges_deinit ();
 }
@@ -739,8 +1006,13 @@ ges_suite (void)
   tcase_add_test (tc_chain, test_filesource_basic);
   tcase_add_test (tc_chain, test_filesource_images);
   tcase_add_test (tc_chain, test_filesource_properties);
+  tcase_add_test (tc_chain, test_filesource_natural_size_transposed);
+  tcase_add_test (tc_chain, test_filesource_direction_set_after_creation);
   tcase_add_test (tc_chain, test_filesource_stream_selection_routing);
   tcase_add_test (tc_chain, test_filesource_stream_selection_prune);
+  tcase_add_test (tc_chain,
+      test_filesource_stream_selection_unplaced_untracked);
+  tcase_add_test (tc_chain, test_filesource_stream_selection_unplaced_removed);
   tcase_add_test (tc_chain, test_filesource_stream_selection_binding);
   tcase_add_test (tc_chain, test_filesource_stream_selection_runtime_remap);
   tcase_add_test (tc_chain, test_filesource_stream_selection_serialization);

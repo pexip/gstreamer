@@ -712,6 +712,8 @@ gst_h264_encoder_reset (GstH264Encoder * self)
   priv->gop.params.num_bframes = priv->prop.num_bframes;
   priv->gop.params.num_iframes = priv->prop.num_iframes;
   priv->gop.params.b_pyramid = priv->prop.b_pyramid;
+  /* H.264 POC increments by 2 per frame. */
+  priv->gop.params.poc_step = 2;
   GST_OBJECT_UNLOCK (self);
 
   priv->stream.profile = GST_H264_PROFILE_INVALID;
@@ -939,7 +941,7 @@ gst_h264_encoder_reorder_lists_push (GstH264Encoder * self,
     GstVideoCodecFrame *last_frame;
 
     /* Ensure next push will start a new GOP. */
-    gst_h26x_gop_mapper_reset_index (priv->gop.mapper);
+    gst_h26x_gop_mapper_set_current_index (priv->gop.mapper, priv->gop.params.idr_period);
 
     if (!g_queue_is_empty (&priv->reorder_list)) {
       last_frame = g_queue_peek_tail (&priv->reorder_list);
@@ -2083,10 +2085,14 @@ gst_h264_encoder_sps_init (GstH264Encoder * self)
   gint i, mb_width, mb_height;
   guint8 chroma_format_idc, bit_depth_luma, bit_depth_chroma,
       frame_cropping_flag, frame_crop_right_offset, frame_crop_bottom_offset,
-      aspect_ratio_present_flag, aspect_ratio_idc, sar_width, sar_height,
-      timing_info_present_flag, num_units_in_tick, time_scale,
+      aspect_ratio_present_flag, aspect_ratio_idc, timing_info_present_flag,
       fixed_frame_rate_flag, constraint_set3_flag, constraint_set4_flag,
-      constraint_set5_flag, level_idc, direct_8x8_inference_flag;
+      constraint_set5_flag, level_idc, direct_8x8_inference_flag,
+      video_signal_type_present_flag, video_full_range_flag,
+      colour_description_present_flag, colour_primaries,
+      transfer_characteristics, matrix_coefficients;
+  guint16 sar_width, sar_height;
+  guint32 num_units_in_tick, time_scale;
 
   info = &priv->input_state->info;
 
@@ -2137,6 +2143,22 @@ gst_h264_encoder_sps_init (GstH264Encoder * self)
       sar_height = GST_VIDEO_INFO_PAR_D (info);
     }
   }
+
+  video_full_range_flag =
+      (GST_VIDEO_INFO_COLORIMETRY (info).range == GST_VIDEO_COLOR_RANGE_0_255);
+  colour_primaries =
+      gst_video_color_primaries_to_iso (GST_VIDEO_INFO_COLORIMETRY
+      (info).primaries);
+  transfer_characteristics =
+      gst_video_transfer_function_to_iso (GST_VIDEO_INFO_COLORIMETRY
+      (info).transfer);
+  matrix_coefficients =
+      gst_video_color_matrix_to_iso (GST_VIDEO_INFO_COLORIMETRY (info).matrix);
+  colour_description_present_flag = colour_primaries != 2
+      || transfer_characteristics != 2 || matrix_coefficients != 2;
+  video_signal_type_present_flag =
+      GST_VIDEO_INFO_COLORIMETRY (info).range != GST_VIDEO_COLOR_RANGE_UNKNOWN
+      || colour_description_present_flag;
 
   if (GST_VIDEO_INFO_FPS_N (info) > 0 && GST_VIDEO_INFO_FPS_D (info) > 0) {
     timing_info_present_flag = 1;
@@ -2273,6 +2295,14 @@ gst_h264_encoder_sps_init (GstH264Encoder * self)
       .overscan_info_present_flag = 0,
       /* if overscan_info_present_flag */
       .overscan_appropriate_flag = 0,
+
+      .video_signal_type_present_flag = video_signal_type_present_flag,
+      .video_format = 5, /* Table E-2 - Unspecified video format */
+      .video_full_range_flag = video_full_range_flag,
+      .colour_description_present_flag = colour_description_present_flag,
+      .colour_primaries = colour_primaries,
+      .transfer_characteristics = transfer_characteristics,
+      .matrix_coefficients = matrix_coefficients,
 
       .chroma_loc_info_present_flag = 0, /* chroma location isn't defined in GStreamer */
       .timing_info_present_flag = timing_info_present_flag,

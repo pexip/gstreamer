@@ -47,6 +47,7 @@ struct ConstBuffer
   float alpha;
   int do_blend;
   int do_convert;
+  int premultiplied_alpha;
   float transform_u[2];
   float transform_v[2];
   float transform_offset[2];
@@ -400,6 +401,17 @@ struct SampleVUYA : public ISampler
   {
     float4 vuya = tex2D<float4>(tex0, x, y);
     return make_float4 (vuya.z, vuya.y, vuya.x, vuya.w);
+  }
+};
+
+struct SampleGRAY : public ISampler
+{
+  __device__ float4
+  Execute (cudaTextureObject_t tex0, cudaTextureObject_t tex1,
+      cudaTextureObject_t tex2, cudaTextureObject_t tex3, float x, float y)
+  {
+    float luma = tex2D<float> (tex0, x, y);
+    return make_float4 (luma, 0.5f, 0.5f, 1.0f);
   }
 };
 
@@ -1326,6 +1338,49 @@ struct OutputGBRA : public IOutput
   }
 };
 
+struct OutputGRAY8 : public IOutput
+{
+  __device__ void
+  Write (unsigned char * dst0, unsigned char * dst1, unsigned char * dst2,
+      unsigned char * dst3, float4 sample, int x, int y, int stride0,
+      int stride1)
+  {
+    dst0[x + y * stride0] = scale_to_uchar (sample.x);
+  }
+
+  __device__ void
+  Blend (unsigned char * dst0, unsigned char * dst1, unsigned char * dst2,
+      unsigned char * dst3, float4 sample, int x, int y, int stride0,
+      int stride1)
+  {
+    int pos = x + y * stride0;
+    dst0[pos] = blend_uchar (dst0[pos], sample.x, sample.w);
+  }
+};
+
+struct OutputGRAY16 : public IOutput
+{
+  __device__ void
+  Write (unsigned char * dst0, unsigned char * dst1, unsigned char * dst2,
+      unsigned char * dst3, float4 sample, int x, int y, int stride0,
+      int stride1)
+  {
+    int pos = x * sizeof (unsigned short) + y * stride0;
+    *(unsigned short *) &dst0[pos] = scale_to_ushort (sample.x);
+  }
+
+  __device__ void
+  Blend (unsigned char * dst0, unsigned char * dst1, unsigned char * dst2,
+      unsigned char * dst3, float4 sample, int x, int y, int stride0,
+      int stride1)
+  {
+    int pos = x * sizeof (unsigned short) + y * stride0;
+    unsigned short *target = (unsigned short *) &dst0[pos];
+
+    *target = blend_ushort (*target, sample.x, sample.w);
+  }
+};
+
 struct OutputVUYA : public IOutput
 {
   __device__ void
@@ -1366,7 +1421,7 @@ GstCudaConverterMain (cudaTextureObject_t tex0, cudaTextureObject_t tex1,
   int x_pos = blockIdx.x * blockDim.x + threadIdx.x + off_x;
   int y_pos = blockIdx.y * blockDim.y + threadIdx.y + off_y;
   float4 sample;
-  if (x_pos >= const_buf.width || y_pos >= const_buf.height ||
+  if (x_pos < 0 || y_pos < 0 || x_pos >= const_buf.width || y_pos >= const_buf.height ||
       const_buf.view_width <= 0 || const_buf.view_height <= 0)
     return;
   if (x_pos < const_buf.left || x_pos >= const_buf.right ||
@@ -1388,6 +1443,12 @@ GstCudaConverterMain (cudaTextureObject_t tex0, cudaTextureObject_t tex1,
     rotated.y = fmaf (x, const_buf.transform_u[1],
         fmaf (y, const_buf.transform_v[1], const_buf.transform_offset[1]));
     float4 s = g_sampler.Execute (tex0, tex1, tex2, tex3, rotated.x, rotated.y);
+    if (const_buf.premultiplied_alpha && s.w > 0.0f) {
+      float inv_a = 1.0f / s.w;
+      s.x = min (s.x * inv_a, 1.0f);
+      s.y = min (s.y * inv_a, 1.0f);
+      s.z = min (s.z * inv_a, 1.0f);
+    }
     float3 rgb = make_float3 (s.x, s.y, s.z);
     float3 yuv;
     if (const_buf.do_convert)
@@ -1399,7 +1460,7 @@ GstCudaConverterMain (cudaTextureObject_t tex0, cudaTextureObject_t tex1,
   sample.w = sample.w * const_buf.alpha;
   if (!const_buf.do_blend) {
     g_output.Write (dst0, dst1, dst2, dst3, sample, x_pos, y_pos, stride0, stride1);
-  } else {
+  } else if (sample.w > 0.0f) {
     g_output.Blend (dst0, dst1, dst2, dst3, sample, x_pos, y_pos, stride0, stride1);
   }
 }
@@ -1435,6 +1496,7 @@ static const char GstCudaConverterMain_str[] =
 "  float alpha;\n"
 "  int do_blend;\n"
 "  int do_convert;\n"
+"  int premultiplied_alpha;\n"
 "  float transform_u[2];\n"
 "  float transform_v[2];\n"
 "  float transform_offset[2];\n"
@@ -1788,6 +1850,17 @@ static const char GstCudaConverterMain_str[] =
 "  {\n"
 "    float4 vuya = tex2D<float4>(tex0, x, y);\n"
 "    return make_float4 (vuya.z, vuya.y, vuya.x, vuya.w);\n"
+"  }\n"
+"};\n"
+"\n"
+"struct SampleGRAY : public ISampler\n"
+"{\n"
+"  __device__ float4\n"
+"  Execute (cudaTextureObject_t tex0, cudaTextureObject_t tex1,\n"
+"      cudaTextureObject_t tex2, cudaTextureObject_t tex3, float x, float y)\n"
+"  {\n"
+"    float luma = tex2D<float> (tex0, x, y);\n"
+"    return make_float4 (luma, 0.5f, 0.5f, 1.0f);\n"
 "  }\n"
 "};\n"
 "\n"
@@ -2714,6 +2787,49 @@ static const char GstCudaConverterMain_str[] =
 "  }\n"
 "};\n"
 "\n"
+"struct OutputGRAY8 : public IOutput\n"
+"{\n"
+"  __device__ void\n"
+"  Write (unsigned char * dst0, unsigned char * dst1, unsigned char * dst2,\n"
+"      unsigned char * dst3, float4 sample, int x, int y, int stride0,\n"
+"      int stride1)\n"
+"  {\n"
+"    dst0[x + y * stride0] = scale_to_uchar (sample.x);\n"
+"  }\n"
+"\n"
+"  __device__ void\n"
+"  Blend (unsigned char * dst0, unsigned char * dst1, unsigned char * dst2,\n"
+"      unsigned char * dst3, float4 sample, int x, int y, int stride0,\n"
+"      int stride1)\n"
+"  {\n"
+"    int pos = x + y * stride0;\n"
+"    dst0[pos] = blend_uchar (dst0[pos], sample.x, sample.w);\n"
+"  }\n"
+"};\n"
+"\n"
+"struct OutputGRAY16 : public IOutput\n"
+"{\n"
+"  __device__ void\n"
+"  Write (unsigned char * dst0, unsigned char * dst1, unsigned char * dst2,\n"
+"      unsigned char * dst3, float4 sample, int x, int y, int stride0,\n"
+"      int stride1)\n"
+"  {\n"
+"    int pos = x * sizeof (unsigned short) + y * stride0;\n"
+"    *(unsigned short *) &dst0[pos] = scale_to_ushort (sample.x);\n"
+"  }\n"
+"\n"
+"  __device__ void\n"
+"  Blend (unsigned char * dst0, unsigned char * dst1, unsigned char * dst2,\n"
+"      unsigned char * dst3, float4 sample, int x, int y, int stride0,\n"
+"      int stride1)\n"
+"  {\n"
+"    int pos = x * sizeof (unsigned short) + y * stride0;\n"
+"    unsigned short *target = (unsigned short *) &dst0[pos];\n"
+"\n"
+"    *target = blend_ushort (*target, sample.x, sample.w);\n"
+"  }\n"
+"};\n"
+"\n"
 "struct OutputVUYA : public IOutput\n"
 "{\n"
 "  __device__ void\n"
@@ -2754,7 +2870,7 @@ static const char GstCudaConverterMain_str[] =
 "  int x_pos = blockIdx.x * blockDim.x + threadIdx.x + off_x;\n"
 "  int y_pos = blockIdx.y * blockDim.y + threadIdx.y + off_y;\n"
 "  float4 sample;\n"
-"  if (x_pos >= const_buf.width || y_pos >= const_buf.height ||\n"
+"  if (x_pos < 0 || y_pos < 0 || x_pos >= const_buf.width || y_pos >= const_buf.height ||\n"
 "      const_buf.view_width <= 0 || const_buf.view_height <= 0)\n"
 "    return;\n"
 "  if (x_pos < const_buf.left || x_pos >= const_buf.right ||\n"
@@ -2776,6 +2892,12 @@ static const char GstCudaConverterMain_str[] =
 "    rotated.y = fmaf (x, const_buf.transform_u[1],\n"
 "        fmaf (y, const_buf.transform_v[1], const_buf.transform_offset[1]));\n"
 "    float4 s = g_sampler.Execute (tex0, tex1, tex2, tex3, rotated.x, rotated.y);\n"
+"    if (const_buf.premultiplied_alpha && s.w > 0.0f) {\n"
+"      float inv_a = 1.0f / s.w;\n"
+"      s.x = min (s.x * inv_a, 1.0f);\n"
+"      s.y = min (s.y * inv_a, 1.0f);\n"
+"      s.z = min (s.z * inv_a, 1.0f);\n"
+"    }\n"
 "    float3 rgb = make_float3 (s.x, s.y, s.z);\n"
 "    float3 yuv;\n"
 "    if (const_buf.do_convert)\n"
@@ -2787,7 +2909,7 @@ static const char GstCudaConverterMain_str[] =
 "  sample.w = sample.w * const_buf.alpha;\n"
 "  if (!const_buf.do_blend) {\n"
 "    g_output.Write (dst0, dst1, dst2, dst3, sample, x_pos, y_pos, stride0, stride1);\n"
-"  } else {\n"
+"  } else if (sample.w > 0.0f) {\n"
 "    g_output.Blend (dst0, dst1, dst2, dst3, sample, x_pos, y_pos, stride0, stride1);\n"
 "  }\n"
 "}\n"

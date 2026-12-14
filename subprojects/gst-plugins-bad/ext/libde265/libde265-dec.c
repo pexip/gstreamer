@@ -162,7 +162,7 @@ _gst_libde265_dec_free_decoder (GstLibde265Dec * dec)
   if (dec->ctx != NULL) {
     de265_free_decoder (dec->ctx);
   }
-  free (dec->codec_data);
+  g_free (dec->codec_data);
   if (dec->input_state != NULL) {
     gst_video_codec_state_unref (dec->input_state);
   }
@@ -237,6 +237,30 @@ gst_libde265_dec_release_frame_ref (struct GstLibde265FrameRef *ref)
   g_free (ref);
 }
 
+/* libde265 also decodes formats that don't fit into our 8 bit 4:2:0 buffers */
+static gboolean
+_gst_libde265_image_is_supported (GstLibde265Dec * dec,
+    const struct de265_image *img)
+{
+  int plane;
+
+  if (G_UNLIKELY (de265_get_chroma_format (img) != de265_chroma_420)) {
+    GST_ERROR_OBJECT (dec, "Unsupported chroma format %d",
+        de265_get_chroma_format (img));
+    return FALSE;
+  }
+
+  for (plane = 0; plane < 3; plane++) {
+    if (G_UNLIKELY (de265_get_bits_per_pixel (img, plane) != 8)) {
+      GST_ERROR_OBJECT (dec, "Unsupported bit depth %d in plane %d",
+          de265_get_bits_per_pixel (img, plane), plane);
+      return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
 static int
 gst_libde265_dec_get_buffer (de265_decoder_context * ctx,
     struct de265_image_spec *spec, struct de265_image *img, void *userdata)
@@ -251,6 +275,11 @@ gst_libde265_dec_get_buffer (de265_decoder_context * ctx,
   struct GstLibde265FrameRef *ref;
   GstVideoInfo *info;
   int frame_number;
+
+  if (G_UNLIKELY (!_gst_libde265_image_is_supported (dec, img))) {
+    /* libde265 allocates its own buffers, the image is rejected later */
+    goto fallback;
+  }
 
   frame_number = (uintptr_t) de265_get_image_user_data (img) - 1;
   if (G_UNLIKELY (frame_number == -1)) {
@@ -302,23 +331,25 @@ gst_libde265_dec_get_buffer (de265_decoder_context * ctx,
   }
 
   ref->mapped = TRUE;
-  if (GST_VIDEO_FRAME_PLANE_STRIDE (&ref->vframe,
-          0) < width * GST_VIDEO_FRAME_COMP_PSTRIDE (&ref->vframe, 0)) {
-    GST_DEBUG_OBJECT (dec, "plane 0: pitch too small (%d/%d*%d)",
-        GST_VIDEO_FRAME_PLANE_STRIDE (&ref->vframe, 0), width,
-        GST_VIDEO_FRAME_COMP_PSTRIDE (&ref->vframe, 0));
-    goto error;
-  }
-
-  if (GST_VIDEO_FRAME_COMP_HEIGHT (&ref->vframe, 0) < height) {
-    GST_DEBUG_OBJECT (dec, "plane 0: lines too few (%d/%d)",
-        GST_VIDEO_FRAME_COMP_HEIGHT (&ref->vframe, 0), height);
-    goto error;
-  }
-
   for (i = 0; i < 3; i++) {
     uint8_t *data;
     int stride = GST_VIDEO_FRAME_PLANE_STRIDE (&ref->vframe, i);
+    /* Only 4:2:0 reaches this point, chroma is half the luma size */
+    int plane_width = i == 0 ? width : (width + 1) / 2;
+    int plane_height = i == 0 ? height : (height + 1) / 2;
+
+    if (stride < plane_width * GST_VIDEO_FRAME_COMP_PSTRIDE (&ref->vframe, i)) {
+      GST_DEBUG_OBJECT (dec, "plane %d: pitch too small (%d/%d*%d)", i, stride,
+          plane_width, GST_VIDEO_FRAME_COMP_PSTRIDE (&ref->vframe, i));
+      goto error;
+    }
+
+    if (GST_VIDEO_FRAME_COMP_HEIGHT (&ref->vframe, i) < plane_height) {
+      GST_DEBUG_OBJECT (dec, "plane %d: lines too few (%d/%d)", i,
+          GST_VIDEO_FRAME_COMP_HEIGHT (&ref->vframe, i), plane_height);
+      goto error;
+    }
+
     if (stride % spec->alignment) {
       GST_DEBUG_OBJECT (dec, "plane %d: pitch not aligned (%d%%%d)",
           i, stride, spec->alignment);
@@ -570,11 +601,20 @@ gst_libde265_dec_set_format (GstVideoDecoder * decoder,
       }
       data = info.data;
       size = info.size;
-      free (dec->codec_data);
-      dec->codec_data = malloc (size);
-      g_assert (dec->codec_data != NULL);
-      dec->codec_data_size = size;
-      memcpy (dec->codec_data, data, size);
+      if (G_UNLIKELY (size > G_MAXINT)) {
+        gst_buffer_unmap (buf, &info);
+        GST_ELEMENT_ERROR (decoder, STREAM, FORMAT,
+            ("Codec data too large: %" G_GSIZE_FORMAT, size), (NULL));
+        return FALSE;
+      }
+      g_free (dec->codec_data);
+      dec->codec_data = NULL;
+      dec->codec_data_size = 0;
+      if (size > 0) {
+        dec->codec_data = g_malloc (size);
+        dec->codec_data_size = (int) size;
+        memcpy (dec->codec_data, data, size);
+      }
       if (size > 3 && (data[0] || data[1] || data[2] > 1)) {
         /* encoded in "hvcC" format (assume version 0) */
         dec->format = GST_TYPE_LIBDE265_FORMAT_PACKETIZED;
@@ -597,6 +637,7 @@ gst_libde265_dec_set_format (GstVideoDecoder * decoder,
               GST_ELEMENT_ERROR (decoder, STREAM, DECODE,
                   ("Buffer underrun in extra header (%d >= %" G_GSIZE_FORMAT
                       ")", pos + 3, size), (NULL));
+              gst_buffer_unmap (buf, &info);
               return FALSE;
             }
             /* ignore flags + NAL type (1 byte) */
@@ -608,6 +649,7 @@ gst_libde265_dec_set_format (GstVideoDecoder * decoder,
                 GST_ELEMENT_ERROR (decoder, STREAM, DECODE,
                     ("Buffer underrun in extra nal header (%d >= %"
                         G_GSIZE_FORMAT ")", pos + 2, size), (NULL));
+                gst_buffer_unmap (buf, &info);
                 return FALSE;
               }
               nal_size = data[pos] << 8 | data[pos + 1];
@@ -615,6 +657,7 @@ gst_libde265_dec_set_format (GstVideoDecoder * decoder,
                 GST_ELEMENT_ERROR (decoder, STREAM, DECODE,
                     ("Buffer underrun in extra nal (%d >= %" G_GSIZE_FORMAT ")",
                         pos + 2 + nal_size, size), (NULL));
+                gst_buffer_unmap (buf, &info);
                 return FALSE;
               }
               err =
@@ -623,6 +666,7 @@ gst_libde265_dec_set_format (GstVideoDecoder * decoder,
                 GST_ELEMENT_ERROR (decoder, STREAM, DECODE,
                     ("Failed to push data: %s (%d)", de265_get_error_text (err),
                         err), (NULL));
+                gst_buffer_unmap (buf, &info);
                 return FALSE;
               }
               pos += 2 + nal_size;
@@ -707,6 +751,9 @@ _gst_libde265_return_image (GstVideoDecoder * decoder,
       de265_get_image_height (img, 0));
   if (result != GST_FLOW_OK) {
     GST_ERROR_OBJECT (dec, "Failed to notify about available image");
+    if (frame != NULL) {
+      gst_video_codec_frame_unref (frame);
+    }
     return result;
   }
 
@@ -725,9 +772,17 @@ _gst_libde265_return_image (GstVideoDecoder * decoder,
     return GST_FLOW_ERROR;
   }
 
+  if (G_UNLIKELY (!_gst_libde265_image_is_supported (dec, img))) {
+    GST_ELEMENT_ERROR (decoder, STREAM, FORMAT,
+        ("Can't handle videos that are not 8 bit 4:2:0"), (NULL));
+    gst_video_decoder_drop_frame (decoder, out_frame);
+    return GST_FLOW_ERROR;
+  }
+
   result = gst_video_decoder_allocate_output_frame (decoder, out_frame);
   if (result != GST_FLOW_OK) {
     GST_ERROR_OBJECT (dec, "Failed to allocate output frame");
+    gst_video_decoder_drop_frame (decoder, out_frame);
     return result;
   }
 
@@ -735,6 +790,7 @@ _gst_libde265_return_image (GstVideoDecoder * decoder,
   if (!gst_video_frame_map (&outframe, &dec->output_state->info,
           out_frame->output_buffer, GST_MAP_WRITE)) {
     GST_ERROR_OBJECT (dec, "Failed to map output buffer");
+    gst_video_decoder_drop_frame (decoder, out_frame);
     return GST_FLOW_ERROR;
   }
 
@@ -745,6 +801,19 @@ _gst_libde265_return_image (GstVideoDecoder * decoder,
     int dststride = GST_VIDEO_FRAME_COMP_STRIDE (&outframe, plane);
     const uint8_t *src = de265_get_image_plane (img, plane, &srcstride);
     uint8_t *dest = GST_VIDEO_FRAME_COMP_DATA (&outframe, plane);
+
+    if (G_UNLIKELY (src == NULL || dest == NULL || width <= 0 || height <= 0 ||
+            srcstride < width || dststride < width ||
+            width > GST_VIDEO_FRAME_COMP_WIDTH (&outframe, plane) ||
+            height > GST_VIDEO_FRAME_COMP_HEIGHT (&outframe, plane))) {
+      GST_ERROR_OBJECT (dec,
+          "Plane %d (%dx%d, stride %d) does not fit into the output frame",
+          plane, width, height, srcstride);
+      gst_video_frame_unmap (&outframe);
+      gst_video_decoder_drop_frame (decoder, out_frame);
+      return GST_FLOW_ERROR;
+    }
+
     if (srcstride == width && dststride == width) {
       memcpy (dest, src, height * width);
     } else {
@@ -792,19 +861,22 @@ gst_libde265_dec_handle_frame (GstVideoDecoder * decoder,
       /* stream contains length fields and NALs */
       uint8_t *start_data = frame_data;
       while (start_data + dec->length_size <= end_data) {
-        int nal_size = 0;
+        guint32 nal_size = 0;
+        gsize remaining;
         int i;
         for (i = 0; i < dec->length_size; i++) {
           nal_size = (nal_size << 8) | start_data[i];
         }
-        if (start_data + dec->length_size + nal_size > end_data) {
+        remaining = (gsize) (end_data - start_data - dec->length_size);
+        /* de265_push_NAL() takes a signed length */
+        if (G_UNLIKELY (nal_size > G_MAXINT || nal_size > remaining)) {
           GST_ELEMENT_ERROR (decoder, STREAM, DECODE,
               ("Overflow in input data, check stream format"), (NULL));
           goto error_input;
         }
         ret =
-            de265_push_NAL (dec->ctx, start_data + dec->length_size, nal_size,
-            (de265_PTS) pts,
+            de265_push_NAL (dec->ctx, start_data + dec->length_size,
+            (int) nal_size, (de265_PTS) pts,
             (void *) (uintptr_t) (frame->system_frame_number + 1));
         if (ret != DE265_OK) {
           GST_ELEMENT_ERROR (decoder, STREAM, DECODE,

@@ -1911,6 +1911,13 @@ and (un)set using GST_OBJECT_FLAG_SET() and GST_OBJECT_FLAG_UNSET().</doc>
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstbin.h">Indicates whether the bin can handle elements that add/remove source pads
 at any point in time without first posting a no-more-pads signal.</doc>
       </member>
+      <member name="no_auto_ghostpads" value="65536" c:identifier="GST_BIN_FLAG_NO_AUTO_GHOSTPADS" version="1.30" glib:nick="no-auto-ghostpads" glib:name="GST_BIN_FLAG_NO_AUTO_GHOSTPADS">
+        <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstbin.h">When a bin with this flag is created from a parse description, the parser
+connects the surrounding graph to the bin's own pads instead of creating
+ghost pads for its first and last children. This lets bins that manage
+their own internal topology, or expose pads dynamically, be built from a
+parse description.</doc>
+      </member>
       <member name="last" value="524288" c:identifier="GST_BIN_FLAG_LAST" glib:nick="last" glib:name="GST_BIN_FLAG_LAST">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstbin.h">The last enum in the series of flags for bins. Derived classes can use this
 as first value in a list of flags.</doc>
@@ -2521,7 +2528,7 @@ newly-allocated memory. @dest must be freed using g_free() when done.</doc>
             <type name="gsize" c:type="gsize"/>
           </parameter>
           <parameter name="size" transfer-ownership="none">
-            <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstbuffer.c">the size to extract</doc>
+            <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstbuffer.c">the size to extract, G_MAXSIZE (-1) for all data after @offset</doc>
             <type name="gsize" c:type="gsize"/>
           </parameter>
           <parameter name="dest" direction="out" caller-allocates="0" transfer-ownership="full">
@@ -16294,6 +16301,15 @@ call.  To be used as the debug argument in #GST_ELEMENT_ERROR.</doc>
         </parameter>
       </parameters>
     </function-macro>
+    <function-macro name="EVENT_IS_STICKY_FLUSHED" c:identifier="GST_EVENT_IS_STICKY_FLUSHED" version="1.30" introspectable="0">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstevent.h">Check if an event is sticky and dropped from the pads when they are flushed.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstevent.h"/>
+      <parameters>
+        <parameter name="ev">
+          <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstevent.h">the event to query</doc>
+        </parameter>
+      </parameters>
+    </function-macro>
     <function-macro name="EVENT_IS_UPSTREAM" c:identifier="GST_EVENT_IS_UPSTREAM" introspectable="0">
       <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstevent.h">Check if an event can travel upstream.</doc>
       <source-position filename="../subprojects/gstreamer/gst/gstevent.h"/>
@@ -22257,6 +22273,10 @@ gst_event_type_get_flags() function.</doc>
       <member name="sticky_multi" value="16" c:identifier="GST_EVENT_TYPE_STICKY_MULTI" glib:nick="sticky-multi" glib:name="GST_EVENT_TYPE_STICKY_MULTI">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstevent.h">Multiple sticky events can be on a pad, each
                               identified by the event name.</doc>
+      </member>
+      <member name="sticky_flushed" value="1073741824" c:identifier="GST_EVENT_TYPE_STICKY_FLUSHED" version="1.30" glib:nick="sticky-flushed" glib:name="GST_EVENT_TYPE_STICKY_FLUSHED">
+        <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstevent.h">Set if a pad drops the sticky event when it is flushed. It is not part of
+the #GstEventType values, only gst_event_type_get_flags() sets it.</doc>
       </member>
     </bitfield>
     <function-macro name="FIXME" c:identifier="GST_FIXME" introspectable="0">
@@ -29617,6 +29637,29 @@ write the result back into @aggregated_params.</doc>
           </parameter>
         </parameters>
       </function>
+      <function name="clear" c:identifier="gst_meta_clear" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstmeta.c">Clears the contents of @meta without freeing it or detaching it from the buffer,
+by calling @meta-&gt;info-&gt;clear_func (if the clear_func function pointer exists).
+If so, this function dispatches the "buffer-clear-meta-pre" and
+"buffer-clear-meta-post" tracer hooks as well.
+
+You should call this instead of calling the #GstMetaInfo.clear_func function
+pointer directly so that the aforementioned tracer hooks are dispatched.</doc>
+        <source-position filename="../subprojects/gstreamer/gst/gstmeta.h"/>
+        <return-value transfer-ownership="none">
+          <type name="none" c:type="void"/>
+        </return-value>
+        <parameters>
+          <parameter name="buffer" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstmeta.c">a #GstBuffer</doc>
+            <type name="Buffer" c:type="GstBuffer*"/>
+          </parameter>
+          <parameter name="meta" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstmeta.c">a #GstMeta attached to @buffer</doc>
+            <type name="Meta" c:type="GstMeta*"/>
+          </parameter>
+        </parameters>
+      </function>
       <function name="deserialize" c:identifier="gst_meta_deserialize" version="1.24">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstmeta.c">Recreate a #GstMeta from serialized data returned by
 gst_meta_serialize() and add it to @buffer.
@@ -29947,7 +29990,11 @@ meta.</doc>
       <field name="clear_func" version="1.24" writable="1">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstmeta.h">Function for clearing the metadata, or %NULL if not supported by this
 meta. This is called by the buffer pool when a buffer is returned for
-pooled metas.</doc>
+pooled metas.
+
+Since 1.30 you should call gst_meta_clear() instead of calling this
+directly, so that the "buffer-clear-meta-pre" and "buffer-clear-meta-post"
+hooks are dispatched.</doc>
         <type name="MetaClearFunction" c:type="GstMetaClearFunction"/>
       </field>
       <method name="is_custom" c:identifier="gst_meta_info_is_custom" version="1.20">
@@ -32831,6 +32878,141 @@ calls the plugin initialization function.</doc>
         </parameter>
       </parameters>
     </function-macro>
+    <constant name="PROP_KIND_BITRATE" value="bitrate" c:type="GST_PROP_KIND_BITRATE" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">Kind name for properties describing a bitrate. The %GST_PROP_KIND_FIELD_UNIT
+field gives the unit of the value; bits per second when absent.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_COLOR" value="color" c:type="GST_PROP_KIND_COLOR" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">Kind name for properties describing a color.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_FIELD_EXTENSIONS" value="extensions" c:type="GST_PROP_KIND_FIELD_EXTENSIONS" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">Kind field listing the file extensions the resource is expected to have,
+without the leading dot, e.g. `onnx`. Either a string or a #GstValueList
+of strings, so readers must check the value type:
+gst_structure_get_string() returns %NULL for a list.
+Meant as a filter hint for file choosers, not as a restriction enforced by
+the element.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_FIELD_MIMETYPES" value="mimetypes" c:type="GST_PROP_KIND_FIELD_MIMETYPES" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">Kind field listing the media types the resource is expected to hold,
+e.g. `image/png`. Either a string or a #GstValueList of strings, so
+readers must check the value type: gst_structure_get_string() returns
+%NULL for a list.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_FIELD_SUBTYPE" value="subtype" c:type="GST_PROP_KIND_FIELD_SUBTYPE" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">Kind field (string) refining how the value is encoded, e.g.
+%GST_PROP_KIND_SUBTYPE_PATH.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_FIELD_UNIT" value="unit" c:type="GST_PROP_KIND_FIELD_UNIT" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">Kind field (string) giving the unit of a numeric value, e.g.
+%GST_PROP_KIND_UNIT_KILOBITS_PER_SEC.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_FONT" value="font" c:type="GST_PROP_KIND_FONT" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">Kind name for properties describing a font.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_LOCATION" value="location" c:type="GST_PROP_KIND_LOCATION" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">Kind name for properties naming a resource to be opened, read or
+written. The %GST_PROP_KIND_FIELD_SUBTYPE field says how the resource is
+addressed.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_NETWORK" value="network" c:type="GST_PROP_KIND_NETWORK" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">Kind name for properties naming a network endpoint.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_SECURITY" value="security" c:type="GST_PROP_KIND_SECURITY" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">Kind name for properties holding a credential.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_SUBTYPE_ARGB" value="argb" c:type="GST_PROP_KIND_SUBTYPE_ARGB" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">A color packed as `0xAARRGGBB` in an integer property. Use as
+%GST_PROP_KIND_FIELD_SUBTYPE of %GST_PROP_KIND_COLOR.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_SUBTYPE_DESC" value="desc" c:type="GST_PROP_KIND_SUBTYPE_DESC" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">A Pango font description, e.g. `Sans Bold 12`. Use as
+%GST_PROP_KIND_FIELD_SUBTYPE of %GST_PROP_KIND_FONT.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_SUBTYPE_DIRECTORY" value="directory" c:type="GST_PROP_KIND_SUBTYPE_DIRECTORY" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">A filesystem path naming a directory rather than a file. Use as
+%GST_PROP_KIND_FIELD_SUBTYPE of %GST_PROP_KIND_LOCATION.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_SUBTYPE_HOSTNAME" value="hostname" c:type="GST_PROP_KIND_SUBTYPE_HOSTNAME" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">A host name, IP address or network interface. Use as
+%GST_PROP_KIND_FIELD_SUBTYPE of %GST_PROP_KIND_NETWORK.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_SUBTYPE_PASSWORD" value="password" c:type="GST_PROP_KIND_SUBTYPE_PASSWORD" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">A password, token or other credential. Editors should mask it, and tooling
+should keep it out of logs and pipeline dumps. Use as
+%GST_PROP_KIND_FIELD_SUBTYPE of %GST_PROP_KIND_SECURITY.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_SUBTYPE_PATH" value="path" c:type="GST_PROP_KIND_SUBTYPE_PATH" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">A resource addressed by a filesystem path, absolute or relative. Use as
+%GST_PROP_KIND_FIELD_SUBTYPE of %GST_PROP_KIND_LOCATION.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_SUBTYPE_PATTERN" value="pattern" c:type="GST_PROP_KIND_SUBTYPE_PATTERN" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">A printf-style pattern expanded into filesystem paths, as used by
+`multifilesink` and `splitmuxsink` (e.g. `video%05d.mp4`). Distinct from
+%GST_PROP_KIND_SUBTYPE_PATH because picking a single existing file yields a
+pattern that matches only itself. Use as
+%GST_PROP_KIND_FIELD_SUBTYPE of %GST_PROP_KIND_LOCATION.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_SUBTYPE_URI" value="uri" c:type="GST_PROP_KIND_SUBTYPE_URI" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">A resource addressed by a URI, e.g. `scheme://...`. Whether the URI is
+local or remote depends on the value set at runtime, so it is not part of
+the hint. Use as %GST_PROP_KIND_FIELD_SUBTYPE of
+%GST_PROP_KIND_LOCATION.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_UNIT_BITS_PER_SEC" value="bits-per-sec" c:type="GST_PROP_KIND_UNIT_BITS_PER_SEC" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">Bits per second. Use as %GST_PROP_KIND_FIELD_UNIT of
+%GST_PROP_KIND_BITRATE.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_UNIT_BYTES_PER_SEC" value="bytes-per-sec" c:type="GST_PROP_KIND_UNIT_BYTES_PER_SEC" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">Bytes per second. Use as %GST_PROP_KIND_FIELD_UNIT of
+%GST_PROP_KIND_BITRATE.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="PROP_KIND_UNIT_KILOBITS_PER_SEC" value="kilobits-per-sec" c:type="GST_PROP_KIND_UNIT_KILOBITS_PER_SEC" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">Kilobits per second (1000 bits per second). Use as
+%GST_PROP_KIND_FIELD_UNIT of %GST_PROP_KIND_BITRATE.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
     <constant name="PROTECTION_SYSTEM_ID_CAPS_FIELD" value="protection-system" c:type="GST_PROTECTION_SYSTEM_ID_CAPS_FIELD" version="1.6">
       <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstprotection.h">The field name in a GstCaps that is used to signal the UUID of the protection
 system.</doc>
@@ -36527,59 +36709,49 @@ pad functions cannot be called from within the callback.</doc>
         </parameter>
       </parameters>
     </callback>
-    <class name="ParamArray" c:symbol-prefix="param_spec_array" version="1.12" parent="GObject.ParamSpec" glib:type-name="GstParamArray" glib:get-type="gst_param_spec_array_get_type" glib:fundamental="1">
-      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">A fundamental type that describes a #GParamSpec for arrays of
-values</doc>
-    </class>
-    <class name="ParamFraction" c:symbol-prefix="param_spec_fraction" parent="GObject.ParamSpec" glib:type-name="GstParamFraction" glib:get-type="gst_param_spec_fraction_get_type" glib:fundamental="1">
-      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">A fundamental type that describes a #GParamSpec for fractional
-properties</doc>
-    </class>
-    <record name="ParamSpecArray" c:type="GstParamSpecArray">
+    <class name="ParamSpecArray" c:symbol-prefix="param_spec_array" c:type="GstParamSpecArray" parent="GObject.ParamSpec" glib:type-name="GstParamSpecArray" glib:get-type="gst_param_spec_array_get_type" glib:fundamental="1">
       <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">A GParamSpec derived structure for arrays of values.</doc>
-      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
-      <field name="parent_instance" writable="1">
+      <field name="parent_instance">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">super class</doc>
         <type name="GObject.ParamSpec" c:type="GParamSpec"/>
       </field>
-      <field name="element_spec" writable="1">
+      <field name="element_spec">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">the #GParamSpec of the type of values in the array</doc>
         <type name="GObject.ParamSpec" c:type="GParamSpec*"/>
       </field>
-    </record>
-    <record name="ParamSpecFraction" c:type="GstParamSpecFraction">
+    </class>
+    <class name="ParamSpecFraction" c:symbol-prefix="param_spec_fraction" c:type="GstParamSpecFraction" parent="GObject.ParamSpec" glib:type-name="GstParamSpecFraction" glib:get-type="gst_param_spec_fraction_get_type" glib:fundamental="1">
       <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">A GParamSpec derived structure that contains the meta data for fractional
 properties.</doc>
-      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
-      <field name="parent_instance" writable="1">
+      <field name="parent_instance">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">super class</doc>
         <type name="GObject.ParamSpec" c:type="GParamSpec"/>
       </field>
-      <field name="min_num" writable="1">
+      <field name="min_num">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">minimal numerator</doc>
         <type name="gint" c:type="gint"/>
       </field>
-      <field name="min_den" writable="1">
+      <field name="min_den">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">minimal denominator</doc>
         <type name="gint" c:type="gint"/>
       </field>
-      <field name="max_num" writable="1">
+      <field name="max_num">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">maximal numerator</doc>
         <type name="gint" c:type="gint"/>
       </field>
-      <field name="max_den" writable="1">
+      <field name="max_den">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">maximal denominator</doc>
         <type name="gint" c:type="gint"/>
       </field>
-      <field name="def_num" writable="1">
+      <field name="def_num">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">default numerator</doc>
         <type name="gint" c:type="gint"/>
       </field>
-      <field name="def_den" writable="1">
+      <field name="def_den">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.h">default denominator</doc>
         <type name="gint" c:type="gint"/>
       </field>
-    </record>
+    </class>
     <record name="ParentBufferMeta" c:type="GstParentBufferMeta" version="1.6">
       <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstbuffer.h">The #GstParentBufferMeta is a #GstMeta which can be attached to a #GstBuffer
 to hold a reference to another buffer that is only released when the child
@@ -38634,9 +38806,16 @@ gst_poll_new().</doc>
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstpoll.c">Wait for activity on the file descriptors in @set. This function waits up to
 the specified @timeout.  A timeout of #GST_CLOCK_TIME_NONE waits forever.
 
+This function can be interrupted by a signal, in which case -1 will be
+returned with errno set to EINTR.
+
 For #GstPoll objects created with gst_poll_new(), this function can only be
 called from a single thread at a time.  If called from multiple threads,
 -1 will be returned with errno set to EPERM.
+
+When the #GstPoll is in flushing state, as set with
+gst_poll_set_flushing(), this function will return -1 with errno set to
+EBUSY.
 
 This is not true for timer #GstPoll objects created with
 gst_poll_new_timer(), where it is allowed to have multiple threads waiting
@@ -59822,6 +60001,29 @@ write the result back into @aggregated_params.</doc>
         </parameter>
       </parameters>
     </function>
+    <function name="meta_clear" c:identifier="gst_meta_clear" moved-to="Meta.clear" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstmeta.c">Clears the contents of @meta without freeing it or detaching it from the buffer,
+by calling @meta-&gt;info-&gt;clear_func (if the clear_func function pointer exists).
+If so, this function dispatches the "buffer-clear-meta-pre" and
+"buffer-clear-meta-post" tracer hooks as well.
+
+You should call this instead of calling the #GstMetaInfo.clear_func function
+pointer directly so that the aforementioned tracer hooks are dispatched.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstmeta.h"/>
+      <return-value transfer-ownership="none">
+        <type name="none" c:type="void"/>
+      </return-value>
+      <parameters>
+        <parameter name="buffer" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstmeta.c">a #GstBuffer</doc>
+          <type name="Buffer" c:type="GstBuffer*"/>
+        </parameter>
+        <parameter name="meta" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstmeta.c">a #GstMeta attached to @buffer</doc>
+          <type name="Meta" c:type="GstMeta*"/>
+        </parameter>
+      </parameters>
+    </function>
     <function name="meta_deserialize" c:identifier="gst_meta_deserialize" moved-to="Meta.deserialize" version="1.24">
       <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstmeta.c">Recreate a #GstMeta from serialized data returned by
 gst_meta_serialize() and add it to @buffer.
@@ -60367,6 +60569,48 @@ instance_init function.</doc>
         </parameter>
       </parameters>
     </function>
+    <function name="param_spec_get_kind" c:identifier="gst_param_spec_get_kind" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.c">Returns the semantic kind previously set on @pspec with
+gst_param_spec_set_kind().</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <return-value transfer-ownership="none" nullable="1">
+        <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.c">the kind of @pspec, or %NULL if none
+was set</doc>
+        <type name="Structure" c:type="const GstStructure*"/>
+      </return-value>
+      <parameters>
+        <parameter name="pspec" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.c">a #GParamSpec</doc>
+          <type name="GObject.ParamSpec" c:type="GParamSpec*"/>
+        </parameter>
+      </parameters>
+    </function>
+    <function name="param_spec_set_kind" c:identifier="gst_param_spec_set_kind" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.c">Tags @pspec with a semantic kind. The structure name says what the
+property *is* (e.g. %GST_PROP_KIND_LOCATION) and its fields refine it,
+for example:
+
+```
+location, subtype=(string)path, mimetypes=(string){image/png,image/jpeg}
+```
+
+A kind can only be set once: it cannot be replaced or cleared afterwards.
+It must be set before @pspec is installed on a class or interface.</doc>
+      <source-position filename="../subprojects/gstreamer/gst/gstparamspecs.h"/>
+      <return-value transfer-ownership="none">
+        <type name="none" c:type="void"/>
+      </return-value>
+      <parameters>
+        <parameter name="pspec" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.c">a #GParamSpec</doc>
+          <type name="GObject.ParamSpec" c:type="GParamSpec*"/>
+        </parameter>
+        <parameter name="kind" transfer-ownership="full">
+          <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstparamspecs.c">the kind description</doc>
+          <type name="Structure" c:type="GstStructure*"/>
+        </parameter>
+      </parameters>
+    </function>
     <function name="parent_buffer_meta_api_get_type" c:identifier="gst_parent_buffer_meta_api_get_type">
       <attribute name="doc.skip" value="true"/>
       <source-position filename="../subprojects/gstreamer/gst/gstbuffer.h"/>
@@ -60391,7 +60635,11 @@ within the bin can automatically be created (but only a maximum of
 one ghost pad for each direction will be created; if you expect
 multiple unlinked source pads or multiple unlinked sink pads
 and want them all ghosted, you will have to create the ghost pads
-yourself).</doc>
+yourself).
+
+A bin inside @bin_description that has #GST_BIN_FLAG_NO_AUTO_GHOSTPADS
+set is linked through its own pads, and the pads of its children are
+never ghosted on the returned bin.</doc>
       <source-position filename="../subprojects/gstreamer/gst/gstutils.h"/>
       <return-value transfer-ownership="none">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstutils.c">a
@@ -60419,7 +60667,11 @@ within the bin can automatically be created (but only a maximum of
 one ghost pad for each direction will be created; if you expect
 multiple unlinked source pads or multiple unlinked sink pads
 and want them all ghosted, you will have to create the ghost pads
-yourself).</doc>
+yourself).
+
+A bin inside @bin_description that has #GST_BIN_FLAG_NO_AUTO_GHOSTPADS
+set is linked through its own pads, and the pads of its children are
+never ghosted on the returned bin.</doc>
       <source-position filename="../subprojects/gstreamer/gst/gstutils.h"/>
       <return-value transfer-ownership="none">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/gst/gstutils.c">a newly-created

@@ -39,19 +39,11 @@
 
 #include <glib/gi18n-lib.h>
 #include "mpegtsbase.h"
-#include "gstmpegdesc.h"
 
 #define RUNNING_STATUS_RUNNING 4
 
 GST_DEBUG_CATEGORY_STATIC (mpegts_base_debug);
 #define GST_CAT_DEFAULT mpegts_base_debug
-
-static GQuark QUARK_PROGRAMS;
-static GQuark QUARK_PROGRAM_NUMBER;
-static GQuark QUARK_PID;
-static GQuark QUARK_PCR_PID;
-static GQuark QUARK_STREAMS;
-static GQuark QUARK_STREAM_TYPE;
 
 static GstStaticPadTemplate sink_template = GST_STATIC_PAD_TEMPLATE ("sink",
     GST_PAD_SINK,
@@ -108,12 +100,6 @@ static GstStructure *mpegts_base_get_stats (MpegTSBase * base);
 static void
 _extra_init (void)
 {
-  QUARK_PROGRAMS = g_quark_from_string ("programs");
-  QUARK_PROGRAM_NUMBER = g_quark_from_string ("program-number");
-  QUARK_PID = g_quark_from_string ("pid");
-  QUARK_PCR_PID = g_quark_from_string ("pcr-pid");
-  QUARK_STREAMS = g_quark_from_string ("streams");
-  QUARK_STREAM_TYPE = g_quark_from_string ("stream-type");
   GST_DEBUG_CATEGORY_INIT (mpegts_base_debug, "mpegtsbase", 0,
       "MPEG transport stream base class");
   gst_mpegts_initialize ();
@@ -1652,8 +1638,12 @@ mpegts_base_chain (GstPad * pad, GstObject * parent, GstBuffer * buf)
       GstMpegtsSection *section;
 
       section = mpegts_packetizer_push_section (packetizer, &packet, &others);
-      if (section)
+      if (section) {
+        /* mpegts_base_handle_psi() takes ownership and unrefs the section, but
+         * we still need it for the push below, so keep our own reference */
+        gst_mpegts_section_ref (section);
         mpegts_base_handle_psi (base, section);
+      }
       if (G_UNLIKELY (others)) {
         for (tmp = others; tmp; tmp = tmp->next)
           mpegts_base_handle_psi (base, (GstMpegtsSection *) tmp->data);
@@ -1663,6 +1653,8 @@ mpegts_base_chain (GstPad * pad, GstObject * parent, GstBuffer * buf)
       /* we need to push section packet downstream */
       if (base->push_section)
         res = klass->push (base, &packet, section);
+      if (section)
+        gst_mpegts_section_unref (section);
 
     } else if (base->push_unknown) {
       res = klass->push (base, &packet, NULL);

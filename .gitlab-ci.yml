@@ -246,7 +246,7 @@ windows amd64 docker:
      when: never
 
 .macos image:
-  image: "registry.freedesktop.org/gstreamer/gstreamer/macos-arm64/26-tahoe:2025-09-30.0"
+  image: "registry.freedesktop.org/gstreamer/gstreamer/macos-arm64/27-golden-gate:2026-10-23.0"
   tags:
     - gst-mac-arm
 
@@ -445,7 +445,9 @@ build fedora gcc:
           -Dgst-editing-services:python=disabled
           -Dintrospection=disabled
           -Ddoc=disabled
-          -Dqt5=disabled -Dqt6=enabled
+          -Dqt5=disabled
+          -Dqt6=enabled
+          -Dgst-plugins-bad:onnx=enabled
 
 build fedora clang:
   extends: '.build fedora x86_64'
@@ -467,7 +469,9 @@ build fedora clang:
           -Dintrospection=disabled
           -Dpython=disabled
           -Ddoc=disabled
-          -Dqt5=disabled -Dqt6=enabled
+          -Dqt5=disabled
+          -Dqt6=enabled
+          -Dgst-plugins-bad:onnx=enabled
 
 build debian x86_64:
   extends:
@@ -570,6 +574,8 @@ build debian x86_64 debug:
     - echo $env:MESON_ARGS $env:GTK_ARGS
     # We do not pick up any deps with cmake, so speed up dependency checks
     - $env:CMAKE = 'false'
+    # HACK to sneak Nasm under Meson's nose. (It's provided by a subproject.)
+    - $env:PATH="$(pwd)\subprojects\win-nasm\nasm-2.15.04;$env:PATH"
   artifacts:
    expire_in: "7 days"
    when: "always"
@@ -608,12 +614,14 @@ build vs2022 amd64 full-static:
     - .\gst-env.py gst-inspect-1.0.exe --version
     - .\gst-env.py gst-inspect-1.0.exe
   variables:
+    # Disable old decklink plugin due to symbol conflicts in their separate SDKs
     MESON_ARGS: >-
       -Dintrospection=disabled
       -Dpython=disabled
       -Dlibav=disabled
       -Ddoc=disabled
       -Dgst-full-target-type=static_library
+      -Dgst-plugins-bad:decklink=disabled
     # Work around Meson issues if this env var contains characters that
     # cannot be represented in the active code page (e.g. CP1252)
     CI_COMMIT_AUTHOR: null
@@ -667,6 +675,18 @@ build vs2022 arm64:
 
 build msys2:
   extends: '.build windows'
+  rules:
+    # Don't run Windows jobs for gstreamer-security repo
+    - if: '$CI_PROJECT_NAME == "gstreamer-security"'
+      when: never
+    - changes:
+        paths:
+          *toplevel_and_ci_changes
+    - changes:
+        paths:
+          - "subprojects/gst*/meson.build"
+          - "subprojects/gst*/*/meson.build"
+          - "subprojects/gst*/*/*/meson.build"
   script:
     - !reference [".build windows", "script"]
     # Replace backslashes with forward so bash doesn't complain
@@ -685,7 +705,8 @@ build macos:
     # gst-libav/ffmpeg throws Wundef errors
     GST_WERROR: "false"
     MESON_ARGS: "${DEFAULT_MESON_ARGS}"
-    MESON_TEST_ARGS: "gst-plugins-bad:*avf* gst-plugins-bad:*vtdec* gst-plugins-bad:*_vk*"
+    MESON_TEST_ARGS: "gst-plugins-bad:*avf* gst-plugins-bad:*vtdec* gst-plugins-bad:*_vk* gst-plugins-bad:elements_mxf* gst-plugins-bad:validate.vtenc.* gst-plugins-good:elements_dash_mpd gst-plugins-good:generic_states gst-plugins-bad:elements_dash_mpd gst-plugins-bad:elements_dashsink"
+    MVK_CONFIG_USE_MTLHEAP: "0"
     SUBPROJECTS_CACHE_DIR: "/Users/gst-ci/subprojects"
   rules:
     # Don't run macOS jobs for gstreamer-security repo
@@ -712,6 +733,7 @@ build macos:
           -Dgst-plugins-base:pango=enabled
           -Dgst-plugins-good:cairo=enabled
           -Dgst-plugins-good:soup=enabled
+          -Dgst-plugins-bad:vulkan=enabled
 
 abi-check:
   stage: 'build'
@@ -821,7 +843,7 @@ integration testsuites fedora:
       -Dgst-plugins-bad:webrtc=disabled
       -Drs=enabled
       -Dgst-plugins-rs:auto_plugin_features=disabled
-      -Dgst-plugins-rs:debugseimetainserter=enabled
+      -Dgst-plugins-rs:debugutils=enabled
     EXTRA_VALIDATE_ARGS: "--timeout-factor=2 --retry-on-failures --parts=${CI_NODE_TOTAL} --part-index=${CI_NODE_INDEX} --sync --dedicated-part media_check"
     GST_VALIDATE_CONFIG: "core,fail-on-missing-plugin=true"
     TEST_SUITE: "validate ges"
@@ -970,6 +992,8 @@ fluster v4l2-stateless on visl:
           - "subprojects/gst-plugins-bad/gst-libs/gst/codecparsers/*"
           - "subprojects/gst-plugins-bad/gst-libs/gst/codecs/*"
           - "subprojects/gst-plugins-bad/gst/videoparsers/*"
+          - "subprojects/gst-plugins-base/gst/videoconvertscale/*"
+          - "subprojects/gst-plugins-base/gst-libs/gst/video/*"
           - "tests/virtme/*"
           - "ci/scripts/build-linux.sh"
           - "ci/docker/fedora/*"

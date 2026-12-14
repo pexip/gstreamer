@@ -14,6 +14,16 @@ and/or use gtk-doc annotations.  -->
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkhandle.h"/>
       <type name="guint64" c:type="uint64_t"/>
     </alias>
+    <constant name="BUFFER_POOL_OPTION_VULKAN_IMAGE_FORCE_MULTIPLANAR_YUV" value="GstBufferPoolOptionVulkanImageForceMultiplanarYUV" c:type="GST_BUFFER_POOL_OPTION_VULKAN_IMAGE_FORCE_MULTIPLANAR_YUV" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagebufferpool.h">Like %GST_BUFFER_POOL_OPTION_VULKAN_IMAGE_MULTIPLANAR_YUV, which it
+implies, but for VK_IMAGE_USAGE_STORAGE_BIT usage the image is always a
+single multi-planar VkImage. If its format doesn't support STORAGE itself,
+it's created with VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT and
+VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, and STORAGE is only valid for its
+per-plane views. If that isn't supported, the pool configuration fails.</doc>
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagebufferpool.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
     <constant name="BUFFER_POOL_OPTION_VULKAN_IMAGE_MULTIPLANAR_YUV" value="GstBufferPoolOptionVulkanImageMultiplanarYUV" c:type="GST_BUFFER_POOL_OPTION_VULKAN_IMAGE_MULTIPLANAR_YUV" version="1.30">
       <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagebufferpool.h">Opt-in for a single multi-planar VkImage (e.g. NV12) instead of
 per-plane images when the format and usage allow it. Use for
@@ -2580,7 +2590,9 @@ only have an effect before the call to gst_vulkan_device_open().</doc>
       <method name="get_queue" c:identifier="gst_vulkan_device_get_queue" version="1.18">
         <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkdevice.h"/>
         <return-value transfer-ownership="full">
-          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkdevice.c">a new #GstVulkanQueue</doc>
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkdevice.c">the #GstVulkanQueue for @queue_family and
+    @queue_i. The same object is returned to all callers for as long as one
+    of them holds a reference to it.</doc>
           <type name="VulkanQueue" c:type="GstVulkanQueue*"/>
         </return-value>
         <parameters>
@@ -4439,6 +4451,28 @@ inside @handle.</doc>
           </parameter>
         </parameters>
       </function>
+      <function name="config_get_export_handle_types" c:identifier="gst_vulkan_image_buffer_pool_config_get_export_handle_types" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagebufferpool.c">Gets the handle types previously set via
+gst_vulkan_image_buffer_pool_config_set_export_handle_types().</doc>
+        <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagebufferpool.h"/>
+        <return-value transfer-ownership="none">
+          <type name="none" c:type="void"/>
+        </return-value>
+        <parameters>
+          <parameter name="config" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagebufferpool.c">the #GstStructure with the pool's configuration.</doc>
+            <type name="Gst.Structure" c:type="GstStructure*"/>
+          </parameter>
+          <parameter name="mem_handle_types" direction="out" caller-allocates="1" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagebufferpool.c">the VkExternalMemoryHandleTypeFlags value.</doc>
+            <type name="Vulkan.ExternalMemoryHandleTypeFlags" c:type="VkExternalMemoryHandleTypeFlags*"/>
+          </parameter>
+          <parameter name="sem_handle_types" direction="out" caller-allocates="1" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagebufferpool.c">the VkExternalSemaphoreHandleTypeFlags value.</doc>
+            <type name="Vulkan.ExternalSemaphoreHandleTypeFlags" c:type="VkExternalSemaphoreHandleTypeFlags*"/>
+          </parameter>
+        </parameters>
+      </function>
       <function name="config_set_allocation_params" c:identifier="gst_vulkan_image_buffer_pool_config_set_allocation_params" version="1.24">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagebufferpool.c">Sets the @usage and @mem_properties, @initial_layout and @initial_access of
 the images to setup.
@@ -4507,6 +4541,29 @@ src or DPB images.</doc>
           <parameter name="caps" transfer-ownership="none">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagebufferpool.c">Upstream encode caps.</doc>
             <type name="Gst.Caps" c:type="GstCaps*"/>
+          </parameter>
+        </parameters>
+      </function>
+      <function name="config_set_export_handle_types" c:identifier="gst_vulkan_image_buffer_pool_config_set_export_handle_types" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagebufferpool.c">Activates exportable-memory mode: a non-zero @mem_handle_types or
+@sem_handle_types requests the matching Vulkan export capability for each
+allocation.</doc>
+        <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagebufferpool.h"/>
+        <return-value transfer-ownership="none">
+          <type name="none" c:type="void"/>
+        </return-value>
+        <parameters>
+          <parameter name="config" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagebufferpool.c">the #GstStructure with the pool's configuration.</doc>
+            <type name="Gst.Structure" c:type="GstStructure*"/>
+          </parameter>
+          <parameter name="mem_handle_types" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagebufferpool.c">the VkExternalMemoryHandleTypeFlags to request.</doc>
+            <type name="Vulkan.ExternalMemoryHandleTypeFlags" c:type="VkExternalMemoryHandleTypeFlags"/>
+          </parameter>
+          <parameter name="sem_handle_types" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagebufferpool.c">the VkExternalSemaphoreHandleTypeFlags to request.</doc>
+            <type name="Vulkan.ExternalSemaphoreHandleTypeFlags" c:type="VkExternalSemaphoreHandleTypeFlags"/>
           </parameter>
         </parameters>
       </function>
@@ -4602,6 +4659,9 @@ src or DPB images.</doc>
       </field>
       <field name="timeline_semaphore" readable="0" private="1">
         <type name="VulkanTimelineSemaphore" c:type="GstVulkanTimelineSemaphore*"/>
+      </field>
+      <field name="exportable_handle_types" readable="0" private="1">
+        <type name="Vulkan.ExternalMemoryHandleTypeFlags" c:type="VkExternalMemoryHandleTypeFlags"/>
       </field>
       <field name="_padding" readable="0" private="1">
         <array zero-terminated="0" fixed-size="4">
@@ -4739,6 +4799,59 @@ Must be called with gst_vulkan_image_memory_lock() called.</doc>
           </parameter>
         </parameters>
       </method>
+      <method name="init_with_external_semaphore" c:identifier="gst_vulkan_image_memory_init_with_external_semaphore" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">Like gst_vulkan_image_memory_init() but also creates the backing timeline
+semaphore with the export capability given by @ext_flags.
+
+If @device does not support timeline semaphores and @ext_flags is 0, the
+memory is initialized without a timeline semaphore.</doc>
+        <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.h"/>
+        <return-value transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">whether the memory was initialized. Fails if the timeline
+    semaphore cannot be created while @ext_flags is non-zero or @device
+    supports timeline semaphores.</doc>
+          <type name="gboolean" c:type="gboolean"/>
+        </return-value>
+        <parameters>
+          <instance-parameter name="mem" transfer-ownership="none">
+            <type name="VulkanImageMemory" c:type="GstVulkanImageMemory*"/>
+          </instance-parameter>
+          <parameter name="allocator" transfer-ownership="none">
+            <type name="Gst.Allocator" c:type="GstAllocator*"/>
+          </parameter>
+          <parameter name="parent" transfer-ownership="none">
+            <type name="Gst.Memory" c:type="GstMemory*"/>
+          </parameter>
+          <parameter name="device" transfer-ownership="none">
+            <type name="VulkanDevice" c:type="GstVulkanDevice*"/>
+          </parameter>
+          <parameter name="format" transfer-ownership="none">
+            <type name="Vulkan.Format" c:type="VkFormat"/>
+          </parameter>
+          <parameter name="usage" transfer-ownership="none">
+            <type name="Vulkan.ImageUsageFlags" c:type="VkImageUsageFlags"/>
+          </parameter>
+          <parameter name="initial_layout" transfer-ownership="none">
+            <type name="Vulkan.ImageLayout" c:type="VkImageLayout"/>
+          </parameter>
+          <parameter name="params" transfer-ownership="none">
+            <type name="Gst.AllocationParams" c:type="GstAllocationParams*"/>
+          </parameter>
+          <parameter name="size" transfer-ownership="none">
+            <type name="gsize" c:type="gsize"/>
+          </parameter>
+          <parameter name="user_data" transfer-ownership="none" nullable="1" allow-none="1">
+            <type name="gpointer" c:type="gpointer"/>
+          </parameter>
+          <parameter name="notify" transfer-ownership="none" scope="async">
+            <type name="GLib.DestroyNotify" c:type="GDestroyNotify"/>
+          </parameter>
+          <parameter name="ext_flags" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">VkExternalSemaphoreHandleTypeFlags</doc>
+            <type name="Vulkan.ExternalSemaphoreHandleTypeFlags" c:type="VkExternalSemaphoreHandleTypeFlags"/>
+          </parameter>
+        </parameters>
+      </method>
       <method name="lock" c:identifier="gst_vulkan_image_memory_lock" version="1.30">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">Exclusively lock the image memory.
 
@@ -4844,6 +4957,34 @@ Must be called with gst_vulkan_image_memory_lock() called.</doc>
           <parameter name="mem_prop_flags" transfer-ownership="none">
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">VkMemoryPropertyFlags flags</doc>
             <type name="Vulkan.MemoryPropertyFlags" c:type="VkMemoryPropertyFlags"/>
+          </parameter>
+        </parameters>
+      </function>
+      <function name="alloc_with_image_info2" c:identifier="gst_vulkan_image_memory_alloc_with_image_info2" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">Like gst_vulkan_image_memory_alloc_with_image_info() but also creates the
+backing timeline semaphore with the export capability given by
+@ext_sem_handle_types.</doc>
+        <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.h"/>
+        <return-value transfer-ownership="full">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">a #GstMemory object backed by a vulkan device memory</doc>
+          <type name="Gst.Memory" c:type="GstMemory*"/>
+        </return-value>
+        <parameters>
+          <parameter name="device" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">a #GstVulkanDevice</doc>
+            <type name="VulkanDevice" c:type="GstVulkanDevice*"/>
+          </parameter>
+          <parameter name="image_info" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">VkImageCreateInfo structure</doc>
+            <type name="Vulkan.ImageCreateInfo" c:type="VkImageCreateInfo*"/>
+          </parameter>
+          <parameter name="mem_prop_flags" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">VkMemoryPropertyFlags flags</doc>
+            <type name="Vulkan.MemoryPropertyFlags" c:type="VkMemoryPropertyFlags"/>
+          </parameter>
+          <parameter name="ext_sem_handle_types" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">VkExternalSemaphoreHandleTypeFlags</doc>
+            <type name="Vulkan.ExternalSemaphoreHandleTypeFlags" c:type="VkExternalSemaphoreHandleTypeFlags"/>
           </parameter>
         </parameters>
       </function>
@@ -5581,6 +5722,45 @@ It can be called from any thread.</doc>
           </parameter>
         </parameters>
       </function>
+      <function name="alloc_with_pnext" c:identifier="gst_vulkan_memory_alloc_with_pnext" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">Like gst_vulkan_memory_alloc() but lets the caller extend the
+VkMemoryAllocateInfo.pNext chain. Needed for external-memory export
+(DMA-BUF / OPAQUE_FD) and similar allocate-time extensions.</doc>
+        <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.h"/>
+        <return-value transfer-ownership="full" nullable="1">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">a #GstMemory object backed by a
+    vulkan device memory, or %NULL on failure</doc>
+          <type name="Gst.Memory" c:type="GstMemory*"/>
+        </return-value>
+        <parameters>
+          <parameter name="device" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">a #GstVulkanDevice</doc>
+            <type name="VulkanDevice" c:type="GstVulkanDevice*"/>
+          </parameter>
+          <parameter name="memory_type_index" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">the Vulkan memory type index</doc>
+            <type name="guint32" c:type="guint32"/>
+          </parameter>
+          <parameter name="params" transfer-ownership="none" nullable="1" allow-none="1">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">a #GstAllocationParams</doc>
+            <type name="Gst.AllocationParams" c:type="GstAllocationParams*"/>
+          </parameter>
+          <parameter name="size" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">the size to allocate</doc>
+            <type name="gsize" c:type="gsize"/>
+          </parameter>
+          <parameter name="mem_prop_flags" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">VkMemoryPropertyFlags flags</doc>
+            <type name="Vulkan.MemoryPropertyFlags" c:type="VkMemoryPropertyFlags"/>
+          </parameter>
+          <parameter name="alloc_pnext" transfer-ownership="none" nullable="1" allow-none="1">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">pointer to a Vulkan struct to chain into
+    VkMemoryAllocateInfo.pNext (e.g. VkExportMemoryAllocateInfo). The
+    pointed-to memory must stay valid for the duration of this call.</doc>
+            <type name="gpointer" c:type="gconstpointer"/>
+          </parameter>
+        </parameters>
+      </function>
       <function name="find_memory_type_index_with_requirements" c:identifier="gst_vulkan_memory_find_memory_type_index_with_requirements" version="1.24">
         <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.h"/>
         <return-value transfer-ownership="none">
@@ -5664,10 +5844,9 @@ multiple times.  This must be called before any other #GstVulkanMemory operation
       </field>
     </record>
     <class name="VulkanOperation" c:symbol-prefix="vulkan_operation" c:type="GstVulkanOperation" version="1.24" parent="Gst.Object" glib:type-name="GstVulkanOperation" glib:get-type="gst_vulkan_operation_get_type" glib:type-struct="VulkanOperationClass">
-      <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkoperation.h">When using the operation @cmd_buf, you should lock it using
-gst_vulkan_command_buffer_lock(), but you have to unlock it, with
-gst_vulkan_command_buffer_unlock(), when calling any of #GstVulkanOperation
-methods.</doc>
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkoperation.h">@cmd_buf is locked for recording by gst_vulkan_operation_begin() and it is
+unlocked by gst_vulkan_operation_end() or gst_vulkan_operation_reset(). Do
+not lock or unlock it manually.</doc>
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkoperation.h"/>
       <constructor name="new" c:identifier="gst_vulkan_operation_new">
         <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkoperation.h"/>
@@ -5805,6 +5984,11 @@ gst_vulkan_operation_update_frame().</doc>
 Attempts to set the operation ready to work. It instantiates the common
 command buffer in @self and calls vkBeginCommandBuffer.
 
+The command buffer is locked for recording when this function succeeds, and
+it is unlocked by gst_vulkan_operation_end() or gst_vulkan_operation_reset(),
+therefore every successful call to this function must be followed by either
+of them.
+
 After calling this function you can register commands in the command buffer,
 and finally call gst_vulkan_operation_end(). gst_vulkan_operation_reset() is
 called internally if something failed.</doc>
@@ -5893,7 +6077,10 @@ vkQueueSubmit2KHR filling up the semaphores from images declared as
 dependencies.
 
 You have called gst_vulkan_operation_begin() before.
-gst_vulkan_operation_reset() is called internally if something fails</doc>
+gst_vulkan_operation_reset() is called internally if something fails
+
+If it succeeds, the command buffer is unlocked and handed to the trash list
+of @self, when the associated fence is signalled.</doc>
         <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkoperation.h"/>
         <return-value transfer-ownership="none">
           <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkoperation.c">whether the operation failed. It might fill @error.</doc>
@@ -6001,7 +6188,11 @@ Don't free @data.</doc>
         </parameters>
       </method>
       <method name="reset" c:identifier="gst_vulkan_operation_reset">
-        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkoperation.c">Resets the operation to a clean state.</doc>
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkoperation.c">Resets the operation to a clean state.
+
+If it is called between gst_vulkan_operation_begin() and
+gst_vulkan_operation_end(), the command buffer lock, taken by the former,
+is released.</doc>
         <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkoperation.h"/>
         <return-value transfer-ownership="none">
           <type name="none" c:type="void"/>
@@ -6698,6 +6889,11 @@ See gst_vulkan_queue_submit_lock() for details on when this call is needed.</doc
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvktimelinesemaphore.h">the #GstVulkanHandle containing the sempahore</doc>
         <type name="VulkanHandle" c:type="GstVulkanHandle*"/>
       </field>
+      <field name="export_handle_types" writable="1">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvktimelinesemaphore.h">the VkExternalSemaphoreHandleTypeFlags the semaphore
+    was created exportable with, or 0</doc>
+        <type name="Vulkan.ExternalSemaphoreHandleTypeFlags" c:type="VkExternalSemaphoreHandleTypeFlags"/>
+      </field>
       <field name="lock" readable="0" private="1">
         <type name="GLib.Mutex" c:type="GMutex"/>
       </field>
@@ -6717,6 +6913,27 @@ See gst_vulkan_queue_submit_lock() for details on when this call is needed.</doc
         <parameters>
           <parameter name="device" transfer-ownership="none">
             <type name="VulkanDevice" c:type="GstVulkanDevice*"/>
+          </parameter>
+        </parameters>
+      </constructor>
+      <constructor name="new_with_exportable" c:identifier="gst_vulkan_timeline_semaphore_new_with_exportable" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvktimelinesemaphore.c">Like gst_vulkan_timeline_semaphore_new() but creates the timeline semaphore
+with the export capability given by @ext_flags.</doc>
+        <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvktimelinesemaphore.h"/>
+        <return-value transfer-ownership="full" nullable="1">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvktimelinesemaphore.c">a new #GstVulkanTimelineSemaphore, or
+         %NULL if timeline semaphores are not supported or creation failed</doc>
+          <type name="VulkanTimelineSemaphore" c:type="GstVulkanTimelineSemaphore*"/>
+        </return-value>
+        <parameters>
+          <parameter name="device" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvktimelinesemaphore.c">a #GstVulkanDevice</doc>
+            <type name="VulkanDevice" c:type="GstVulkanDevice*"/>
+          </parameter>
+          <parameter name="ext_flags" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvktimelinesemaphore.c">VkExternalSemaphoreHandleTypeFlags, or 0 for a non-exportable
+            semaphore</doc>
+            <type name="Vulkan.ExternalSemaphoreHandleTypeFlags" c:type="VkExternalSemaphoreHandleTypeFlags"/>
           </parameter>
         </parameters>
       </constructor>
@@ -7264,8 +7481,13 @@ signalled and freed.</doc>
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkvideofilter.h">the parent #GstBaseTransformClass</doc>
         <type name="GstBase.BaseTransformClass" c:type="GstBaseTransformClass"/>
       </field>
+      <field name="queue_flags" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkvideofilter.h">the capabilities the queue must support. Defaults to
+`VK_QUEUE_GRAPHICS_BIT`.</doc>
+        <type name="Vulkan.QueueFlags" c:type="VkQueueFlags"/>
+      </field>
       <field name="_reserved" readable="0" private="1">
-        <array zero-terminated="0" fixed-size="4">
+        <array zero-terminated="0" fixed-size="3">
           <type name="gpointer" c:type="gpointer"/>
         </array>
       </field>
@@ -8054,7 +8276,16 @@ applied within a command buffer.</doc>
     </docsection>
     <docsection name="vkbuffermemory">
       <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkbuffermemory.c">#GstVulkanBufferMemory is a #GstMemory subclass providing support for the
-mapping of Vulkan device memory.</doc>
+mapping of Vulkan device memory.
+
+gst_memory_copy() is supported for the whole memory of buffers that are not
+wrapped. The copy is a new buffer with the same size, usage and memory
+properties. Buffers have no timeline semaphore, so the copy is not ordered
+after pending GPU work: as for a mapping, GPU writes to the memory must have
+completed before calling gst_memory_copy(). Host visible memory is copied
+on the CPU. Other memory requires `VK_BUFFER_USAGE_TRANSFER_SRC_BIT` and is
+copied with `vkCmdCopyBuffer` on a queue of the #GstVulkanDevice, and
+gst_memory_copy() waits for the copy to complete.</doc>
     </docsection>
     <docsection name="vkbufferpool">
       <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkbufferpool.c">a #GstVulkanBufferPool is an object that allocates buffers with #GstVulkanBufferMemory
@@ -8090,7 +8321,26 @@ A #GstVulkanImageBufferPool is created with gst_vulkan_image_buffer_pool_new()</
     </docsection>
     <docsection name="vkimagememory">
       <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">GstVulkanImageMemory is a #GstMemory subclass providing support for the
-mapping of Vulkan device memory.</doc>
+mapping of Vulkan device memory.
+
+gst_memory_copy() is supported for the whole memory of images with one mip
+level and one array layer that were created with
+`VK_IMAGE_USAGE_TRANSFER_SRC_BIT`. The copy is a new image with the same
+format, extent, tiling and memory properties, and the usage of the source
+image without the video usage flags. The image data is copied with
+`vkCmdCopyImage` after the pending work signalled on the timeline semaphore
+of the source image, and gst_memory_copy() waits for the copy to complete.
+The copy keeps the external memory handle types of the source image and the
+export handle types of its timeline semaphore.
+
+Producers that publish images after Vulkan Video operations are expected to
+add a synchronization handoff that removes the video access flags
+(`VK_ACCESS_2_VIDEO_DECODE_*_BIT_KHR` and
+`VK_ACCESS_2_VIDEO_ENCODE_*_BIT_KHR`) before exposing the image downstream,
+so the rest of the system does not have to deal with them. This is done by
+transitioning the image to a non-video stage, typically with
+gst_vulkan_operation_add_frame_barrier(). Third-party producers of Vulkan
+images should follow the same contract.</doc>
     </docsection>
     <docsection name="vkimageview">
       <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimageview.c">#GstVulkanImageView is a wrapper around a `VkImageView` mostly for
@@ -8542,8 +8792,46 @@ properties.</doc>
         </parameter>
       </parameters>
     </function>
+    <function name="vulkan_get_or_create_image_view_for_plane" c:identifier="gst_vulkan_get_or_create_image_view_for_plane" version="1.30" throws="1">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkutils.c">Like gst_vulkan_get_or_create_image_view(), but also handles @plane being
+packed into a single composite #GstVulkanImageMemory (@buffer has one
+memory), by deriving a single-plane view via the plane's own format and
+VK_IMAGE_ASPECT_PLANE_0_BIT &lt;&lt; @plane. That requires the image to be
+created with VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; if it is missing, @error is
+set and %NULL is returned, as well as if the plane's format supports none
+of the image usage. The view's usage is restricted as described in
+gst_vulkan_get_or_create_image_view_with_info().
+
+Any other combination (more than one but fewer memories than planes) fails,
+as do formats without planes (e.g. %GST_VIDEO_FORMAT_DMA_DRM).</doc>
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkutils.h"/>
+      <return-value transfer-ownership="full" nullable="1">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkutils.c">a #GstVulkanImageView for @plane, or
+         %NULL on failure</doc>
+        <type name="VulkanImageView" c:type="GstVulkanImageView*"/>
+      </return-value>
+      <parameters>
+        <parameter name="buffer" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkutils.c">a #GstBuffer holding Vulkan image memories</doc>
+          <type name="Gst.Buffer" c:type="GstBuffer*"/>
+        </parameter>
+        <parameter name="info" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkutils.c">the #GstVideoInfo describing @buffer's video format</doc>
+          <type name="GstVideo.VideoInfo" c:type="const GstVideoInfo*"/>
+        </parameter>
+        <parameter name="plane" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkutils.c">the video plane index to get a view for</doc>
+          <type name="guint" c:type="guint"/>
+        </parameter>
+      </parameters>
+    </function>
     <function name="vulkan_get_or_create_image_view_with_info" c:identifier="gst_vulkan_get_or_create_image_view_with_info" version="1.24">
-      <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkutils.c">Create a new #GstVulkanImageView with a specific @create_info.</doc>
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkutils.c">Create a new #GstVulkanImageView with a specific @create_info.
+
+A new view gets only the part of @image's usage its format supports,
+unless @create_info already chains a VkImageViewUsageCreateInfo (requires
+Vulkan 1.1 or VK_KHR_maintenance2). Existing views are reused regardless of
+the pNext chain.</doc>
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkutils.h"/>
       <return-value transfer-ownership="full">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkutils.c">a #GstVulkanImageView for @image matching the
@@ -8717,6 +9005,34 @@ the result in @display or @instance respectively.</doc>
         </parameter>
       </parameters>
     </function>
+    <function name="vulkan_image_memory_alloc_with_image_info2" c:identifier="gst_vulkan_image_memory_alloc_with_image_info2" moved-to="VulkanImageMemory.alloc_with_image_info2" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">Like gst_vulkan_image_memory_alloc_with_image_info() but also creates the
+backing timeline semaphore with the export capability given by
+@ext_sem_handle_types.</doc>
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.h"/>
+      <return-value transfer-ownership="full">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">a #GstMemory object backed by a vulkan device memory</doc>
+        <type name="Gst.Memory" c:type="GstMemory*"/>
+      </return-value>
+      <parameters>
+        <parameter name="device" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">a #GstVulkanDevice</doc>
+          <type name="VulkanDevice" c:type="GstVulkanDevice*"/>
+        </parameter>
+        <parameter name="image_info" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">VkImageCreateInfo structure</doc>
+          <type name="Vulkan.ImageCreateInfo" c:type="VkImageCreateInfo*"/>
+        </parameter>
+        <parameter name="mem_prop_flags" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">VkMemoryPropertyFlags flags</doc>
+          <type name="Vulkan.MemoryPropertyFlags" c:type="VkMemoryPropertyFlags"/>
+        </parameter>
+        <parameter name="ext_sem_handle_types" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">VkExternalSemaphoreHandleTypeFlags</doc>
+          <type name="Vulkan.ExternalSemaphoreHandleTypeFlags" c:type="VkExternalSemaphoreHandleTypeFlags"/>
+        </parameter>
+      </parameters>
+    </function>
     <function name="vulkan_image_memory_init_once" c:identifier="gst_vulkan_image_memory_init_once" moved-to="VulkanImageMemory.init_once" version="1.18">
       <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkimagememory.c">Initializes the Vulkan image memory allocator. It is safe to call this function
 multiple times.  This must be called before any other #GstVulkanImageMemory operation.</doc>
@@ -8844,6 +9160,45 @@ other elements in the pipeline</doc>
         </parameter>
         <parameter name="mem_prop_flags" transfer-ownership="none">
           <type name="Vulkan.MemoryPropertyFlags" c:type="VkMemoryPropertyFlags"/>
+        </parameter>
+      </parameters>
+    </function>
+    <function name="vulkan_memory_alloc_with_pnext" c:identifier="gst_vulkan_memory_alloc_with_pnext" moved-to="VulkanMemory.alloc_with_pnext" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">Like gst_vulkan_memory_alloc() but lets the caller extend the
+VkMemoryAllocateInfo.pNext chain. Needed for external-memory export
+(DMA-BUF / OPAQUE_FD) and similar allocate-time extensions.</doc>
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.h"/>
+      <return-value transfer-ownership="full" nullable="1">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">a #GstMemory object backed by a
+    vulkan device memory, or %NULL on failure</doc>
+        <type name="Gst.Memory" c:type="GstMemory*"/>
+      </return-value>
+      <parameters>
+        <parameter name="device" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">a #GstVulkanDevice</doc>
+          <type name="VulkanDevice" c:type="GstVulkanDevice*"/>
+        </parameter>
+        <parameter name="memory_type_index" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">the Vulkan memory type index</doc>
+          <type name="guint32" c:type="guint32"/>
+        </parameter>
+        <parameter name="params" transfer-ownership="none" nullable="1" allow-none="1">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">a #GstAllocationParams</doc>
+          <type name="Gst.AllocationParams" c:type="GstAllocationParams*"/>
+        </parameter>
+        <parameter name="size" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">the size to allocate</doc>
+          <type name="gsize" c:type="gsize"/>
+        </parameter>
+        <parameter name="mem_prop_flags" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">VkMemoryPropertyFlags flags</doc>
+          <type name="Vulkan.MemoryPropertyFlags" c:type="VkMemoryPropertyFlags"/>
+        </parameter>
+        <parameter name="alloc_pnext" transfer-ownership="none" nullable="1" allow-none="1">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/vulkan/gstvkmemory.c">pointer to a Vulkan struct to chain into
+    VkMemoryAllocateInfo.pNext (e.g. VkExportMemoryAllocateInfo). The
+    pointed-to memory must stay valid for the duration of this call.</doc>
+          <type name="gpointer" c:type="gconstpointer"/>
         </parameter>
       </parameters>
     </function>

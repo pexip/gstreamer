@@ -31,9 +31,8 @@ import weakref
 import typing
 import gi
 
-gi.require_version('GLib', '2.0')
 gi.require_version('GObject', '2.0')
-from gi.repository import GLib, GObject
+from gi.repository import GObject
 from gi.overrides import override
 
 # Typing relies on https://github.com/pygobject/pygobject-stubs.
@@ -86,6 +85,17 @@ class Float(float):
 
 
 __all__.append('Float')
+
+
+# Backward compatibility: these were exposed as ParamArray and ParamFraction
+# before their GType names were fixed to match the C struct names.
+ParamArray = Gst.ParamSpecArray
+"""Deprecated alias of :class:`Gst.ParamSpecArray`, use that instead."""
+__all__.append('ParamArray')
+
+ParamFraction = Gst.ParamSpecFraction
+"""Deprecated alias of :class:`Gst.ParamSpecFraction`, use that instead."""
+__all__.append('ParamFraction')
 
 
 # Ensuring that PyGObject loads the URIHandler interface
@@ -296,6 +306,10 @@ class Caps(MiniObjectMixin, Gst.Caps):  # type: ignore[misc]
 
         raise TypeError(f"wrong arguments when creating GstCaps object")
 
+    def __init__(self, arg: typing.Optional[typing.Union[str, Caps, Structure, list[Structure], tuple[Structure, ...]]] = None) -> None:
+        # Arguments are used by __new__(), don't pass them to Boxed.__init__()
+        pass
+
     def __str__(self) -> str:
         return self.to_string()
 
@@ -429,7 +443,6 @@ class GhostPad(Gst.GhostPad):
             direction = target.props.direction
 
         Gst.GhostPad.__init__(self, name=name, direction=direction)
-        self.construct()
         if target is not None:
             self.set_target(target)
 
@@ -563,6 +576,10 @@ class Structure(Gst.Structure):
 
         raise TypeError("wrong arguments when creating GstStructure object")
 
+    def __init__(self, arg: typing.Union[str, Structure], **kwargs) -> None:
+        # Arguments are used by __new__(), don't pass them to Boxed.__init__()
+        pass
+
     def __ptr__(self):
         return _gi_gst._get_object_ptr(self)
 
@@ -584,21 +601,21 @@ class Structure(Gst.Structure):
     def items(self) -> typing.Iterator[typing.Tuple[str, typing.Any]]:
         pairs: typing.List[typing.Tuple[str, typing.Any]] = []
 
-        def foreach(fid, value):
-            pairs.append((GLib.quark_to_string(fid), value))
+        def foreach(fieldname: Gst.IdStr, value: typing.Any) -> bool:
+            pairs.append((fieldname.as_str(), value))
             return True
 
-        self.foreach(foreach)
+        self.foreach_id_str(foreach)
         return iter(pairs)
 
     def keys(self) -> typing.Iterator[str]:
         keys: list[str] = []
 
-        def foreach(fid, value):
-            keys.append(GLib.quark_to_string(fid))
+        def foreach(fieldname: Gst.IdStr, value: typing.Any) -> bool:
+            keys.append(fieldname.as_str())
             return True
 
-        self.foreach(foreach)
+        self.foreach_id_str(foreach)
         return iter(keys)
 
     def set_value(self, key: str, value: typing.Any) -> bool:
@@ -1108,9 +1125,35 @@ class Buffer(MiniObjectMixin, Gst.Buffer):
         mapinfo.__parent__ = None
         return _gi_gst.buffer_override_unmap(self, mapinfo)
 
+    def add_custom_meta(self, name: str) -> typing.Optional[Gst.CustomMeta]:
+        meta = Gst.Buffer.add_custom_meta(self, name)
+        if meta is not None:
+            meta.__parent__ = self
+        return meta
+
+    def get_custom_meta(self, name: str) -> typing.Optional[Gst.CustomMeta]:
+        meta = Gst.Buffer.get_custom_meta(self, name)
+        if meta is not None:
+            meta.__parent__ = self
+        return meta
+
 
 override(Buffer)
 __all__.append('Buffer')
+
+
+def _custom_meta_get_structure(self: Gst.CustomMeta) -> Structure:
+    """
+    The structure is writable only if the buffer holding the meta is
+    writable.
+    """
+    s = _gi_gst.custom_meta_get_structure(self)
+    # Keep the buffer holding the meta alive
+    return s._set_parent(getattr(self, '__parent__', None))
+
+
+# GstCustomMeta has no GType so it cannot be overridden with override()
+Gst.CustomMeta.get_structure = _custom_meta_get_structure  # type: ignore[method-assign]
 
 
 class Memory(Gst.Memory):

@@ -640,6 +640,308 @@ GST_START_TEST (test_caps_noop_change)
 
 GST_END_TEST;
 
+/* A sink for tests that generate a lot of output: it only counts the bytes */
+G_LOCK_DEFINE_STATIC (out_lock);
+static guint64 out_bytes;
+
+static GstFlowReturn
+counting_chain_func (GstPad * pad, GstObject * parent, GstBuffer * buffer)
+{
+  G_LOCK (out_lock);
+  out_bytes += gst_buffer_get_size (buffer);
+  G_UNLOCK (out_lock);
+
+  gst_buffer_unref (buffer);
+  return GST_FLOW_OK;
+}
+
+static guint64
+get_out_bytes (void)
+{
+  guint64 ret;
+
+  G_LOCK (out_lock);
+  ret = out_bytes;
+  G_UNLOCK (out_lock);
+
+  return ret;
+}
+
+/* A very low constant bitrate (about three TS packets per second) keeps the
+ * amount of output small even for a stream spanning many hours. It is
+ * deliberately not a multiple of the TS packet size, so that the padding
+ * decision has to round. The PSI and PCR are made rare so the muxer has room
+ * to pad. */
+#define LOW_BITRATE G_GUINT64_CONSTANT (4511)
+
+static GstElement *
+setup_counting_tsmux (gchar ** padname)
+{
+  GstElement *mux;
+  GstPad *srcpad;
+
+  mux = gst_check_setup_element ("mpegtsmux");
+
+  /* Set before the pad is requested: the PMT interval is applied to the
+   * program when its pad gets one */
+  g_object_set (mux, "bitrate", LOW_BITRATE, "pat-interval", 450000,
+      "pmt-interval", 450000, "si-interval", 450000, "pcr-interval", 450000,
+      NULL);
+
+  mysrcpad = setup_src_pad (mux, &audio_src_template, "sink_%d", padname);
+  mysinkpad = gst_pad_new_from_static_template (&sink_template, "sink");
+  gst_pad_set_chain_function (mysinkpad, counting_chain_func);
+
+  srcpad = gst_element_get_static_pad (mux, "src");
+  fail_unless (gst_pad_link (srcpad, mysinkpad) == GST_PAD_LINK_OK);
+  gst_object_unref (srcpad);
+
+  gst_pad_set_active (mysrcpad, TRUE);
+  gst_pad_set_active (mysinkpad, TRUE);
+
+  G_LOCK (out_lock);
+  out_bytes = 0;
+  G_UNLOCK (out_lock);
+
+  return mux;
+}
+
+static void
+cleanup_counting_tsmux (GstElement * mux, const gchar * padname)
+{
+  GstPad *srcpad;
+
+  gst_element_set_state (mux, GST_STATE_NULL);
+
+  gst_pad_set_active (mysrcpad, FALSE);
+  gst_pad_set_active (mysinkpad, FALSE);
+  teardown_src_pad (mux, padname);
+
+  srcpad = gst_element_get_static_pad (mux, "src");
+  gst_pad_unlink (srcpad, mysinkpad);
+  gst_object_unref (srcpad);
+  gst_object_unref (mysinkpad);
+
+  gst_check_teardown_element (mux);
+}
+
+static GstElement *
+setup_low_bitrate_tsmux (gchar ** padname)
+{
+  GstElement *mux = setup_counting_tsmux (padname);
+  GstCaps *caps;
+
+  fail_unless (gst_element_set_state (mux,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS,
+      "could not set to playing");
+
+  caps = gst_caps_from_string (AUDIO_CAPS_STRING);
+  gst_check_setup_events (mysrcpad, mux, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+
+  return mux;
+}
+
+static GstFlowReturn
+push_small_buffer_pts_only (GstClockTime ts)
+{
+  GstBuffer *buffer = gst_buffer_new_and_alloc (400);
+
+  gst_buffer_memset (buffer, 0, 0, 400);
+  GST_BUFFER_PTS (buffer) = ts;
+  GST_BUFFER_DTS (buffer) = GST_CLOCK_TIME_NONE;
+  GST_BUFFER_DURATION (buffer) = 2 * GST_SECOND;
+
+  return gst_pad_push (mysrcpad, buffer);
+}
+
+static GstFlowReturn
+push_small_buffer (GstClockTime ts)
+{
+  /* Large enough for three TS packets: the muxer pads before each one, and
+   * all of them see the same timestamp, like the packets of a video frame */
+  GstBuffer *buffer = gst_buffer_new_and_alloc (400);
+
+  gst_buffer_memset (buffer, 0, 0, 400);
+  GST_BUFFER_PTS (buffer) = ts;
+  GST_BUFFER_DTS (buffer) = ts;
+  GST_BUFFER_DURATION (buffer) = 2 * GST_SECOND;
+
+  return gst_pad_push (mysrcpad, buffer);
+}
+
+static void
+drain_tsmux (void)
+{
+  GstQuery *drain = gst_query_new_drain ();
+
+  gst_pad_peer_query (mysrcpad, drain);
+  gst_query_unref (drain);
+}
+
+/* With a constant bitrate, the muxer pads the output with stuffing packets
+ * so that the bytes written follow the timestamps. The padding decision used
+ * to compare the running bitrate truncated to whole bits per second, which
+ * let the muxer run up to 1 bit/s too fast, so the PCR (derived from the byte
+ * count) gained on the PTS/DTS by 1/bitrate seconds for every second of
+ * stream.
+ *
+ * Feed one small buffer every two seconds of stream time for twelve hours; the
+ * timestamps are made up, so the test does not take that long. The bytes
+ * written must stay within a few packets of bitrate * duration. The old
+ * comparison overshoots by duration * 1 bit/s, i.e. about 29 packets more. */
+GST_START_TEST (test_constant_bitrate_does_not_drift)
+{
+  const guint n_seconds = 12 * 3600;
+  gchar *padname;
+  GstElement *mux;
+  gint64 expected, excess;
+  guint i;
+
+  mux = setup_low_bitrate_tsmux (&padname);
+
+  for (i = 0; i <= n_seconds; i += 2) {
+    GstFlowReturn flow = push_small_buffer (i * GST_SECOND);
+    fail_unless (flow == GST_FLOW_OK, "Got %s flow instead of OK at %us",
+        gst_flow_get_name (flow), i);
+  }
+  drain_tsmux ();
+
+  expected = (gint64) (LOW_BITRATE * n_seconds / 8);
+  excess = (gint64) get_out_bytes () - expected;
+  GST_INFO ("wrote %" G_GUINT64_FORMAT " bytes, expected about %"
+      G_GINT64_FORMAT ", excess %" G_GINT64_FORMAT " bytes (%.1f packets)",
+      get_out_bytes (), expected, excess, excess / 188.0);
+
+  /* The packets before the first padding decision and the last PES are not
+   * accounted for, which is a handful of packets at most */
+  fail_unless (excess > -16 * 188 && excess < 16 * 188,
+      "Wrote %" G_GUINT64_FORMAT " bytes for a stream that should take about "
+      "%" G_GINT64_FORMAT " (%.1f packets too many)", get_out_bytes (),
+      expected, excess / 188.0);
+
+  cleanup_counting_tsmux (mux, padname);
+  g_free (padname);
+}
+
+GST_END_TEST;
+
+/* The padding decision is based on the time elapsed since the first
+ * timestamp of the PCR stream, which is its DTS or, if it has none, its PTS.
+ * A backwards DTS is clipped by the muxer, but a PTS going backwards (for a
+ * stream with PTS only, e.g. reordered) is not, so the elapsed time can be
+ * negative. The muxer must not treat that as a huge elapsed time, which makes
+ * it write stuffing packets forever. */
+GST_START_TEST (test_no_endless_padding_before_first_pts)
+{
+  gchar *padname;
+  GstElement *mux;
+
+  mux = setup_low_bitrate_tsmux (&padname);
+
+  /* Drain after each buffer, so the muxer does not accumulate them into a
+   * single PES packet */
+  fail_unless (push_small_buffer_pts_only (1000 * GST_SECOND) == GST_FLOW_OK);
+  drain_tsmux ();
+  fail_unless (push_small_buffer_pts_only (500 * GST_SECOND) == GST_FLOW_OK);
+  drain_tsmux ();
+  fail_unless (push_small_buffer_pts_only (1001 * GST_SECOND) == GST_FLOW_OK);
+  drain_tsmux ();
+
+  fail_unless (get_out_bytes () < 64 * 1024,
+      "Wrote %" G_GUINT64_FORMAT " bytes for three small buffers",
+      get_out_bytes ());
+
+  cleanup_counting_tsmux (mux, padname);
+  g_free (padname);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_bitrate_late_start_pts)
+{
+  /* Scenario:
+   * - A muxer is added to a running pipeline and has to start from a non-zero PTS.
+   * - Bitrate is set to non-zero value.
+   * tsmux calculates data packets PTS from its byte count, and basetsmux
+   * derives output_ts_offset from such a packet.
+   * When a PCR-only packets arrives, it has no PTS. So basetsmux used to take
+   * the input time and add output_ts_offset once again, leading to PTS doubling
+   * just for one buffer, and a synchronized sink blocking.
+   * The fix is to let it follow segment current position.
+   * The test makes sure PTS does not jump */
+  gchar *padname;
+  GstElement *mux;
+  GstCaps *caps;
+  GstSegment segment;
+  GstClockTime ts, start = 100 * GST_SECOND, end;
+  GstQuery *drain;
+  guint i;
+  GList *l;
+
+  mux = setup_tsmux (&video_src_template, "sink_%d", &padname);
+  /* 1 Mbit/s, so there is plenty of padding and PCR-only packets */
+  g_object_set (mux, "bitrate", (guint64) 1000000, NULL);
+  /* start the output at the running time of the first buffer, not at 0 */
+  gst_util_set_object_arg (G_OBJECT (mux), "start-time-selection", "first");
+
+  fail_unless (gst_element_set_state (mux,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS,
+      "could not set to playing");
+
+  fail_unless (gst_pad_push_event (mysrcpad,
+          gst_event_new_stream_start ("test")));
+  caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  fail_unless (gst_pad_set_caps (mysrcpad, caps));
+  gst_caps_unref (caps);
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  /* the muxer sees running time: it starts late, at 100s, not at 0 */
+  segment.base = start;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+
+  ts = 0;
+  for (i = 0; i < 50; ++i) {
+    GstBuffer *inbuffer = gst_buffer_new_and_alloc (400);
+    GstFlowReturn flow;
+
+    GST_BUFFER_PTS (inbuffer) = GST_BUFFER_DTS (inbuffer) = ts;
+    if (i % KEYFRAME_DISTANCE == 0)
+      GST_BUFFER_FLAG_UNSET (inbuffer, GST_BUFFER_FLAG_DELTA_UNIT);
+    else
+      GST_BUFFER_FLAG_SET (inbuffer, GST_BUFFER_FLAG_DELTA_UNIT);
+
+    flow = gst_pad_push (mysrcpad, inbuffer);
+    fail_unless_equals_int (flow, GST_FLOW_OK);
+    ts += 40 * GST_MSECOND;
+  }
+  end = start + ts;
+
+  drain = gst_query_new_drain ();
+  gst_pad_peer_query (mysrcpad, drain);
+  gst_query_unref (drain);
+
+  fail_unless (buffers != NULL);
+  for (l = buffers; l; l = l->next) {
+    GstBuffer *out = GST_BUFFER (l->data);
+
+    GST_LOG ("output PTS %" GST_TIME_FORMAT,
+        GST_TIME_ARGS (GST_BUFFER_PTS (out)));
+    fail_unless (GST_BUFFER_PTS_IS_VALID (out));
+    /* allow one second of slack for the muxer's own latency/PCR offset */
+    fail_unless (GST_BUFFER_PTS (out) + GST_SECOND >= start
+        && GST_BUFFER_PTS (out) <= end + GST_SECOND,
+        "output PTS %" GST_TIME_FORMAT " outside of the input range %"
+        GST_TIME_FORMAT " - %" GST_TIME_FORMAT,
+        GST_TIME_ARGS (GST_BUFFER_PTS (out)), GST_TIME_ARGS (start),
+        GST_TIME_ARGS (end));
+  }
+
+  cleanup_tsmux (mux, padname);
+  g_free (padname);
+}
+
+GST_END_TEST;
+
 static Suite *
 mpegtsmux_suite (void)
 {
@@ -657,6 +959,9 @@ mpegtsmux_suite (void)
   tcase_add_test (tc_chain, test_reappearing_pad_while_stopped);
   tcase_add_test (tc_chain, test_unused_pad);
   tcase_add_test (tc_chain, test_caps_noop_change);
+  tcase_add_test (tc_chain, test_constant_bitrate_does_not_drift);
+  tcase_add_test (tc_chain, test_no_endless_padding_before_first_pts);
+  tcase_add_test (tc_chain, test_bitrate_late_start_pts);
 
   return s;
 }

@@ -22,6 +22,7 @@
 #endif
 
 #include "gsthip.h"
+#include "gsthipformat-private.h"
 
 GST_DEBUG_CATEGORY_STATIC (gst_hip_buffer_pool_debug);
 #define GST_CAT_DEFAULT gst_hip_buffer_pool_debug
@@ -106,7 +107,6 @@ gst_hip_buffer_pool_set_config (GstBufferPool * pool, GstStructure * config)
   GstCaps *caps = nullptr;
   guint size, min_buffers, max_buffers;
   GstVideoInfo info;
-  GstMemory *mem = nullptr;
 
   if (!gst_buffer_pool_config_get_params (config, &caps, &size, &min_buffers,
           &max_buffers)) {
@@ -136,26 +136,18 @@ gst_hip_buffer_pool_set_config (GstBufferPool * pool, GstStructure * config)
     return FALSE;
   }
 
-  if (!gst_hip_allocator_set_active (GST_HIP_ALLOCATOR (priv->alloc), TRUE)) {
-    GST_ERROR_OBJECT (self, "Couldn't set active");
+  GstVideoInfo alloc_info;
+  gboolean dummy;
+  if (!gst_hip_device_align_video_info_for_texture (self->device,
+          &info, &alloc_info, &dummy)) {
+    GST_ERROR_OBJECT (self, "Couldn't calculate aligned info");
     return FALSE;
   }
-
-  gst_hip_pool_allocator_acquire_memory (priv->alloc, &mem);
-  gst_hip_allocator_set_active (GST_HIP_ALLOCATOR (priv->alloc), FALSE);
-  if (!mem) {
-    GST_WARNING_OBJECT (self, "Failed to allocate memory");
-    return FALSE;
-  }
-
-  auto hmem = GST_HIP_MEMORY_CAST (mem);
 
   gst_buffer_pool_config_set_params (config, caps,
-      GST_VIDEO_INFO_SIZE (&hmem->info), min_buffers, max_buffers);
+      GST_VIDEO_INFO_SIZE (&alloc_info), min_buffers, max_buffers);
 
-  priv->info = info;
-
-  gst_memory_unref (mem);
+  priv->info = alloc_info;
 
   return GST_BUFFER_POOL_CLASS (parent_class)->set_config (pool, config);
 }
@@ -181,10 +173,11 @@ gst_hip_buffer_pool_alloc (GstBufferPool * pool, GstBuffer ** buffer,
 
   auto hmem = GST_HIP_MEMORY_CAST (mem);
   gst_hip_memory_sync (hmem);
+
   gst_buffer_add_video_meta_full (buf, GST_VIDEO_FRAME_FLAG_NONE,
       GST_VIDEO_INFO_FORMAT (info), GST_VIDEO_INFO_WIDTH (info),
       GST_VIDEO_INFO_HEIGHT (info), GST_VIDEO_INFO_N_PLANES (info),
-      hmem->info.offset, hmem->info.stride);
+      info->offset, info->stride);
 
   *buffer = buf;
 

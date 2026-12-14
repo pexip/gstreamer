@@ -234,7 +234,7 @@ gst_mxf_demux_reset_linked_metadata (GstMXFDemux * demux)
         g_ptr_array_index (demux->essence_tracks, i);
 
     track->source_package = NULL;
-    track->delta_id = -1;
+    track->delta_id = MXF_INDEX_DELTA_ID_UNKNOWN;
     track->source_track = NULL;
   }
 
@@ -375,6 +375,7 @@ gst_mxf_demux_eos_single_stream (GstMXFDemux * demux, GstMXFDemuxPad * pad)
   }
 
   pad->eos = TRUE;
+  pad->need_eos = FALSE;
 
   if (demux->segment.flags & GST_SEEK_FLAG_SEGMENT) {
     GstClockTime time = gst_mxf_demux_pad_get_current_time (demux, pad);
@@ -957,7 +958,7 @@ gst_mxf_demux_update_essence_tracks (GstMXFDemux * demux)
 
       etrack->source_package = NULL;
       etrack->source_track = NULL;
-      etrack->delta_id = -1;
+      etrack->delta_id = MXF_INDEX_DELTA_ID_UNKNOWN;
       etrack->intra_only = FALSE;
       etrack->is_video = FALSE;
       etrack->is_audio = FALSE;
@@ -1077,7 +1078,7 @@ gst_mxf_demux_update_essence_tracks (GstMXFDemux * demux)
           etrack->min_edit_units =
               gst_util_uint64_scale (25 * GST_MSECOND, track->edit_rate.n,
               track->edit_rate.d * GST_SECOND);
-          GST_DEBUG_OBJECT (demux, "Seting miminum number of edit units to %u",
+          GST_DEBUG_OBJECT (demux, "Setting minimum number of edit units to %u",
               etrack->min_edit_units);
         }
       }
@@ -1091,7 +1092,7 @@ gst_mxf_demux_update_essence_tracks (GstMXFDemux * demux)
 
       if (package->is_interleaved) {
         GST_DEBUG_OBJECT (demux,
-            "track comes from interleaved source package with %u track(s), setting delta_id to -1",
+            "track comes from interleaved source package with %u track(s), setting delta_id to UNKNOWN",
             package->parent.n_tracks);
         if (etrack->wrapping != MXF_ESSENCE_WRAPPING_FRAME_WRAPPING) {
           GST_ELEMENT_ERROR (demux, STREAM, WRONG_TYPE, (NULL),
@@ -2245,6 +2246,17 @@ have_new_essence_track_index_entry (GstMXFDemux * demux,
   g_array_insert_val (etrack->offsets, position, *entry);
 }
 
+/* @delta_id might come from a segment with more delta entries than @segment */
+static MXFDeltaEntry *
+get_delta_entry (MXFIndexTableSegment * segment, gint32 delta_id)
+{
+  if (G_UNLIKELY (delta_id < 0
+          || delta_id >= (gint32) segment->n_delta_entries))
+    return NULL;
+
+  return &segment->delta_entries[delta_id];
+}
+
 /**
  * find_edit_entry:
  * @demux: The demuxer
@@ -2405,10 +2417,12 @@ search_in_segment:
 
   /* Figure out the stream offset (also called "body offset" in specification) */
   if (segment->edit_unit_byte_count && !segment->n_index_entries) {
+    MXFDeltaEntry *delta_entry;
+
     /* Constant entry table. */
     stream_offset = position * segment->edit_unit_byte_count;
-    if (etrack->delta_id >= 0) {
-      MXFDeltaEntry *delta_entry = &segment->delta_entries[etrack->delta_id];
+    delta_entry = get_delta_entry (segment, etrack->delta_id);
+    if (delta_entry) {
       GST_LOG_OBJECT (demux,
           "Using delta %d pos_table_index:%d slice:%u element_delta:%u",
           etrack->delta_id, delta_entry->pos_table_index, delta_entry->slice,
@@ -2443,8 +2457,7 @@ search_in_segment:
         &segment->index_entries[position - segment->index_start_position];
     stream_offset = segment_index_entry->stream_offset;
 
-    if (segment->n_delta_entries > 0)
-      delta_entry = &segment->delta_entries[etrack->delta_id];
+    delta_entry = get_delta_entry (segment, etrack->delta_id);
 
     if (delta_entry) {
       GST_LOG_OBJECT (demux,
@@ -2453,7 +2466,7 @@ search_in_segment:
           delta_entry->element_delta);
 
       /* Apply offset from slice/delta if needed */
-      if (delta_entry->slice) {
+      if (delta_entry->slice > 0 && delta_entry->slice <= segment->slice_count) {
         stream_offset +=
             segment_index_entry->slice_offset[delta_entry->slice - 1];
       }
@@ -2463,7 +2476,7 @@ search_in_segment:
     }
 
     /* Apply reverse temporal reordering if present */
-    if (index_table->reordered_delta_entry == etrack->delta_id) {
+    if (delta_entry && index_table->reordered_delta_entry == etrack->delta_id) {
       if (demux->temporal_order_misuse) {
         GST_DEBUG_OBJECT (demux, "Handling temporal order misuse");
         entry->pts = position + segment_index_entry->temporal_offset;
@@ -2479,8 +2492,9 @@ search_in_segment:
             "Applied temporal offset. dts:%" G_GUINT64_FORMAT " pts:%"
             G_GUINT64_FORMAT, position, entry->pts);
       }
-    } else
+    } else {
       entry->pts = position;
+    }
   } else {
     /* Note : This should have been handled in the parser */
     GST_WARNING_OBJECT (demux,
@@ -2719,11 +2733,11 @@ find_entry_for_offset (GstMXFDemux * demux, GstMXFDemuxEssenceTrack * etrack,
     } else {
       for (delta = 0; delta < index_segment->n_delta_entries; delta++) {
         guint64 delta_offs = 0;
+        guint8 slice = index_segment->delta_entries[delta].slice;
         /* If we are not in the first slice, take that offset into account */
-        if (index_segment->delta_entries[delta].slice)
-          delta_offs =
-              index_entry->slice_offset[index_segment->
-              delta_entries[delta].slice - 1];
+        if (slice > 0 && slice <= index_segment->slice_count) {
+          delta_offs = index_entry->slice_offset[slice - 1];
+        }
         /* Add the offset for this delta */
         delta_offs += index_segment->delta_entries[delta].element_delta;
         if (cp_offset == delta_offs) {
@@ -2741,8 +2755,8 @@ find_entry_for_offset (GstMXFDemux * demux, GstMXFDemuxEssenceTrack * etrack,
           "Couldn't match delta id, ignoring it from now on");
       etrack->delta_id = MXF_INDEX_DELTA_ID_IGNORE;
     }
-  } else if (index_segment->n_delta_entries > 0) {
-    delta_entry = &index_segment->delta_entries[etrack->delta_id];
+  } else {
+    delta_entry = get_delta_entry (index_segment, etrack->delta_id);
   }
 
   if (index_entry && delta_entry && delta_entry->pos_table_index == -1) {
@@ -4032,6 +4046,12 @@ gst_mxf_demux_find_essence_element (GstMXFDemux * demux,
       " of track 0x%08x with body_sid %u (keyframe %d)", *position,
       etrack->track_number, etrack->body_sid, keyframe);
 
+  if ((etrack->duration > 0 && etrack->duration != -1)
+      && *position >= etrack->duration) {
+    GST_DEBUG_OBJECT (demux, "Position after end of essence track");
+    return -1;
+  }
+
   /* Get entry from index table if present */
   if (find_edit_entry (demux, etrack, *position, keyframe, &index_entry)) {
     GST_DEBUG_OBJECT (demux,
@@ -4054,12 +4074,6 @@ gst_mxf_demux_find_essence_element (GstMXFDemux * demux,
           " in generated index at offset %" G_GUINT64_FORMAT, *position,
           requested_position, offset);
     return offset;
-  }
-
-  if ((etrack->duration > 0 && etrack->duration != -1)
-      && *position >= etrack->duration) {
-    GST_DEBUG_OBJECT (demux, "Position after end of essence track");
-    return -1;
   }
 
 from_track_offset:
@@ -4113,16 +4127,6 @@ from_track_offset:
       }
       /* For the searched track this is really our position */
       etrack->duration = etrack->position;
-
-      for (i = 0; i < demux->src->len; i++) {
-        GstMXFDemuxPad *p = g_ptr_array_index (demux->src, i);
-
-        if (!p->eos
-            && p->current_essence_track_position >=
-            p->current_essence_track->duration) {
-          gst_mxf_demux_eos_single_stream (demux, p);
-        }
-      }
     }
 
     GST_LOG_OBJECT (demux,
@@ -4178,6 +4182,15 @@ gst_mxf_demux_pull_and_handle_klv_packet (GstMXFDemux * demux)
   gboolean force_switch = FALSE;
 
   if (demux->src->len > 0) {
+    guint i;
+
+    for (i = 0; i < demux->src->len; i++) {
+      GstMXFDemuxPad *p = g_ptr_array_index (demux->src, i);
+
+      if (p->need_eos)
+        gst_mxf_demux_eos_single_stream (demux, p);
+    }
+
     if (!gst_mxf_demux_get_earliest_pad (demux)) {
       ret = GST_FLOW_EOS;
       GST_DEBUG_OBJECT (demux, "All tracks are EOS");
@@ -4357,12 +4370,13 @@ gst_mxf_demux_pull_and_handle_klv_packet (GstMXFDemux * demux)
             next_partition = (GstMXFDemuxPartition *) cur_part->next->data;
 
           /* If we have completely processed this partition, skip to next partition */
-          if (partition_done
-              || lowest_offset > next_partition->partition.this_partition) {
+          if (next_partition && (partition_done
+                  || lowest_offset >
+                  next_partition->partition.this_partition)) {
             GST_DEBUG_OBJECT (demux,
                 "Partition entirely processed, skipping to next one");
             demux->offset = next_partition->partition.this_partition;
-          } else {
+          } else if (lowest_offset != G_MAXUINT64) {
             GST_DEBUG_OBJECT (demux,
                 "Skipping to demuxer offset %" G_GUINT64_FORMAT " (from %"
                 G_GUINT64_FORMAT ")", lowest_offset, demux->offset);
@@ -4501,10 +4515,22 @@ gst_mxf_demux_loop (GstPad * pad)
 
       for (i = 0; i < demux->src->len; i++) {
         GstMXFDemuxPad *p = g_ptr_array_index (demux->src, i);
+        GstMXFDemuxEssenceTrack *etrack = p->current_essence_track;
+        GstClockTime stop = demux->segment.stop;
 
-        if (!p->eos
-            && gst_mxf_demux_pad_get_current_time (demux,
-                p) < demux->segment.stop) {
+        if (p->eos)
+          continue;
+
+        if (etrack) {
+          guint32 max_temporal_offset =
+              get_track_max_temporal_offset (demux, etrack);
+
+          stop += gst_util_uint64_scale_ceil (max_temporal_offset,
+              etrack->source_track->edit_rate.d * GST_SECOND,
+              etrack->source_track->edit_rate.n);
+        }
+
+        if (gst_mxf_demux_pad_get_current_time (demux, p) < stop) {
           eos = FALSE;
           break;
         }
@@ -5499,6 +5525,72 @@ no_new_offset:
   }
 }
 
+static gboolean
+delta_entries_equal (const MXFDeltaEntry * a, const MXFDeltaEntry * b)
+{
+  return a->slice == b->slice && a->pos_table_index == b->pos_table_index
+      && a->element_delta == b->element_delta;
+}
+
+static void
+drop_delta_entries (MXFIndexTableSegment * segment)
+{
+  g_free (segment->delta_entries);
+  segment->delta_entries = NULL;
+  segment->n_delta_entries = 0;
+}
+
+/* The delta lookup table belongs to a single index segment, but a track uses
+ * one delta id in all segments of the index search domain, so all of them have
+ * to agree on it. Drop the delta entries of the whole domain if they don't.
+ */
+static void
+ensure_common_delta_entries (GstMXFDemux * demux, GstMXFDemuxIndexTable * t,
+    MXFIndexTableSegment * segment)
+{
+  MXFIndexTableSegment *ref = NULL;
+  guint i, j;
+
+  if (t->delta_entries_inconsistent) {
+    drop_delta_entries (segment);
+    return;
+  }
+
+  /* No table to compare against */
+  if (segment->n_delta_entries == 0)
+    return;
+
+  for (i = 0; i < t->segments->len; i++) {
+    MXFIndexTableSegment *s =
+        &g_array_index (t->segments, MXFIndexTableSegment, i);
+    if (s->n_delta_entries == 0)
+      continue;
+    ref = s;
+    break;
+  }
+
+  if (ref) {
+    gboolean equal = ref->n_delta_entries == segment->n_delta_entries;
+    for (j = 0; equal && j < segment->n_delta_entries; j++)
+      equal = delta_entries_equal (&ref->delta_entries[j],
+          &segment->delta_entries[j]);
+    if (equal)
+      return;
+  }
+
+  GST_WARNING_OBJECT (demux,
+      "bodySID:%u indexSID:%u index search domain uses different delta tables, "
+      "ignoring delta entries", segment->body_sid, segment->index_sid);
+
+  t->delta_entries_inconsistent = TRUE;
+  t->reordered_delta_entry = -1;
+  for (i = 0; i < t->segments->len; i++) {
+    drop_delta_entries (&g_array_index (t->segments, MXFIndexTableSegment, i));
+  }
+
+  drop_delta_entries (segment);
+}
+
 static void
 collect_index_table_segments (GstMXFDemux * demux)
 {
@@ -5569,6 +5661,8 @@ collect_index_table_segments (GstMXFDemux * demux)
       t->reordered_delta_entry = -1;
       t->reverse_temporal_offsets = g_array_new (FALSE, TRUE, 1);
       demux->index_tables = g_list_prepend (demux->index_tables, t);
+    } else {
+      ensure_common_delta_entries (demux, t, segment);
     }
 
     /* Store index segment */
@@ -5585,7 +5679,7 @@ collect_index_table_segments (GstMXFDemux * demux)
         else
           t->reordered_delta_entry = didx;
       } else if (delta->pos_table_index > 0)
-        GST_WARNING_OBJECT (delta,
+        GST_WARNING_OBJECT (demux,
             "Index Table uses fractional offset, please file a bug");
     }
 
@@ -5661,7 +5755,6 @@ gst_mxf_demux_seek_pull (GstMXFDemux * demux, GstEvent * event)
   gboolean update, flush, keyframe;
   GstSegment seeksegment;
   guint i;
-  gboolean ret = TRUE;
   guint32 seqnum;
 
   gst_event_parse_seek (event, &rate, &format, &flags,
@@ -5803,8 +5896,9 @@ gst_mxf_demux_seek_pull (GstMXFDemux * demux, GstEvent * event)
       guint64 position;
       guint64 off;
 
-      /* Reset EOS flag on all pads */
+      /* Reset EOS flags on all pads */
       p->eos = FALSE;
+      p->need_eos = FALSE;
       gst_mxf_demux_pad_set_position (demux, p, seeksegment.position);
 
       /* we always want to send data starting with a key unit */
@@ -5816,6 +5910,7 @@ gst_mxf_demux_seek_pull (GstMXFDemux * demux, GstEvent * event)
         GST_DEBUG_OBJECT (demux, "Unable to find offset for pad %s",
             GST_PAD_NAME (p));
         p->current_essence_track_position = p->current_essence_track->duration;
+        p->need_eos = seeksegment.rate > 0.0;
       } else {
         new_offset = MIN (off, new_offset);
         if (position != p->current_essence_track_position) {
@@ -5839,16 +5934,13 @@ gst_mxf_demux_seek_pull (GstMXFDemux * demux, GstEvent * event)
         p->cur_chunk_min_stream_time = GST_CLOCK_TIME_NONE;
       }
     }
+
     gst_flow_combiner_reset (demux->flowcombiner);
-    if (new_offset == -1) {
-      if (seeksegment.rate > 0.0) {
-        GST_WARNING_OBJECT (demux, "No new offset found");
-        ret = FALSE;
-      } else
-        GST_DEBUG_OBJECT (demux, "Reverse playback starting past the end");
-    } else {
+
+    if (new_offset == -1)
+      GST_DEBUG_OBJECT (demux, "Seek position past the end of all tracks");
+    else
       demux->offset = new_offset + demux->run_in;
-    }
     gst_mxf_demux_set_partition_for_offset (demux, demux->offset);
     /* Reset the state accordingly */
     if (demux->current_partition->single_track
@@ -5905,7 +5997,7 @@ gst_mxf_demux_seek_pull (GstMXFDemux * demux, GstEvent * event)
 
   GST_PAD_STREAM_UNLOCK (demux->sinkpad);
 
-  return ret;
+  return TRUE;
 
   /* ERRORS */
 wrong_format:

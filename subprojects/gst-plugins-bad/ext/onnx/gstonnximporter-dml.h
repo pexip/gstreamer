@@ -19,8 +19,8 @@
 
 #pragma once
 
-#include "gstonnximporter.h"
 #include <gst/d3d12/gstd3d12.h>
+#include "gstonnximporter.h"
 
 G_BEGIN_DECLS
 
@@ -30,6 +30,7 @@ G_DECLARE_FINAL_TYPE (GstOnnxImporterDml,
 
 GstOnnxImporter * gst_onnx_importer_dml_new (const OrtApi * api,
                                              GstD3D12Device * device,
-                                             OrtSessionOptions * options);
+                                             OrtSessionOptions * options,
+                                             GstOnnxImporterProcType proc_type);
 
 G_END_DECLS

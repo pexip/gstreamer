@@ -25,6 +25,10 @@
 
 G_BEGIN_DECLS
 
+typedef struct _GstHipConverter GstHipConverter;
+typedef struct _GstHipConverterClass GstHipConverterClass;
+typedef struct _GstHipConverterPrivate GstHipConverterPrivate;
+
 typedef struct _GstHipDevice GstHipDevice;
 typedef struct _GstHipDeviceClass GstHipDeviceClass;
 typedef struct _GstHipDevicePrivate GstHipDevicePrivate;
@@ -67,6 +71,15 @@ typedef struct _GstHipEvent GstHipEvent;
 typedef struct _GstHipEventPool GstHipEventPool;
 typedef struct _GstHipEventPoolClass GstHipEventPoolClass;
 typedef struct _GstHipEventPoolPrivate GstHipEventPoolPrivate;
+
+typedef struct _GstHipFenceData GstHipFenceData;
+
+typedef struct _GstHipFenceDataPool GstHipFenceDataPool;
+typedef struct _GstHipFenceDataPoolClass GstHipFenceDataPoolClass;
+typedef struct _GstHipFenceDataPoolPrivate GstHipFenceDataPoolPrivate;
+
+typedef struct _GstHipKernelModule GstHipKernelModule;
+typedef struct _GstHipKernelArgs GstHipKernelArgs;
 
 G_END_DECLS
 

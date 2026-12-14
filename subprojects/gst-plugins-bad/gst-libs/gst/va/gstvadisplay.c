@@ -44,7 +44,19 @@
 #include "gstvadisplay.h"
 
 #include <stdio.h>              /* sscanf */
-#include <va/va.h>
+
+#ifndef G_OS_WIN32
+#include <sys/types.h>
+#endif
+
+#include "gstvaallocator_priv.h"
+#include "gstvadisplay_priv.h"
+#include "gstvavideoformat.h"
+#include "vasurfaceimage.h"
+
+#ifndef DRM_FORMAT_INVALID
+#define DRM_FORMAT_INVALID    0
+#endif
 
 GST_DEBUG_CATEGORY (gst_va_display_debug);
 #define GST_CAT_DEFAULT gst_va_display_debug
@@ -61,6 +73,10 @@ struct _GstVaDisplayPrivate
 
   guint driver_major;
   guint driver_minor;
+
+  /* GstMemory (weak ref) -> GstVaBufferSurface (ref) */
+  GMutex surfaces_lock;
+  GHashTable *surfaces;
 };
 
 #define gst_va_display_parent_class parent_class
@@ -287,6 +303,11 @@ gst_va_display_finalize (GObject * object)
 
   g_free (priv->vendor_desc);
 
+  /* every surface in the table holds a reference on the display */
+  g_assert (g_hash_table_size (priv->surfaces) == 0);
+  g_hash_table_unref (priv->surfaces);
+  g_mutex_clear (&priv->surfaces_lock);
+
   G_OBJECT_CLASS (parent_class)->finalize (object);
 }
 
@@ -319,6 +340,10 @@ gst_va_display_init (GstVaDisplay * self)
   GstVaDisplayPrivate *priv = GET_PRIV (self);
 
   priv->impl = GST_VA_IMPLEMENTATION_INVALID;
+
+  g_mutex_init (&priv->surfaces_lock);
+  priv->surfaces =
+      g_hash_table_new_full (NULL, NULL, NULL, gst_va_buffer_surface_unref);
 }
 
 #ifndef GST_DISABLE_GST_DEBUG
@@ -484,4 +509,430 @@ gst_va_display_check_version (GstVaDisplay * self, guint major, guint minor)
     return FALSE;
 
   return TRUE;
+}
+
+/*========================= GstVaBufferSurface ===============================*/
+
+static void
+_memory_weak_notify (gpointer data, GstMiniObject * obj)
+{
+  GstVaDisplay *self = data;
+  GstVaDisplayPrivate *priv = GET_PRIV (self);
+  GstVaBufferSurface *buf = NULL;
+
+  g_mutex_lock (&priv->surfaces_lock);
+  g_hash_table_steal_extended (priv->surfaces, obj, NULL, (gpointer *) & buf);
+  g_mutex_unlock (&priv->surfaces_lock);
+
+  gst_va_buffer_surface_unref (buf);
+}
+
+static void
+_set_buffer_surface_unlocked (GstVaDisplay * self, GstVaBufferSurface * buf)
+{
+  GstVaDisplayPrivate *priv = GET_PRIV (self);
+
+  for (guint i = 0; i < buf->n_mems; i++) {
+    gst_va_buffer_surface_ref (buf);
+
+    /* We could have multiple times the same memory, when planes are on a single
+     * dmabuf. Only take one weak ref in that case, the hash table's destroy
+     * function will unref buf. */
+    if (g_hash_table_insert (priv->surfaces, buf->mems[i], buf)) {
+      gst_mini_object_weak_ref (GST_MINI_OBJECT (buf->mems[i]),
+          _memory_weak_notify, self);
+    }
+  }
+}
+
+/* Associates @buf to each of its memories in @self, taking a reference
+ * on @buf until each memory is finalized. If a memory was already
+ * associated with a surface in @self, the previous one is replaced. */
+void
+gst_va_display_set_buffer_surface (GstVaDisplay * self,
+    GstVaBufferSurface * buf)
+{
+  GstVaDisplayPrivate *priv;
+
+  g_return_if_fail (GST_IS_VA_DISPLAY (self));
+  g_return_if_fail (buf != NULL);
+  g_return_if_fail (buf->display == self);
+  g_return_if_fail (buf->n_mems <= GST_VIDEO_MAX_PLANES);
+
+  priv = GET_PRIV (self);
+
+  g_mutex_lock (&priv->surfaces_lock);
+  _set_buffer_surface_unlocked (self, buf);
+  g_mutex_unlock (&priv->surfaces_lock);
+}
+
+GstVaBufferSurface *
+gst_va_display_peek_buffer_surface (GstVaDisplay * self, GstMemory * mem)
+{
+  GstVaDisplayPrivate *priv;
+  GstVaBufferSurface *buf;
+
+  g_return_val_if_fail (GST_IS_VA_DISPLAY (self), NULL);
+  g_return_val_if_fail (mem != NULL, NULL);
+
+  priv = GET_PRIV (self);
+
+  g_mutex_lock (&priv->surfaces_lock);
+  buf = g_hash_table_lookup (priv->surfaces, mem);
+  g_mutex_unlock (&priv->surfaces_lock);
+
+  return buf;
+}
+
+static gboolean
+_is_fd_repeated (uintptr_t fds[GST_VIDEO_MAX_PLANES], guint cur, guint * prev)
+{
+  guint i;
+
+  g_assert (cur <= GST_VIDEO_MAX_PLANES);
+
+  if (cur == 0)
+    return FALSE;
+
+  for (i = 0; i < cur; i++) {
+    if (fds[i] == fds[cur]) {
+      if (prev)
+        *prev = i;
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static GstVaBufferSurface *
+_setup_dma_buffer_surface (GstVaDisplay * self,
+    const GstVideoInfoDmaDrm * drm_info, GstMemory * mem[GST_VIDEO_MAX_PLANES],
+    uintptr_t fds[GST_VIDEO_MAX_PLANES], gsize offset[GST_VIDEO_MAX_PLANES],
+    guint usage_hint)
+{
+  GstVideoFormat format;
+  GstVaBufferSurface *buf;
+  const GstVideoInfo *info = &drm_info->vinfo;
+  VADRMPRIMESurfaceDescriptor desc = { 0, };
+  VASurfaceID surface;
+  guint32 fourcc, rt_format, drm_fourcc;
+  guint64 drm_modifier;
+  guint i, j, prev, n_planes;
+
+  desc.width = GST_VIDEO_INFO_WIDTH (info);
+  desc.height = GST_VIDEO_INFO_HEIGHT (info);
+  /* GStreamer can only describe one PRIME layer */
+  desc.num_layers = 1;
+
+  n_planes = GST_VIDEO_INFO_N_PLANES (info);
+
+  format = (drm_info->drm_fourcc == DRM_FORMAT_INVALID) ?
+      GST_VIDEO_INFO_FORMAT (info) :
+      gst_va_video_format_from_drm_fourcc (drm_info->drm_fourcc);
+  if (format == GST_VIDEO_FORMAT_UNKNOWN)
+    return NULL;
+
+  drm_fourcc = (drm_info->drm_fourcc == DRM_FORMAT_INVALID) ?
+      gst_va_drm_fourcc_from_video_format (format) : drm_info->drm_fourcc;
+  if (drm_fourcc == 0)
+    return NULL;
+
+  rt_format = gst_va_chroma_from_video_format (format);
+  if (rt_format == 0)
+    return NULL;
+
+  fourcc = gst_va_fourcc_from_video_format (format);
+  if (fourcc == 0)
+    return NULL;
+
+  drm_modifier = (drm_info->drm_modifier == DRM_FORMAT_MOD_INVALID) ?
+      DRM_FORMAT_MOD_LINEAR : drm_info->drm_modifier;
+
+  desc.fourcc = fourcc;
+  desc.layers[0].num_planes = n_planes;
+  desc.layers[0].drm_format = drm_fourcc;
+
+  for (i = j = 0; i < n_planes; i++) {
+    desc.layers[0].pitch[i] = GST_VIDEO_INFO_PLANE_STRIDE (info, i);
+    desc.layers[0].offset[i] = offset[i];
+
+    if (_is_fd_repeated (fds, i, &prev)) {
+      desc.layers[0].object_index[i] = prev;
+      continue;
+    }
+
+    desc.objects[j].fd = fds[i];
+    desc.objects[j].size = gst_va_get_fd_size (fds[i]);
+    desc.objects[j].drm_format_modifier = drm_modifier;
+
+    desc.layers[0].object_index[i] = j;
+    j++;
+  }
+
+  desc.num_objects = j;
+
+  if (!va_create_surfaces (self, rt_format, fourcc, desc.width, desc.height,
+          usage_hint, NULL, 0, &desc, &surface, 1))
+    return NULL;
+
+  GST_LOG_OBJECT (self, "Created surface %#x [%dx%d]", surface, desc.width,
+      desc.height);
+
+  buf = gst_va_buffer_surface_new (self, surface);
+  buf->n_mems = n_planes;
+  memcpy (buf->mems, mem, sizeof (buf->mems));
+  return buf;
+}
+
+/* Imports @mem, representing a single frame, into a VASurfaceID
+ * associated with every @mem in @self, unless already imported. */
+gboolean
+gst_va_display_setup_dmabuf_memories (GstVaDisplay * self,
+    GstVideoInfoDmaDrm * drm_info, GstMemory * mem[GST_VIDEO_MAX_PLANES],
+    uintptr_t fds[GST_VIDEO_MAX_PLANES], gsize offset[GST_VIDEO_MAX_PLANES],
+    guint usage_hint)
+{
+  GstVaDisplayPrivate *priv;
+  GstVaBufferSurface *buf, *buf2;;
+  VASurfaceID surface;
+
+  g_return_val_if_fail (GST_IS_VA_DISPLAY (self), FALSE);
+  g_return_val_if_fail (drm_info != NULL, FALSE);
+  g_return_val_if_fail (mem != NULL, FALSE);
+  g_return_val_if_fail (mem[0] != NULL, FALSE);
+  g_return_val_if_fail (fds != NULL, FALSE);
+  g_return_val_if_fail (offset != NULL, FALSE);
+
+  priv = GET_PRIV (self);
+
+  g_mutex_lock (&priv->surfaces_lock);
+  buf = g_hash_table_lookup (priv->surfaces, mem[0]);
+  g_mutex_unlock (&priv->surfaces_lock);
+
+  if (buf) {
+    surface = buf->surface;
+  } else {
+    buf = _setup_dma_buffer_surface (self, drm_info, mem, fds,
+        offset, usage_hint);
+    if (!buf) {
+      GST_DEBUG_OBJECT (self, "Fails to created the buffer surface.");
+      return FALSE;
+    }
+
+    g_mutex_lock (&priv->surfaces_lock);
+    buf2 = g_hash_table_lookup (priv->surfaces, mem[0]);
+    if (buf2) {
+      /* Some one already did the thing it for us. */
+      surface = buf2->surface;
+      GST_DEBUG_OBJECT (self, "Already created surface %#x for DMA mem %"
+          GST_PTR_FORMAT, surface, mem[0]);
+    } else {
+      _set_buffer_surface_unlocked (self, buf);
+      surface = buf->surface;
+    }
+
+    g_mutex_unlock (&priv->surfaces_lock);
+    gst_va_buffer_surface_unref (buf);
+  }
+
+  return surface != VA_INVALID_ID;
+}
+
+/* Finds the DMABuf memory, fd and offset of each plane of @buffer, and
+ * updates @drm_info with @buffer's video meta. */
+static gboolean
+_find_dmabuf_memories (GstBuffer * buffer, GstVideoInfoDmaDrm * drm_info,
+    GstMemory * mems[GST_VIDEO_MAX_PLANES], uintptr_t fds[GST_VIDEO_MAX_PLANES],
+    gsize offset[GST_VIDEO_MAX_PLANES])
+{
+  GstVideoMeta *meta;
+  guint i, n_planes;
+
+  n_planes = GST_VIDEO_INFO_N_PLANES (&drm_info->vinfo);
+
+  meta = gst_buffer_get_video_meta (buffer);
+
+  /* Update video info based on video meta */
+  if (meta) {
+    if (meta->n_planes != n_planes)
+      return FALSE;
+
+    GST_VIDEO_INFO_WIDTH (&drm_info->vinfo) = meta->width;
+    GST_VIDEO_INFO_HEIGHT (&drm_info->vinfo) = meta->height;
+
+    for (i = 0; i < n_planes; i++) {
+      GST_VIDEO_INFO_PLANE_OFFSET (&drm_info->vinfo, i) = meta->offset[i];
+      GST_VIDEO_INFO_PLANE_STRIDE (&drm_info->vinfo, i) = meta->stride[i];
+    }
+  }
+
+  /* Find and validate all memories */
+  for (i = 0; i < n_planes; i++) {
+    guint length;
+    guint mem_idx;
+    gsize mem_skip;
+
+    if (!gst_buffer_find_memory (buffer,
+            GST_VIDEO_INFO_PLANE_OFFSET (&drm_info->vinfo, i), 1, &mem_idx,
+            &length, &mem_skip))
+      return FALSE;
+
+    /* We can't have more then one dmabuf per plane */
+    if (length != 1)
+      return FALSE;
+
+    mems[i] = gst_buffer_peek_memory (buffer, mem_idx);
+
+    /* And all memory found must be dmabuf */
+    if (!gst_is_dmabuf_memory (mems[i]))
+      return FALSE;
+
+    offset[i] = mems[i]->offset + mem_skip;
+    fds[i] = gst_dmabuf_memory_get_fd (mems[i]);
+  }
+
+  return TRUE;
+}
+
+/**
+ * gst_va_display_import_buffer: (skip)
+ * @self: a #GstVaDisplay
+ * @buffer: a #GstBuffer
+ * @drm_info: a #GstVideoInfoDmaDrm describing @buffer
+ * @usage_hint: VA usage hint.
+ *
+ * Returns the VASurfaceID of @buffer in @self. If @buffer is made of
+ * DMABuf memories not yet imported in @self, they are imported into a
+ * new VASurfaceID.
+ *
+ * It is safe to call this function concurrently with the same @buffer:
+ * only one VASurfaceID is created in @self.
+ *
+ * Returns: (type guint): the VASurfaceID of @buffer, or VA_INVALID_ID
+ *     if @buffer cannot be imported.
+ *
+ * Since: 1.30
+ */
+VASurfaceID
+gst_va_display_import_buffer (GstVaDisplay * self, GstBuffer * buffer,
+    const GstVideoInfoDmaDrm * drm_info, guint usage_hint)
+{
+  GstVaDisplayPrivate *priv;
+  GstVaBufferSurface *buf, *buf2;
+  GstMemory *mem;
+  VASurfaceID surface = VA_INVALID_ID;
+
+  g_return_val_if_fail (GST_IS_VA_DISPLAY (self), VA_INVALID_ID);
+  g_return_val_if_fail (GST_IS_BUFFER (buffer), VA_INVALID_ID);
+  g_return_val_if_fail (drm_info != NULL, VA_INVALID_ID);
+
+  if (gst_buffer_n_memory (buffer) == 0)
+    return VA_INVALID_ID;
+
+  mem = gst_buffer_peek_memory (buffer, 0);
+
+  /* This will eliminate most non-dmabuf out there */
+  if (!gst_is_dmabuf_memory (mem))
+    return gst_va_display_get_memory_surface (self, mem);
+
+  priv = GET_PRIV (self);
+
+  g_mutex_lock (&priv->surfaces_lock);
+  buf = g_hash_table_lookup (priv->surfaces, mem);
+  g_mutex_unlock (&priv->surfaces_lock);
+
+  if (buf) {
+    surface = buf->surface;
+  } else {
+    GstVideoInfoDmaDrm info = *drm_info;
+    GstMemory *mems[GST_VIDEO_MAX_PLANES];
+    uintptr_t fds[GST_VIDEO_MAX_PLANES];
+    gsize offset[GST_VIDEO_MAX_PLANES];
+
+    if (_find_dmabuf_memories (buffer, &info, mems, fds, offset)) {
+      buf = _setup_dma_buffer_surface (self, &info, mems, fds,
+          offset, usage_hint);
+      if (!buf) {
+        GST_DEBUG_OBJECT (self, "Fails to created the buffer surface.");
+        return VA_INVALID_ID;
+      }
+
+      g_mutex_lock (&priv->surfaces_lock);
+      /* mem[0] is always the first mem of buffer, so key is the same. */
+      buf2 = g_hash_table_lookup (priv->surfaces, mems[0]);
+      if (buf2) {
+        /* Some one already did the thing it for us. */
+        surface = buf2->surface;
+        GST_DEBUG_OBJECT (self, "Already created surface %#x for DMA buffer %"
+            GST_PTR_FORMAT, surface, buffer);
+      } else {
+        _set_buffer_surface_unlocked (self, buf);
+        surface = buf->surface;
+      }
+
+      g_mutex_unlock (&priv->surfaces_lock);
+      gst_va_buffer_surface_unref (buf);
+    }
+  }
+
+  return surface;
+}
+
+/**
+ * gst_va_display_get_memory_surface: (skip)
+ * @self: a #GstVaDisplay
+ * @mem: a #GstMemory
+ *
+ * Returns: (type guint): the VASurfaceID in @mem, or VA_INVALID_ID if
+ *     @mem has no surface associated with @self.
+ *
+ * Since: 1.30
+ */
+VASurfaceID
+gst_va_display_get_memory_surface (GstVaDisplay * self, GstMemory * mem)
+{
+  GstVaBufferSurface *buf;
+
+  g_return_val_if_fail (GST_IS_VA_DISPLAY (self), VA_INVALID_ID);
+  g_return_val_if_fail (mem != NULL, VA_INVALID_ID);
+
+  if (!mem->allocator)
+    return VA_INVALID_ID;
+
+  if (GST_IS_VA_ALLOCATOR (mem->allocator)) {
+    if (gst_va_allocator_peek_display (mem->allocator) != self)
+      return VA_INVALID_ID;
+    return gst_va_allocator_get_memory_surface (mem);
+  }
+
+  if (!GST_IS_DMABUF_ALLOCATOR (mem->allocator))
+    return VA_INVALID_ID;
+
+  buf = gst_va_display_peek_buffer_surface (self, mem);
+  return buf ? buf->surface : VA_INVALID_ID;
+}
+
+/**
+ * gst_va_display_get_buffer_surface: (skip)
+ * @self: a #GstVaDisplay
+ * @buffer: a #GstBuffer
+ *
+ * Returns: (type guint): the VASurfaceID in @buffer, or VA_INVALID_ID
+ *     if @buffer has no surface associated with @self.
+ *
+ * Since: 1.30
+ */
+VASurfaceID
+gst_va_display_get_buffer_surface (GstVaDisplay * self, GstBuffer * buffer)
+{
+  GstMemory *mem;
+
+  g_return_val_if_fail (GST_IS_VA_DISPLAY (self), VA_INVALID_ID);
+  g_return_val_if_fail (GST_IS_BUFFER (buffer), VA_INVALID_ID);
+
+  if (gst_buffer_n_memory (buffer) == 0)
+    return VA_INVALID_ID;
+
+  mem = gst_buffer_peek_memory (buffer, 0);
+  return gst_va_display_get_memory_surface (self, mem);
 }

@@ -1,13 +1,18 @@
 onnx_sources = [
   'gstonnx.c',
   'gstonnx-utils.c',
+  'gstonnxbaseinference.c',
   'gstonnxinference.c',
+  'gstonnxtensorinference.c',
   'gstonnximporter.c',
-  'gstonnximporter-cpu.c',
+  'gstonnxexporter.c',
+  'gstonnxexporter-cpu.c',
 ]
 
 onnx_headers = [
+  'gstonnxbaseinference.h',
   'gstonnxinference.h',
+  'gstonnxtensorinference.h',
 ]
 
 doc_sources = []
@@ -24,6 +29,7 @@ if get_option('onnx').disabled()
 endif
 
 extra_args = ['-DGST_USE_UNSTABLE_API']
+extra_cpp_args = []
 extra_deps = []
 extra_incs = []
 have_winml = false
@@ -39,20 +45,21 @@ onnx_winml_opt = get_option('onnx-winml')
 if host_system == 'windows' and not onnx_winml_opt.disabled()
   onnxrt_dep = dependency('microsoft.windows.ai.machinelearning',
                           version: '>= 2.2.12', allow_fallback: true,
-                          required: onnx_winml_opt)
+                          required: onnx_winml_opt,
+                          include_type: 'system')
   if onnxrt_dep.found()
     have_winml = true
     onnx_sources += ['gstonnx-winml.c']
-    if gstd3d12_dep.found() and cc.has_header('d3d12.h') and cc.has_header('directml.h')
+    if gstd3d12_dep.found() and dx_headers_dep.found()
       dml_dep = cc.find_library('directml', required: false)
       if dml_dep.found()
         have_directml = true
-        extra_deps += [gstd3d12_dep, gstd3dshader_dep, dml_dep, dx_headers_dep]
-        extra_args += ['-DGST_D3D12_USE_DIRECTX_HEADERS']
+        extra_deps += [gstd3d12_dep, gstd3dshader_dep, dml_dep, dx_headers_dep.as_system()]
+        extra_cpp_args += ['-DGST_D3D12_USE_DIRECTX_HEADERS']
         if cc.get_argument_syntax() != 'msvc' and dx_headers_dep.type_name() != 'internal'
-          extra_args += ['-D__REQUIRED_RPCNDR_H_VERSION__=475']
+          extra_cpp_args += ['-D__REQUIRED_RPCNDR_H_VERSION__=475']
         endif
-        onnx_sources += ['gstonnximporter-dml.cpp']
+        onnx_sources += ['gstonnximporter-dml.cpp', 'gstonnxexporter-dml.cpp']
       endif
     endif
   endif
@@ -100,7 +107,7 @@ if gsthip_dep.found()
   have_gst_hip = true
   extra_deps += [gsthip_dep]
   extra_incs += [hipstub_incdir]
-  onnx_sources += ['gstonnximporter-hip.c']
+  onnx_sources += ['gstonnximporter-hip.c', 'gstonnxexporter-hip.c']
 endif
 
 onnxrt_libdir = onnxrt_dep.get_variable(pkgconfig: 'libdir', default_value: '')
@@ -122,6 +129,15 @@ if not have_winml
 
   if 'hip' in onnx_require_eps and ort_api_version < 22
     error('HIP EP requires ONNX Runtime >= 1.22 headers')
+  endif
+endif
+
+if 'coreml' in onnx_require_eps
+  if host_system != 'darwin'
+    error('Core ML EP is only available on Apple platforms')
+  endif
+  if ort_api_version < 21
+    error('Core ML EP requires ONNX Runtime >= 1.21 headers')
   endif
 endif
 
@@ -163,7 +179,7 @@ endif
 gstonnx = library('gstonnx',
   onnx_sources,
   c_args : gst_plugins_bad_args + extra_args,
-  cpp_args : gst_plugins_bad_args + extra_args,
+  cpp_args : gst_plugins_bad_args + extra_args + extra_cpp_args,
   link_args : noseh_link_args,
   include_directories : [configinc, libsinc, cuda_stubinc] + extra_incs,
   dependencies : [gstbase_dep, gstvideo_dep, gstanalytics_dep, onnxrt_dep,

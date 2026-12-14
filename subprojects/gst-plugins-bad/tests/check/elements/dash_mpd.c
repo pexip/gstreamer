@@ -2384,6 +2384,10 @@ GST_START_TEST (dash_mpdparser_adapt_repr_segmentTemplate_inherit)
       (segmentTemplate)->startNumber, 1);
   assert_equals_string (segmentTemplate->media, "track1_$Number$.m4s");
   assert_equals_string (segmentTemplate->initialization, "set1_init.mp4");
+  fail_unless (segmentTemplate->index == NULL);
+  fail_unless (segmentTemplate->bitstreamSwitching == NULL);
+  fail_if (segmentTemplate->initialization ==
+      adaptationSet->SegmentTemplate->initialization);
 
   gst_mpd_client_free (mpdclient);
 }
@@ -6046,6 +6050,8 @@ GST_START_TEST (dash_mpdparser_xlink_period)
 
   mpdclient = gst_mpd_client_new ();
   downloader = gst_uri_downloader_new ();
+  /* The xlink targets in this test are local files. */
+  gst_uri_downloader_set_allow_file_uris (downloader, TRUE);
 
   gst_mpd_client_set_uri_downloader (mpdclient, downloader);
 
@@ -6829,7 +6835,6 @@ dash_suite (void)
       dash_mpdparser_unmatched_segmentTimeline_segmentURL);
   tcase_add_test (tc_negativeTests,
       dash_mpdparser_representation_segmentTemplate_no_duration_or_SegmentTimeline);
-
   tcase_add_test (tc_stringTests, dash_mpdparser_whitespace_strings);
   tcase_add_test (tc_stringTests, dash_mpdparser_rfc1738_strings);
 

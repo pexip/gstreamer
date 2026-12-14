@@ -105,7 +105,8 @@ dump_error (GstMessage * msg)
 static GstMessage *
 run_pipeline (GstElement * pipeline, guint num_fragments_expected,
     const GstClockTime * fragment_offsets,
-    const GstClockTime * fragment_durations)
+    const GstClockTime * fragment_durations,
+    const GstClockTime * reference_durations)
 {
   GstBus *bus = gst_element_get_bus (GST_ELEMENT (pipeline));
   GstMessage *msg;
@@ -148,6 +149,32 @@ run_pipeline (GstElement * pipeline, guint num_fragments_expected,
               GST_TIME_ARGS (fragment_durations[fragment_id]),
               fragment_id, GST_TIME_ARGS (fragment_duration));
         }
+
+        if (gst_structure_has_name (s, "splitmuxsink-fragment-closed")) {
+          GstClockTime reference_duration;
+
+          fail_unless (gst_structure_get_clock_time (s, "reference-duration",
+                  &reference_duration));
+
+          if (GST_CLOCK_TIME_IS_VALID (reference_duration) &&
+              GST_CLOCK_TIME_IS_VALID (fragment_duration)) {
+            fail_unless (reference_duration <= fragment_duration,
+                "Reference duration %" GST_TIME_FORMAT
+                " longer than fragment duration %" GST_TIME_FORMAT,
+                GST_TIME_ARGS (reference_duration),
+                GST_TIME_ARGS (fragment_duration));
+          }
+
+          if (reference_durations != NULL) {
+            fail_unless (reference_durations[fragment_id] ==
+                reference_duration,
+                "Expected reference duration %" GST_TIME_FORMAT
+                " for fragment %u. Got %" GST_TIME_FORMAT,
+                GST_TIME_ARGS (reference_durations[fragment_id]),
+                fragment_id, GST_TIME_ARGS (reference_duration));
+          }
+        }
+
         fragments_seen++;
       }
     }
@@ -308,7 +335,7 @@ test_playback (const gchar * in_pattern, GstClockTime exp_first_time,
   fail_unless (first_ts == GST_CLOCK_TIME_NONE);
   msg =
       run_pipeline (pipeline, num_fragments_expected, fragment_offsets,
-      fragment_durations);
+      fragment_durations, NULL);
   fail_unless (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_EOS);
   gst_message_unref (msg);
 
@@ -326,7 +353,7 @@ test_playback (const gchar * in_pattern, GstClockTime exp_first_time,
     seek_pipeline (pipeline, -1.0, 0, -1);
     msg =
         run_pipeline (pipeline, num_fragments_expected, fragment_offsets,
-        fragment_durations);
+        fragment_durations, NULL);
     fail_unless (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_EOS);
     gst_message_unref (msg);
     /* Check we saw the entire range of values */
@@ -450,7 +477,9 @@ GST_START_TEST (test_splitmuxsink)
 
   GstClockTime offsets[] = { 0, GST_SECOND, 2 * GST_SECOND };
   GstClockTime durations[] = { GST_SECOND, GST_SECOND, GST_SECOND };
-  msg = run_pipeline (pipeline, 3, offsets, durations);
+
+  /* Single stream pipeline: reference-duration must equal fragment-duration */
+  msg = run_pipeline (pipeline, 3, offsets, durations, durations);
 
   /* Clean up the location state */
   g_free (location_state.current_location);
@@ -535,7 +564,7 @@ GST_START_TEST (test_splitmuxsink_missing_timestamp)
   gst_pad_add_probe (probe_pad, GST_PAD_PROBE_TYPE_BUFFER, remove_timestamps,
       &num_buffers, NULL);
 
-  msg = run_pipeline (pipeline, 0, NULL, NULL);
+  msg = run_pipeline (pipeline, 0, NULL, NULL, NULL);
 
   fail_unless (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_ERROR);
   gst_message_unref (msg);
@@ -570,7 +599,7 @@ GST_START_TEST (test_splitmuxsink_clean_failure)
   g_object_set (sink, "sink", fakesink, NULL);
   gst_object_unref (sink);
 
-  msg = run_pipeline (pipeline, 0, NULL, NULL);
+  msg = run_pipeline (pipeline, 0, NULL, NULL, NULL);
 
   fail_unless (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_ERROR);
   gst_message_unref (msg);
@@ -615,7 +644,13 @@ GST_START_TEST (test_splitmuxsink_multivid)
 
   GstClockTime offsets[] = { 0, GST_SECOND, 2 * GST_SECOND };
   GstClockTime durations[] = { GST_SECOND, GST_SECOND, GST_SECOND };
-  msg = run_pipeline (pipeline, 3, offsets, durations);
+
+  /*
+   * Multiple streams on an aligned 0.2s buffer grid with 1s split
+   * points: reference-duration (primary video) must equal
+   * fragment-duration (longest stream)
+   */
+  msg = run_pipeline (pipeline, 3, offsets, durations, durations);
 
   if (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_ERROR)
     dump_error (msg);
@@ -669,7 +704,12 @@ GST_START_TEST (test_splitmuxsink_async)
 
   GstClockTime offsets[] = { 0, GST_SECOND, 2 * GST_SECOND };
   GstClockTime durations[] = { GST_SECOND, GST_SECOND, GST_SECOND };
-  msg = run_pipeline (pipeline, 3, offsets, durations);
+
+  /*
+   * Aligned audio/video buffer grids: reference-duration (video)
+   * equals fragment-duration
+   */
+  msg = run_pipeline (pipeline, 3, offsets, durations, durations);
 
   if (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_ERROR)
     dump_error (msg);
@@ -728,6 +768,141 @@ GST_START_TEST (test_splitmuxsink_reuse_simple)
   gst_element_release_request_pad (sink, pad);
   gst_object_unref (pad);
   gst_object_unref (sink);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_splitmuxsink_reference_duration)
+{
+  GstMessage *msg;
+  GstElement *pipeline;
+  GstElement *sink;
+  GstPad *splitmux_sink_pad;
+  GstPad *enc_src_pad;
+  gchar *dest_pattern;
+  guint count;
+
+  pipeline =
+      gst_parse_launch
+      ("videotestsrc num-buffers=15 ! video/x-raw,width=80,height=64,framerate=5/1 ! videoconvert !"
+      " queue ! theoraenc keyframe-force=5 ! splitmuxsink name=splitsink "
+      " max-size-time=1000000000 async-finalize=true "
+      " muxer-factory=matroskamux audiotestsrc num-buffers=11 samplesperbuffer=14400 ! "
+      " audio/x-raw,rate=48000 ! splitsink.audio_%u", NULL);
+  fail_if (pipeline == NULL);
+
+  sink = gst_bin_get_by_name (GST_BIN (pipeline), "splitsink");
+  fail_if (sink == NULL);
+
+  g_signal_connect (sink, "format-location-full",
+      (GCallback) check_format_location, NULL);
+
+  dest_pattern = g_build_filename (tmpdir, "refdur%05d.mkv", NULL);
+
+  g_object_set (G_OBJECT (sink), "location", dest_pattern, NULL);
+  g_free (dest_pattern);
+  g_object_unref (sink);
+
+  GstClockTime offsets[] = { 0, GST_SECOND, 2 * GST_SECOND };
+  GstClockTime durations[] = { 1200 * GST_MSECOND, 1100 * GST_MSECOND,
+    1300 * GST_MSECOND
+  };
+  GstClockTime reference_durations[] = { GST_SECOND, GST_SECOND, GST_SECOND };
+
+  msg = run_pipeline (pipeline, 3, offsets, durations, reference_durations);
+
+  if (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_ERROR)
+    dump_error (msg);
+  fail_unless (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_EOS);
+  gst_message_unref (msg);
+
+  /* unlink manually and release request pad to ensure that we *can* do that
+   * - https://bugzilla.gnome.org/show_bug.cgi?id=753622 */
+  sink = gst_bin_get_by_name (GST_BIN (pipeline), "splitsink");
+  fail_if (sink == NULL);
+
+  splitmux_sink_pad = gst_element_get_static_pad (sink, "video");
+  fail_if (splitmux_sink_pad == NULL);
+
+  enc_src_pad = gst_pad_get_peer (splitmux_sink_pad);
+  fail_if (enc_src_pad == NULL);
+
+  fail_unless (gst_pad_unlink (enc_src_pad, splitmux_sink_pad));
+
+  gst_object_unref (enc_src_pad);
+  gst_element_release_request_pad (sink, splitmux_sink_pad);
+  gst_object_unref (splitmux_sink_pad);
+
+  splitmux_sink_pad = gst_element_get_static_pad (sink, "video");
+  fail_if (splitmux_sink_pad != NULL);
+
+  g_object_unref (sink);
+  gst_object_unref (pipeline);
+
+  count = count_files (tmpdir);
+  fail_unless (count == 3, "Expected 3 output files, got %d", count);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_splitmuxsink_reuse_duration)
+{
+  GstMessage *msg;
+  GstElement *pipeline;
+  GstElement *sink;
+  GstElement *src;
+  gchar *dest_pattern;
+  GstClockTime offsets[] = { 0, GST_SECOND, 2 * GST_SECOND };
+  GstClockTime durations[] = { GST_SECOND, GST_SECOND, GST_SECOND };
+  GstClockTime short_offsets[] = { 0 };
+  GstClockTime short_durations[] = { GST_SECOND };
+
+  pipeline =
+      gst_parse_launch
+      ("videotestsrc name=vsrc num-buffers=15 ! video/x-raw,width=80,height=64,framerate=5/1 ! videoconvert !"
+      " queue ! theoraenc keyframe-force=5 ! splitmuxsink name=splitsink "
+      " max-size-time=1000000000 async-finalize=true "
+      " sink-factory=fakesink muxer-factory=matroskamux", NULL);
+  fail_if (pipeline == NULL);
+
+  sink = gst_bin_get_by_name (GST_BIN (pipeline), "splitsink");
+  fail_if (sink == NULL);
+  g_signal_connect (sink, "format-location-full",
+      (GCallback) check_format_location, NULL);
+
+  dest_pattern = g_build_filename (tmpdir, "reuse%05d.mkv", NULL);
+  g_object_set (G_OBJECT (sink), "location", dest_pattern, NULL);
+  g_free (dest_pattern);
+  g_object_unref (sink);
+
+  /*
+   * First run: 3 s of video split into 3 fragments of 1 s each.
+   * run_pipeline() leaves the pipeline in NULL, which resets the
+   * element.
+   */
+  msg = run_pipeline (pipeline, 3, offsets, durations, durations);
+  if (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_ERROR)
+    dump_error (msg);
+  fail_unless (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_EOS);
+  gst_message_unref (msg);
+
+  /*
+   * Second run of the same element with only 1 s of video. The single
+   * fragment must report 1 s, not the 3 s end time of the first run
+   */
+  src = gst_bin_get_by_name (GST_BIN (pipeline), "vsrc");
+  fail_if (src == NULL);
+  g_object_set (G_OBJECT (src), "num-buffers", 5, NULL);
+  gst_object_unref (src);
+
+  msg = run_pipeline (pipeline, 1, short_offsets, short_durations,
+      short_durations);
+  if (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_ERROR)
+    dump_error (msg);
+  fail_unless (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_EOS);
+  gst_message_unref (msg);
+
+  gst_object_unref (pipeline);
 }
 
 GST_END_TEST;
@@ -806,7 +981,7 @@ run_eos_pipeline (guint num_video_buf, guint num_audio_buf,
 
   fail_if (pipeline == NULL);
 
-  msg = run_pipeline (pipeline, 0, NULL, NULL);
+  msg = run_pipeline (pipeline, 0, NULL, NULL, NULL);
 
   if (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_ERROR)
     dump_error (msg);
@@ -894,7 +1069,7 @@ splitmuxsink_split_by_keyframe (gboolean send_keyframe_request,
   gst_object_unref (srcpad);
   gst_object_unref (enc);
 
-  msg = run_pipeline (pipeline, 0, 0, NULL);
+  msg = run_pipeline (pipeline, 0, 0, NULL, NULL);
 
   if (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_ERROR)
     dump_error (msg);
@@ -969,6 +1144,119 @@ GST_START_TEST (test_splitmuxsink_keyframe_request_less)
 
 GST_END_TEST;
 
+static void
+run_eos_boundary_test (guint num_frames, GstClockTime dts_lag,
+    gboolean with_audio, const GstClockTime * expected_offsets,
+    const GstClockTime * expected_durations)
+{
+  GstElement *pipeline, *appsrc, *sink;
+  GstCaps *caps;
+  GstMessage *msg;
+  gchar *dest_pattern;
+  const GstClockTime base = GST_SECOND;
+  const GstClockTime frame_dur = 100 * GST_MSECOND;
+
+  pipeline = gst_pipeline_new ("splitmux-eos-boundary");
+  appsrc = gst_element_factory_make ("appsrc", "src");
+  sink = gst_element_factory_make ("splitmuxsink", "splitsink");
+  fail_unless (pipeline && appsrc && sink);
+
+  dest_pattern = g_build_filename (tmpdir, "out%05d.mkv", NULL);
+  g_object_set (sink,
+      "location", dest_pattern,
+      "muxer-factory", "matroskamux",
+      "max-size-time", 2 * GST_SECOND, "send-keyframe-requests", FALSE, NULL);
+  g_free (dest_pattern);
+
+  caps = gst_caps_new_simple ("video/x-h264",
+      "stream-format", G_TYPE_STRING, "avc",
+      "alignment", G_TYPE_STRING, "au",
+      "width", G_TYPE_INT, 320, "height", G_TYPE_INT, 240, NULL);
+  g_object_set (appsrc, "format", GST_FORMAT_TIME, "caps", caps, NULL);
+  gst_caps_unref (caps);
+
+  gst_bin_add_many (GST_BIN (pipeline), appsrc, sink, NULL);
+  fail_unless (gst_element_link_pads (appsrc, "src", sink, "video"));
+
+  if (with_audio) {
+    GstElement *audiosrc = gst_element_factory_make ("appsrc", "asrc");
+    GstCaps *acaps;
+
+    fail_unless (audiosrc != NULL);
+    acaps = gst_caps_new_simple ("audio/x-raw",
+        "format", G_TYPE_STRING, "S16LE",
+        "layout", G_TYPE_STRING, "interleaved",
+        "rate", G_TYPE_INT, 8000, "channels", G_TYPE_INT, 1, NULL);
+    g_object_set (audiosrc, "format", GST_FORMAT_TIME, "caps", acaps, NULL);
+    gst_caps_unref (acaps);
+
+    gst_bin_add (GST_BIN (pipeline), audiosrc);
+    fail_unless (gst_element_link_pads (audiosrc, "src", sink, "audio_%u"));
+
+    for (guint i = 0; i < num_frames; i++) {
+      GstBuffer *buf = gst_buffer_new_allocate (NULL, 1600, NULL);
+
+      gst_buffer_memset (buf, 0, 0, 1600);
+      GST_BUFFER_PTS (buf) = base + i * frame_dur;
+      GST_BUFFER_DURATION (buf) = frame_dur;
+      fail_unless_equals_int (gst_app_src_push_buffer (GST_APP_SRC (audiosrc),
+              buf), GST_FLOW_OK);
+    }
+    fail_unless_equals_int (gst_app_src_end_of_stream (GST_APP_SRC (audiosrc)),
+        GST_FLOW_OK);
+  }
+
+  for (guint i = 0; i < num_frames; i++) {
+    GstBuffer *buf = gst_buffer_new_allocate (NULL, 8, NULL);
+
+    gst_buffer_memset (buf, 0, 0, 8);
+    GST_BUFFER_PTS (buf) = base + i * frame_dur;
+    GST_BUFFER_DTS (buf) = base + i * frame_dur - dts_lag;
+    GST_BUFFER_DURATION (buf) = frame_dur;
+    if (i != 0 && i != 10 && i != 20)
+      GST_BUFFER_FLAG_SET (buf, GST_BUFFER_FLAG_DELTA_UNIT);
+
+    fail_unless_equals_int (gst_app_src_push_buffer (GST_APP_SRC (appsrc), buf),
+        GST_FLOW_OK);
+  }
+  fail_unless_equals_int (gst_app_src_end_of_stream (GST_APP_SRC (appsrc)),
+      GST_FLOW_OK);
+
+  msg = run_pipeline (pipeline, 2, expected_offsets, expected_durations,
+      expected_durations);
+  fail_unless (GST_MESSAGE_TYPE (msg) == GST_MESSAGE_EOS);
+  gst_message_unref (msg);
+
+  fail_unless_equals_int (count_files (tmpdir), 2);
+
+  gst_object_unref (pipeline);
+}
+
+GST_START_TEST (test_splitmuxsink_eos_pending_gop_dts_lag)
+{
+  const GstClockTime expected_offsets[2] = { 0, 2 * GST_SECOND };
+  const GstClockTime expected_durations[2] = { 2 * GST_SECOND,
+    200 * GST_MSECOND
+  };
+
+  run_eos_boundary_test (22, 200 * GST_MSECOND, TRUE, expected_offsets,
+      expected_durations);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_splitmuxsink_eos_single_buffer_final_gop)
+{
+  const GstClockTime expected_offsets[2] = { 0, 2 * GST_SECOND };
+  const GstClockTime expected_durations[2] = { 2 * GST_SECOND,
+    100 * GST_MSECOND
+  };
+
+  run_eos_boundary_test (21, 0, FALSE, expected_offsets, expected_durations);
+}
+
+GST_END_TEST;
+
 static Suite *
 splitmuxsink_suite (void)
 {
@@ -978,6 +1266,7 @@ splitmuxsink_suite (void)
   TCase *tc_chain_complex = tcase_create ("complex");
   TCase *tc_chain_mp4_jpeg = tcase_create ("caps_change");
   TCase *tc_chain_keyframe_request = tcase_create ("keyframe_request");
+  TCase *tc_eos_boundary = tcase_create ("eos_boundary");
   gboolean have_theora, have_ogg, have_vorbis, have_matroska, have_qtmux,
       have_jpeg, have_vp8;
 
@@ -1002,6 +1291,7 @@ splitmuxsink_suite (void)
   suite_add_tcase (s, tc_chain_complex);
   suite_add_tcase (s, tc_chain_mp4_jpeg);
   suite_add_tcase (s, tc_chain_keyframe_request);
+  suite_add_tcase (s, tc_eos_boundary);
 
   tcase_add_test (tc_chain_basic, test_splitmuxsink_reuse_simple);
 
@@ -1017,6 +1307,8 @@ splitmuxsink_suite (void)
           tempdir_cleanup);
 
       tcase_add_test (tc_chain, test_splitmuxsink_async);
+      tcase_add_test (tc_chain, test_splitmuxsink_reference_duration);
+      tcase_add_test (tc_chain, test_splitmuxsink_reuse_duration);
     } else {
       GST_INFO ("Skipping tests, missing plugins: matroska and/or vorbis");
     }
@@ -1048,6 +1340,13 @@ splitmuxsink_suite (void)
         test_splitmuxsink_keyframe_request_less);
   } else {
     GST_INFO ("Skipping tests, missing plugins: vp8enc or mp4mux");
+  }
+
+  if (have_matroska) {
+    tcase_add_checked_fixture (tc_eos_boundary, tempdir_setup, tempdir_cleanup);
+    tcase_add_test (tc_eos_boundary, test_splitmuxsink_eos_pending_gop_dts_lag);
+    tcase_add_test (tc_eos_boundary,
+        test_splitmuxsink_eos_single_buffer_final_gop);
   }
 
   return s;

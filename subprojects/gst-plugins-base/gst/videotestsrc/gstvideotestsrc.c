@@ -259,6 +259,7 @@ gst_video_test_src_class_init (GstVideoTestSrcClass * klass)
   GstElementClass *gstelement_class;
   GstBaseSrcClass *gstbasesrc_class;
   GstPushSrcClass *gstpushsrc_class;
+  GParamSpec *pspec;
 
   gobject_class = (GObjectClass *) klass;
   gstelement_class = (GstElementClass *) klass;
@@ -371,11 +372,14 @@ gst_video_test_src_class_init (GstVideoTestSrcClass * klass)
    * Color to use for background color of some patterns.  Default is
    * black (0xff000000).
    */
-  g_object_class_install_property (gobject_class, PROP_BACKGROUND_COLOR,
-      g_param_spec_uint ("background-color", "Background Color",
-          "Background color to use (big-endian ARGB)", 0, G_MAXUINT32,
-          DEFAULT_BACKGROUND_COLOR,
-          G_PARAM_READWRITE | GST_PARAM_CONTROLLABLE | G_PARAM_STATIC_STRINGS));
+  pspec = g_param_spec_uint ("background-color", "Background Color",
+      "Background color to use (big-endian ARGB)", 0, G_MAXUINT32,
+      DEFAULT_BACKGROUND_COLOR,
+      G_PARAM_READWRITE | GST_PARAM_CONTROLLABLE | G_PARAM_STATIC_STRINGS);
+  gst_param_spec_set_kind (pspec, gst_structure_new (GST_PROP_KIND_COLOR,
+          GST_PROP_KIND_FIELD_SUBTYPE, G_TYPE_STRING,
+          GST_PROP_KIND_SUBTYPE_ARGB, NULL));
+  g_object_class_install_property (gobject_class, PROP_BACKGROUND_COLOR, pspec);
 
   g_object_class_install_property (gobject_class, PROP_HORIZONTAL_SPEED,
       g_param_spec_int ("horizontal-speed", "Horizontal Speed",
@@ -1033,8 +1037,20 @@ gst_video_test_src_setcaps (GstBaseSrc * bsrc, GstCaps * caps)
   guint n_lines;
   gint offset;
   gsize line_size;
+  GstCaps *tmpl_caps;
+  gboolean is_subset;
 
   videotestsrc = GST_VIDEO_TEST_SRC (bsrc);
+
+  /* basesrc only validates the caps it picks against what the peer returned
+   * for the CAPS query. If a downstream element ignores the query filter,
+   * we may end up with caps outside of our template (e.g. DMA_DRM, which has
+   * no pack function), so make sure we really can produce them. */
+  tmpl_caps = gst_pad_get_pad_template_caps (GST_BASE_SRC_PAD (bsrc));
+  is_subset = gst_caps_is_subset (caps, tmpl_caps);
+  gst_caps_unref (tmpl_caps);
+  if (!is_subset)
+    goto unsupported_caps_unlocked;
 
   structure = gst_caps_get_structure (caps, 0);
 
@@ -1122,6 +1138,12 @@ unsupported_caps:
   {
     GST_OBJECT_UNLOCK (videotestsrc);
     GST_DEBUG_OBJECT (bsrc, "unsupported caps: %" GST_PTR_FORMAT, caps);
+    return FALSE;
+  }
+unsupported_caps_unlocked:
+  {
+    GST_WARNING_OBJECT (bsrc, "caps not compatible with template: %"
+        GST_PTR_FORMAT, caps);
     return FALSE;
   }
 }
@@ -1275,7 +1297,7 @@ gst_video_test_src_is_seekable (GstBaseSrc * psrc)
 }
 
 static GstFlowReturn
-fill_image (GstPushSrc * psrc, GstBuffer * buffer)
+fill_image (GstPushSrc * psrc, GstBuffer * buffer, GstClockTime pts)
 {
   GstVideoTestSrc *src;
   GstVideoFrame frame;
@@ -1300,7 +1322,7 @@ fill_image (GstPushSrc * psrc, GstBuffer * buffer)
   if (!gst_video_frame_map (&frame, &src->info, buffer, GST_MAP_WRITE))
     goto invalid_frame;
 
-  src->make_image (src, GST_BUFFER_PTS (buffer), &frame);
+  src->make_image (src, pts, &frame);
 
   if ((pal = gst_video_format_get_palette (GST_VIDEO_FRAME_FORMAT (&frame),
               &palsize))) {
@@ -1345,7 +1367,7 @@ gst_video_test_src_fill (GstPushSrc * psrc, GstBuffer * buffer)
     if (src->cached == NULL) {
       src->cached = gst_buffer_new_allocate (NULL, src->info.size, NULL);
 
-      ret = fill_image (GST_PUSH_SRC (src), src->cached);
+      ret = fill_image (GST_PUSH_SRC (src), src->cached, pts);
       if (G_UNLIKELY (ret != GST_FLOW_OK)) {
         g_mutex_unlock (&src->cache_lock);
         goto fill_failed;
@@ -1370,7 +1392,7 @@ gst_video_test_src_fill (GstPushSrc * psrc, GstBuffer * buffer)
     gst_video_frame_unmap (&dframe);
     g_mutex_unlock (&src->cache_lock);
   } else {
-    ret = fill_image (GST_PUSH_SRC (src), buffer);
+    ret = fill_image (GST_PUSH_SRC (src), buffer, pts);
     if (G_UNLIKELY (ret != GST_FLOW_OK))
       goto fill_failed;
   }

@@ -1848,17 +1848,23 @@ gst_adaptive_demux2_stream_mark_prepared (GstAdaptiveDemux2Stream * stream)
 }
 
 /* Called by external threads (manifest input on sinkpad, and seek handling)
- * when it requires the stream to be prepared before they can continue
- * Must be held with the SCHEDULER lock held */
+ * when it requires the stream to be prepared before they can continue.
+ * Must be called with the SCHEDULER lock held. While waiting the SCHEDULER lock
+ * is temporarily dropped and always acquired again before returning.
+ *
+ * Returns FALSE if the stream was stopped already or was stopped while waiting.
+ */
 gboolean
 gst_adaptive_demux2_stream_wait_prepared (GstAdaptiveDemux2Stream * stream)
 {
   GstAdaptiveDemux *demux = stream->demux;
+  GstAdaptiveDemuxLoop *loop = GST_ADAPTIVE_DEMUX_GET_SCHEDULER (demux);
+  gboolean ret;
 
   /* Take a ref on the stream before dropping the scheduler lock, or it might
    * get unreffed beneath us during a state change */
   gst_object_ref (stream);
-  GST_ADAPTIVE_SCHEDULER_UNLOCK (demux);
+  gst_adaptive_demux_loop_wait_begin (loop);
 
   GST_DEBUG_OBJECT (stream, "Waiting for subclass to finish preparing stream");
 
@@ -1866,13 +1872,14 @@ gst_adaptive_demux2_stream_wait_prepared (GstAdaptiveDemux2Stream * stream)
   while (stream->state == GST_ADAPTIVE_DEMUX2_STREAM_STATE_WAITING_PREPARE) {
     g_cond_wait (&stream->prepare_cond, &stream->prepare_lock);
   }
+  ret = stream->state != GST_ADAPTIVE_DEMUX2_STREAM_STATE_STOPPED;
   g_mutex_unlock (&stream->prepare_lock);
 
   GST_DEBUG_OBJECT (stream,
       "Done waiting for subclass to finish preparing stream. State now %d",
       stream->state);
 
-  gboolean ret = GST_ADAPTIVE_SCHEDULER_LOCK (demux);
+  gst_adaptive_demux_loop_wait_end (loop);
   gst_object_unref (stream);
 
   return ret;
@@ -2707,7 +2714,7 @@ gst_adaptive_demux2_stream_update_current_bitrate (GstAdaptiveDemux2Stream *
 {
   guint64 average_bitrate;
   guint64 fragment_bitrate;
-  guint connection_speed, min_bitrate, max_bitrate, target_download_rate;
+  guint connection_speed, target_download_rate;
 
   fragment_bitrate = stream->last_bitrate;
   GST_DEBUG_OBJECT (stream, "Download bitrate is : %" G_GUINT64_FORMAT " bps",
@@ -2743,14 +2750,12 @@ gst_adaptive_demux2_stream_update_current_bitrate (GstAdaptiveDemux2Stream *
   }
 
   connection_speed = demux->connection_speed;
-  min_bitrate = demux->min_bitrate;
-  max_bitrate = demux->max_bitrate;
   GST_OBJECT_UNLOCK (demux);
 
   if (connection_speed) {
     GST_LOG_OBJECT (stream, "connection-speed is set to %u kbps, using it",
         connection_speed / 1000);
-    return connection_speed;
+    return gst_adaptive_demux_clamp_bitrate (demux, connection_speed);
   }
 
   /* No explicit connection_speed, so choose the new variant to use as a
@@ -2774,17 +2779,8 @@ gst_adaptive_demux2_stream_update_current_bitrate (GstAdaptiveDemux2Stream *
   }
 #endif
 
-  if (min_bitrate > 0 && target_download_rate < min_bitrate) {
-    target_download_rate = min_bitrate;
-    GST_LOG_OBJECT (stream, "Bitrate adjusted due to min-bitrate : %u bits/s",
-        min_bitrate);
-  }
-
-  if (max_bitrate > 0 && target_download_rate > max_bitrate) {
-    target_download_rate = max_bitrate;
-    GST_LOG_OBJECT (stream, "Bitrate adjusted due to max-bitrate : %u bits/s",
-        max_bitrate);
-  }
+  target_download_rate =
+      gst_adaptive_demux_clamp_bitrate (demux, target_download_rate);
 
   GST_DEBUG_OBJECT (stream, "Returning target download rate of %u bps",
       target_download_rate);

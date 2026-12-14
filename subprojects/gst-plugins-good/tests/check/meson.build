@@ -26,6 +26,7 @@ good_tests = [
   [ 'elements/audiopanorama', get_option('audiofx').disabled(), [gstfft_dep] ],
   [ 'elements/audiowsincband', get_option('audiofx').disabled(), [gstfft_dep] ],
   [ 'elements/audiowsinclimit', get_option('audiofx').disabled(), [gstfft_dep] ],
+  [ 'elements/scaletempo', get_option('audiofx').disabled()],
   [ 'elements/alphacolor', get_option('alpha').disabled()],
   [ 'elements/alpha', get_option('alpha').disabled()],
   [ 'elements/avimux', get_option('avi').disabled(), [gstriff_dep] ],
@@ -54,9 +55,13 @@ good_tests = [
   [ 'elements/matroskamux', get_option('matroska').disabled(), [gstriff_dep] ],
   [ 'elements/matroskaparse', get_option('matroska').disabled(), [gstriff_dep] ],
   [ 'elements/multifile', get_option('multifile').disabled()],
+  [ 'elements/parsebin',
+    get_option('audioparsers').disabled() or get_option('id3demux').disabled() ],
+  [ 'elements/pngdec', not libpng_dep.found() ],
   [ 'elements/splitmuxsink', get_option('multifile').disabled()],
   [ 'elements/splitmuxsinktimecode', get_option('multifile').disabled()],
   [ 'elements/splitmuxsrc', get_option('multifile').disabled()],
+  [ 'elements/pulse', not libpulse_dep.found() ],
   [ 'elements/qtmux', get_option('isomp4').disabled(), [gstriff_dep, zlib_dep] ],
   [ 'elements/qtdemux', get_option('isomp4').disabled(), [gstriff_dep, zlib_dep] ],
   [ 'elements/rganalysis', get_option('replaygain').disabled()],
@@ -100,6 +105,7 @@ if not get_option('rtp').disabled() and not get_option('rtpmanager').disabled()
     [ 'elements/rtpopus' ],
     [ 'elements/rtppassthrough' ],
     [ 'elements/rtpvp8' ],
+    [ 'elements/rtpxiph' ],
     [ 'elements/rtpvp9' ],
     [ 'elements/rtpbin' ],
     [ 'elements/rtpbin_buffer_list' ],
@@ -109,6 +115,9 @@ if not get_option('rtp').disabled() and not get_option('rtpmanager').disabled()
     [ 'elements/rtphdrextsdes', false, [gstrtp_dep, gstsdp_dep] ],
     [ 'elements/rtpjitterbuffer' ],
     [ 'elements/rtpjpeg' ],
+    [ 'elements/rtpj2k' ],
+    [ 'elements/rtpmp4g' ],
+
     [ 'elements/rtptimerqueue', false, [gstrtp_dep],
       ['../../gst/rtpmanager/rtptimerqueue.c']],
 
@@ -151,6 +160,8 @@ if host_machine.system() != 'windows'
     [ 'elements/vp8enc', not vpx_dep.found() or not have_vp8_encoder ],
     [ 'elements/vp8dec', not vpx_dep.found() or not have_vp8_decoder ],
     [ 'elements/vp9dec', not vpx_dep.found() or not have_vp9_decoder or not have_vp9_encoder ],
+    [ 'elements/vpxalphadecodebin', not vpx_dep.found(), [], [],
+      ['codecalpha', 'videoparsersbad'] ],
     [ 'elements/vp9enc', not vpx_dep.found() or not have_vp9_encoder ],
     [ 'pipelines/lame', not lame_dep.found() ],
     [ 'elements/wavpackdec', not wavpack_dep.found() ],
@@ -199,10 +210,12 @@ gst_plugin_scanner_path = join_paths(gst_plugin_scanner_dir, 'gst-plugin-scanner
 #   gst-launch fakesrc ! alsasink device="hw:2"
 #
 # need a way to figure out value for the device property
+#
+# interleave, videomixer: Would fail because of deprecation warnings
 state_ignore_elements = '''autoaudiosrc autoaudiosink autovideosrc
  autovideosink cairotextoverlay gtkglsink gtksink jackaudiosrc
  jackaudiosink osssrc osssink osxaudiosink osxaudiosrc osxvideosrc osxvideosink
- pulsesink pulsesrc pulsemixer v4l2src'''
+ pulsesink pulsesrc pulsemixer v4l2src interleave videomixer'''
 
 # FIXME: check, also + PTHREAD_CFLAGS
 test_deps = [gst_dep, gstbase_dep, gstnet_dep, gstcheck_dep, gstaudio_dep,
@@ -215,14 +228,15 @@ foreach t : good_tests
   test_name = t.get(0).underscorify()
   extra_sources = t.get(3, [ ])
   extra_deps = t.get(2, [ ])
+  plugin_loading_whitelist = ['gstreamer', 'gst-plugins-base', 'timecode',
+    'gst-plugins-good@' + meson.project_build_root()] + t.get(4, [ ])
   skip_test = t.get(1, false)
   if not skip_test
     env = environment()
     env.set('GST_PLUGIN_SYSTEM_PATH_1_0', '')
     env.set('GST_STATE_IGNORE_ELEMENTS', state_ignore_elements)
     env.set('CK_DEFAULT_TIMEOUT', '20')
-    env.set('GST_PLUGIN_LOADING_WHITELIST', 'gstreamer', 'gst-plugins-base',
-      'timecode', 'gst-plugins-good@' + meson.project_build_root())
+    env.set('GST_PLUGIN_LOADING_WHITELIST', plugin_loading_whitelist)
     env.set('GST_PLUGIN_PATH_1_0', [meson.global_build_root()] + pluginsdirs)
     env.set('GSETTINGS_BACKEND', 'memory')
 

@@ -42,13 +42,9 @@
 #include <gst/allocators/gstdmabuf.h>
 #include <gst/allocators/gstudmabufallocator.h>
 #include <gst/video/gstvideodmabufpool.h>
-#ifdef HAVE_LIBDRM
-#include <drm_fourcc.h>
 #endif
-#else
-/* to avoid ifdef in _gst_gl_upload_set_caps_unlocked() */
-#define DRM_FORMAT_MOD_LINEAR  0ULL
-#endif
+
+#include "ext/drm_fourcc.h"
 
 #if GST_GL_HAVE_VIV_DIRECTVIV
 #include <gst/allocators/gstphysmemory.h>
@@ -2292,7 +2288,7 @@ static const UploadMethod _upload_meta_upload = {
 
 struct RawUploadFrame
 {
-  gint ref_count;
+  gatomicrefcount ref_count;
   GstVideoFrame frame;
 };
 
@@ -2317,7 +2313,7 @@ _raw_upload_frame_new (struct RawUpload *raw, GstBuffer * buffer)
     return NULL;
 
   frame = g_new (struct RawUploadFrame, 1);
-  frame->ref_count = 1;
+  g_atomic_ref_count_init (&frame->ref_count);
   vframe = &frame->frame;
 
   if (!gst_video_frame_map (vframe, &raw->upload->priv->in_info,
@@ -2345,13 +2341,13 @@ _raw_upload_frame_new (struct RawUpload *raw, GstBuffer * buffer)
 static void
 _raw_upload_frame_ref (struct RawUploadFrame *frame)
 {
-  g_atomic_int_inc (&frame->ref_count);
+  g_atomic_ref_count_inc (&frame->ref_count);
 }
 
 static void
 _raw_upload_frame_unref (struct RawUploadFrame *frame)
 {
-  if (g_atomic_int_dec_and_test (&frame->ref_count)) {
+  if (g_atomic_ref_count_dec (&frame->ref_count)) {
     gst_video_frame_unmap (&frame->frame);
     g_free (frame);
   }
@@ -3981,7 +3977,7 @@ _gst_gl_upload_set_caps_unlocked (GstGLUpload * upload, GstCaps * in_caps,
   } else {
     gst_video_info_from_caps (&upload->priv->in_info, in_caps);
     gst_video_info_dma_drm_from_video_info (&upload->priv->in_info_drm,
-        &upload->priv->in_info, DRM_FORMAT_MOD_LINEAR);
+        &upload->priv->in_info, DRM_FORMAT_MOD_INVALID);
   }
   gst_video_info_from_caps (&upload->priv->out_info, out_caps);
 

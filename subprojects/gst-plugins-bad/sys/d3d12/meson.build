@@ -15,6 +15,7 @@ d3d12_sources = [
   'gstd3d12h264dec.cpp',
   'gstd3d12h264enc.cpp',
   'gstd3d12h265dec.cpp',
+  'gstd3d12h265enc.cpp',
   'gstd3d12ipc.cpp',
   'gstd3d12ipcclient.cpp',
   'gstd3d12ipcserver.cpp',
@@ -166,7 +167,7 @@ if not d3d12_wgc_option.disabled()
     #include<windows.h>
     #include<winstring.h>
     #include<roapi.h>
-    #include<windows.graphics.capture.h>,
+    #include<windows.graphics.capture.h>
     #include<windows.graphics.capture.interop.h>
     #include<windows.graphics.directx.direct3d11.h>
     #include<windows.graphics.directx.direct3d11.interop.h>
@@ -178,6 +179,14 @@ if not d3d12_wgc_option.disabled()
     ComPtr<IGraphicsCaptureSession> session;
     ComPtr<IGraphicsCaptureSession2> session2;
     ComPtr<IGraphicsCaptureSession3> session3;
+    typedef ABI::Windows::Foundation::__FITypedEventHandler_2_Windows__CGraphics__CCapture__CDirect3D11CaptureFramePool_IInspectable_t
+        IFrameArrivedHandler;
+    typedef ABI::Windows::Foundation::__FITypedEventHandler_2_Windows__CGraphics__CCapture__CGraphicsCaptureItem_IInspectable_t
+        IItemClosedHandler;
+    class WgcHandler : public RuntimeClass<RuntimeClassFlags<ClassicCom>,
+        FtmBase, IFrameArrivedHandler, IItemClosedHandler>
+    {
+    };
     ''',
     name: 'Windows Graphics Capture support in Windows SDK')
 

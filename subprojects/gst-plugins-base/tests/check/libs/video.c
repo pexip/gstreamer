@@ -35,6 +35,7 @@
 #include <gst/video/gstvideometa.h>
 #include <gst/video/video-overlay-composition.h>
 #include <string.h>
+#include "ext/drm_fourcc.h"
 
 /* These are from the current/old videotestsrc; we check our new public API
  * in libgstvideo against the old one to make sure the sizes and offsets
@@ -1912,8 +1913,8 @@ GST_START_TEST (test_overlay_composition)
       GST_VIDEO_OVERLAY_FORMAT_FLAG_NONE);
   stride = 4 * w;
   fail_unless (gst_buffer_get_size (pix1) > ((h - 1) * stride + (w * 4) - 1),
-      "size %u vs. last pixel offset %u", gst_buffer_get_size (pix1),
-      ((h - 1) * stride + (w * 4) - 1));
+      "size %" G_GSIZE_FORMAT " vs. last pixel offset %u",
+      gst_buffer_get_size (pix1), ((h - 1) * stride + (w * 4) - 1));
   gst_buffer_extract (pix1, ((h - 1) * stride + (w * 4) - 1), &val, 1);
   fail_unless_equals_int (val, 0);
 
@@ -1928,8 +1929,8 @@ GST_START_TEST (test_overlay_composition)
       GST_VIDEO_OVERLAY_FORMAT_FLAG_NONE);
   stride = 4 * w;
   fail_unless (gst_buffer_get_size (pix2) > ((h - 1) * stride + (w * 4) - 1),
-      "size %u vs. last pixel offset %u", gst_buffer_get_size (pix1),
-      ((h - 1) * stride + (w * 4) - 1));
+      "size %" G_GSIZE_FORMAT " vs. last pixel offset %u",
+      gst_buffer_get_size (pix2), ((h - 1) * stride + (w * 4) - 1));
   gst_buffer_extract (pix2, ((h - 1) * stride + (w * 4) - 1), &val, 1);
   fail_unless_equals_int (val, 0);
 
@@ -1986,8 +1987,8 @@ GST_START_TEST (test_overlay_composition)
 
   /* touch last byte */
   fail_unless (gst_buffer_get_size (pix1) > ((h - 1) * stride + (w * 4) - 1),
-      "size %u vs. last pixel offset %u", gst_buffer_get_size (pix1),
-      ((h - 1) * stride + (w * 4) - 1));
+      "size %" G_GSIZE_FORMAT " vs. last pixel offset %u",
+      gst_buffer_get_size (pix1), ((h - 1) * stride + (w * 4) - 1));
   gst_buffer_extract (pix1, ((h - 1) * stride + (w * 4) - 1), &val, 1);
   fail_unless_equals_int (val, 0);
 
@@ -3121,6 +3122,62 @@ run_video_color_convert (ColorType in_type, ColorType out_type)
 GST_START_TEST (test_video_color_convert_rgb_rgb)
 {
   run_video_color_convert (RGB, RGB);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_video_color_convert_rgb_rgb_clip_matrix)
+{
+  GstVideoInfo src_info;
+  GstVideoInfo dst_info;
+  GstBuffer *src_buf, *dst_buf;
+  GstVideoFrame src_frame;
+  GstVideoFrame dst_frame;
+  GstVideoConverter *convert;
+
+  fail_unless (gst_video_info_set_format (&src_info,
+          GST_VIDEO_FORMAT_ARGB, 1, 1));
+
+  src_info.colorimetry.range = GST_VIDEO_COLOR_RANGE_16_235;
+
+  src_buf = gst_buffer_new_and_alloc (src_info.size);
+  fail_unless (gst_video_frame_map (&src_frame, &src_info,
+          src_buf, GST_MAP_READWRITE));
+  {
+    // Limited range red
+    const guint8 argb[] = { 0xff, 0xeb, 0x10, 0x10 };
+    gpointer data[GST_VIDEO_MAX_PLANES] = { NULL, };
+    gint stride[GST_VIDEO_MAX_PLANES] = { 0, };
+
+    data[0] = GST_VIDEO_FRAME_PLANE_DATA (&src_frame, 0);
+    stride[0] = GST_VIDEO_FRAME_PLANE_STRIDE (&src_frame, 0);
+
+    src_info.finfo->pack_func (src_info.finfo, GST_VIDEO_PACK_FLAG_NONE,
+        (gpointer) argb, sizeof (argb), data, stride,
+        GST_VIDEO_CHROMA_SITE_UNKNOWN, 0, 1);
+  }
+
+  fail_unless (gst_video_info_set_format (&dst_info,
+          GST_VIDEO_FORMAT_ARGB, 1, 1));
+
+  dst_info.colorimetry.range = GST_VIDEO_COLOR_RANGE_0_255;
+
+  dst_buf = gst_buffer_new_and_alloc (dst_info.size);
+  gst_buffer_memset (dst_buf, 0, 0, dst_info.size);
+
+  fail_unless (gst_video_frame_map (&dst_frame, &dst_info,
+          dst_buf, GST_MAP_READWRITE));
+  convert = gst_video_converter_new (&src_info, &dst_info, NULL);
+
+  gst_video_converter_frame (convert, &src_frame, &dst_frame);
+
+  assert_equals_int (((guint8 *) dst_frame.data[0])[1], 0xff);
+
+  gst_video_frame_unmap (&dst_frame);
+  gst_buffer_unref (dst_buf);
+  gst_video_converter_free (convert);
+  gst_video_frame_unmap (&src_frame);
+  gst_buffer_unref (src_buf);
 }
 
 GST_END_TEST;
@@ -4718,6 +4775,122 @@ GST_START_TEST (test_video_extrapolate_stride)
 
 GST_END_TEST;
 
+GST_START_TEST (test_video_frame_check_tightly_packed)
+{
+  GstVideoInfo info;
+  GstBuffer *buf;
+  GstVideoFrame frame;
+  gboolean packed = FALSE;
+
+  /* RGBA's default stride (width * 4) never has row padding. */
+  fail_unless (gst_video_info_set_format (&info, GST_VIDEO_FORMAT_RGBA, 8, 4));
+  buf = gst_buffer_new_and_alloc (info.size);
+
+  fail_unless (gst_video_frame_map (&frame, &info, buf, GST_MAP_READ));
+  fail_unless (gst_video_frame_check_tightly_packed (&frame, &packed));
+  fail_unless (packed);
+  gst_video_frame_unmap (&frame);
+
+  gst_buffer_unref (buf);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_video_frame_check_tightly_packed_on_row_padded)
+{
+  GstVideoInfo info;
+  GstBuffer *buf;
+  GstVideoFrame frame;
+  gboolean packed = FALSE;
+
+  /* GRAY8's default stride is rounded up to a multiple of 4, so a width
+   * that isn't already a multiple of 4 has row padding. */
+  fail_unless (gst_video_info_set_format (&info, GST_VIDEO_FORMAT_GRAY8, 6, 4));
+  fail_unless_equals_int (info.stride[0], 8);
+  buf = gst_buffer_new_and_alloc (info.size);
+
+  fail_unless (gst_video_frame_map (&frame, &info, buf, GST_MAP_READ));
+  fail_unless (gst_video_frame_check_tightly_packed (&frame, &packed));
+  fail_if (packed);
+  gst_video_frame_unmap (&frame);
+
+  gst_buffer_unref (buf);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_video_frame_check_tightly_packed_on_plane_offset)
+{
+  GstVideoInfo info;
+  GstBuffer *buf;
+  GstVideoFrame frame;
+  gboolean packed = FALSE;
+
+  fail_unless (gst_video_info_set_format (&info, GST_VIDEO_FORMAT_I420, 4, 3));
+  fail_unless_equals_int (info.stride[0], 4);
+  fail_unless_equals_int (info.offset[1], 16);
+  buf = gst_buffer_new_and_alloc (info.size);
+
+  fail_unless (gst_video_frame_map (&frame, &info, buf, GST_MAP_READ));
+  fail_unless (gst_video_frame_check_tightly_packed (&frame, &packed));
+  fail_if (packed);
+  gst_video_frame_unmap (&frame);
+
+  gst_buffer_unref (buf);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_video_frame_check_tightly_packed_on_row_and_plane_padded)
+{
+  GstVideoInfo info;
+  GstBuffer *buf;
+  GstVideoFrame frame;
+  gboolean packed = FALSE;
+
+  fail_unless (gst_video_info_set_format (&info, GST_VIDEO_FORMAT_I420, 5, 3));
+  fail_unless_equals_int (info.stride[0], 8);
+  fail_unless_equals_int (info.offset[1], 32);
+  buf = gst_buffer_new_and_alloc (info.size);
+
+  fail_unless (gst_video_frame_map (&frame, &info, buf, GST_MAP_READ));
+  fail_unless (gst_video_frame_check_tightly_packed (&frame, &packed));
+  fail_if (packed);
+  gst_video_frame_unmap (&frame);
+
+  gst_buffer_unref (buf);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_video_frame_check_tightly_packed_unsupported)
+{
+  static const GstVideoFormat formats[] = {
+    GST_VIDEO_FORMAT_v210,      /* complex */
+    GST_VIDEO_FORMAT_RGB8P,     /* paletted */
+    GST_VIDEO_FORMAT_NV12_4L4,  /* tiled */
+  };
+  guint i;
+
+  for (i = 0; i < G_N_ELEMENTS (formats); i++) {
+    GstVideoInfo info;
+    GstBuffer *buf;
+    GstVideoFrame frame;
+    gboolean packed = TRUE;
+
+    fail_unless (gst_video_info_set_format (&info, formats[i], 48, 16));
+    buf = gst_buffer_new_and_alloc (info.size);
+
+    fail_unless (gst_video_frame_map (&frame, &info, buf, GST_MAP_READ));
+    fail_if (gst_video_frame_check_tightly_packed (&frame, &packed));
+    gst_video_frame_unmap (&frame);
+
+    gst_buffer_unref (buf);
+  }
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_auto_video_frame_unmap)
 {
 #ifdef g_auto
@@ -4810,9 +4983,10 @@ GST_START_TEST (test_info_dma_drm)
   fail_unless (gst_video_info_from_caps (&info, caps));
   fail_unless (GST_VIDEO_INFO_FORMAT (&info) == GST_VIDEO_FORMAT_DMA_DRM);
   fail_unless (gst_video_info_dma_drm_from_caps (&drm_info, caps));
-  fail_unless (drm_info.drm_fourcc == 0x3231564e
-      && drm_info.drm_modifier == 0x100000000000002);
+  fail_unless (drm_info.drm_fourcc == DRM_FORMAT_NV12
+      && drm_info.drm_modifier == I915_FORMAT_MOD_Y_TILED);
 
+  /* No native format for this modifier, fallback to linear format */
   fail_unless (gst_video_info_dma_drm_to_video_info (&drm_info, &info));
   fail_unless (GST_VIDEO_INFO_FORMAT (&info) == GST_VIDEO_FORMAT_NV12);
 
@@ -4822,6 +4996,10 @@ GST_START_TEST (test_info_dma_drm)
   gst_caps_unref (caps);
   gst_caps_unref (ncaps);
 
+  /* No native format for this fourcc */
+  drm_info.drm_fourcc = GST_MAKE_FOURCC ('Z', 'Z', 'Z', 'Z');
+  fail_if (gst_video_info_dma_drm_to_video_info (&drm_info, &info));
+
   caps = gst_caps_from_string (invaliddrm_str);
   fail_if (gst_video_info_dma_drm_from_caps (&drm_info, caps));
   gst_caps_unref (caps);
@@ -4829,8 +5007,8 @@ GST_START_TEST (test_info_dma_drm)
   fail_unless (gst_video_info_set_format (&vinfo,
           GST_VIDEO_FORMAT_NV12, 16, 16));
   drm_info.vinfo = vinfo;
-  drm_info.drm_fourcc = 0x3231564e;
-  drm_info.drm_modifier = 0x100000000000002;
+  drm_info.drm_fourcc = DRM_FORMAT_NV12;
+  drm_info.drm_modifier = I915_FORMAT_MOD_Y_TILED;
   ncaps = gst_video_info_dma_drm_to_caps (&drm_info);
   fail_unless (ncaps);
   /* remove some fields unrelated to this test. */
@@ -4842,14 +5020,75 @@ GST_START_TEST (test_info_dma_drm)
   gst_caps_unref (caps);
   gst_caps_unref (ncaps);
 
-  fail_unless (gst_video_info_dma_drm_from_video_info (&drm_info, &vinfo, 0));
+  fail_unless (gst_video_info_dma_drm_from_video_info (&drm_info, &vinfo,
+          DRM_FORMAT_MOD_LINEAR));
   fail_unless (GST_VIDEO_INFO_FORMAT (&drm_info.vinfo) ==
       GST_VIDEO_FORMAT_NV12);
 
   fail_unless (gst_video_info_dma_drm_from_video_info (&drm_info, &vinfo,
-          0x100000000000002));
+          I915_FORMAT_MOD_Y_TILED));
   fail_unless (GST_VIDEO_INFO_FORMAT (&drm_info.vinfo) ==
       GST_VIDEO_FORMAT_DMA_DRM);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_info_dma_drm_from_video_info)
+{
+  /* Fields unrelated to the memory layout are kept when converting to a
+   * non linear DMA_DRM format */
+  GstVideoInfoDmaDrm drm_info;
+  GstVideoInfo vinfo, info;
+
+  fail_unless (gst_video_info_set_format (&vinfo,
+          GST_VIDEO_FORMAT_NV12, 1920, 1080));
+  fail_unless (gst_video_colorimetry_from_string (&vinfo.colorimetry, "bt601"));
+  vinfo.chroma_site = GST_VIDEO_CHROMA_SITE_JPEG;
+  vinfo.fps_n = 30;
+  vinfo.fps_d = 1;
+  vinfo.par_n = 4;
+  vinfo.par_d = 3;
+
+  fail_unless (gst_video_info_dma_drm_from_video_info (&drm_info, &vinfo,
+          I915_FORMAT_MOD_Y_TILED));
+  fail_unless (GST_VIDEO_INFO_FORMAT (&drm_info.vinfo) ==
+      GST_VIDEO_FORMAT_DMA_DRM);
+  fail_unless_equals_int (GST_VIDEO_INFO_PLANE_STRIDE (&drm_info.vinfo, 0), 0);
+  fail_unless_equals_int (GST_VIDEO_INFO_PLANE_OFFSET (&drm_info.vinfo, 1), 0);
+  fail_unless_equals_int (GST_VIDEO_INFO_SIZE (&drm_info.vinfo), 0);
+
+  /* No native format for this modifier, fallback to linear format */
+  fail_unless (gst_video_info_dma_drm_to_video_info (&drm_info, &info));
+  fail_unless (GST_VIDEO_INFO_FORMAT (&info) == GST_VIDEO_FORMAT_NV12);
+  fail_unless_equals_int (GST_VIDEO_INFO_PLANE_STRIDE (&info, 0),
+      GST_VIDEO_INFO_PLANE_STRIDE (&vinfo, 0));
+  fail_unless_equals_int (GST_VIDEO_INFO_PLANE_OFFSET (&info, 1),
+      GST_VIDEO_INFO_PLANE_OFFSET (&vinfo, 1));
+  fail_unless_equals_int (GST_VIDEO_INFO_SIZE (&info),
+      GST_VIDEO_INFO_SIZE (&vinfo));
+  fail_unless (gst_video_colorimetry_matches (&info.colorimetry, "bt601"));
+  fail_unless_equals_int (info.chroma_site, GST_VIDEO_CHROMA_SITE_JPEG);
+  fail_unless_equals_int (info.fps_n, 30);
+  fail_unless_equals_int (info.fps_d, 1);
+  fail_unless_equals_int (info.par_n, 4);
+  fail_unless_equals_int (info.par_d, 3);
+
+  /* Native non-linear format can be converted to linear */
+  fail_unless (gst_video_info_set_format (&vinfo,
+          GST_VIDEO_FORMAT_NV12_4L4, 1920, 1080));
+  fail_unless (gst_video_info_dma_drm_from_video_info (&drm_info, &vinfo,
+          DRM_FORMAT_MOD_LINEAR));
+  fail_unless (GST_VIDEO_INFO_FORMAT (&drm_info.vinfo) ==
+      GST_VIDEO_FORMAT_NV12);
+
+  /* DRM_FORMAT_MOD_INVALID preserves the native non-linear format */
+  fail_unless (gst_video_info_dma_drm_from_video_info (&drm_info, &vinfo,
+          DRM_FORMAT_MOD_INVALID));
+  fail_unless (GST_VIDEO_INFO_FORMAT (&drm_info.vinfo) ==
+      GST_VIDEO_FORMAT_NV12_4L4);
+  fail_unless_equals_int (drm_info.drm_fourcc, DRM_FORMAT_NV12);
+  fail_unless_equals_uint64 (drm_info.drm_modifier,
+      DRM_FORMAT_MOD_VIVANTE_TILED);
 }
 
 GST_END_TEST;
@@ -5631,21 +5870,41 @@ GST_START_TEST (test_video_meta_transform_matrix_rotation_45)
 GST_END_TEST;
 
 static void
-unpack_u8_pixel (const GstVideoFrame * frame, gint x, gint y, guint8 pixel[4])
+unpack_border_test_pixel (const GstVideoFrame * frame, gint x, gint y,
+    guint16 pixel[4])
 {
-  frame->info.finfo->unpack_func (frame->info.finfo,
-      GST_VIDEO_PACK_FLAG_NONE, pixel, frame->data, frame->info.stride,
-      x, y, 1);
+  const GstVideoFormatInfo *finfo = frame->info.finfo;
+  const GstVideoFormatInfo *unpack_finfo =
+      gst_video_format_get_info (finfo->unpack_format);
+  guint8 pixel_u8[4];
+  gpointer unpacked = unpack_finfo->bits == 8 ? (gpointer) pixel_u8 : pixel;
+
+  finfo->unpack_func (finfo, GST_VIDEO_PACK_FLAG_NONE, unpacked,
+      frame->data, frame->info.stride, x, y, 1);
+
+  if (unpack_finfo->bits == 8) {
+    for (guint i = 0; i < G_N_ELEMENTS (pixel_u8); i++)
+      pixel[i] = pixel_u8[i];
+  }
 }
 
 GST_START_TEST (test_video_convert_border_color)
 {
-  const GstVideoFormat formats[] = {
-    GST_VIDEO_FORMAT_RGBA,
-    GST_VIDEO_FORMAT_AYUV,
-    GST_VIDEO_FORMAT_GRAY8,
-  };
   const guint32 border_argb = 0xff4080c0;
+  const guint32 border_yuv = 0xff000000;
+  const struct
+  {
+    GstVideoFormat format;
+    guint32 border_argb;
+  } cases[] = {
+    {GST_VIDEO_FORMAT_RGBA, border_argb},
+    {GST_VIDEO_FORMAT_AYUV, border_argb},
+    {GST_VIDEO_FORMAT_GRAY8, border_argb},
+    {GST_VIDEO_FORMAT_RGB10A2_LE, border_argb},
+    {GST_VIDEO_FORMAT_RGBA64_LE, border_argb},
+    {GST_VIDEO_FORMAT_I422_10LE, border_yuv},
+    {GST_VIDEO_FORMAT_AYUV64, border_yuv},
+  };
   GstVideoInfo src_info;
   GstVideoFrame src_frame;
   GstBuffer *src_buf;
@@ -5658,9 +5917,19 @@ GST_START_TEST (test_video_convert_border_color)
   fail_unless (gst_video_frame_map (&src_frame, &src_info,
           src_buf, GST_MAP_READWRITE));
 
-  {
-    /* Fill source ARGB */
-    const guint8 argb[] = { 0xff, 0x40, 0x80, 0xc0 };
+  for (i = 0; i < G_N_ELEMENTS (cases); i++) {
+    GstVideoFormat format = cases[i].format;
+    guint32 color = cases[i].border_argb;
+    GstVideoInfo ref_info, out_info;
+    GstVideoFrame ref_frame, out_frame;
+    GstBuffer *ref_buf, *out_buf;
+    GstVideoConverter *convert;
+    guint16 ref[4], border[4];
+    guint c;
+    const guint8 argb[] = {
+      (guint8) (color >> 24), (guint8) (color >> 16),
+      (guint8) (color >> 8), (guint8) color,
+    };
     gpointer data[GST_VIDEO_MAX_PLANES] = { NULL, };
     gint stride[GST_VIDEO_MAX_PLANES] = { 0, };
 
@@ -5670,18 +5939,9 @@ GST_START_TEST (test_video_convert_border_color)
     src_info.finfo->pack_func (src_info.finfo, GST_VIDEO_PACK_FLAG_NONE,
         (gpointer) argb, sizeof (argb), data, stride,
         GST_VIDEO_CHROMA_SITE_UNKNOWN, 0, 1);
-  }
-
-  for (i = 0; i < G_N_ELEMENTS (formats); i++) {
-    GstVideoInfo ref_info, out_info;
-    GstVideoFrame ref_frame, out_frame;
-    GstBuffer *ref_buf, *out_buf;
-    GstVideoConverter *convert;
-    guint8 ref[4], border[4];
-    guint c;
 
     /* 1st path, src -> test format to get the computed border color value */
-    fail_unless (gst_video_info_set_format (&ref_info, formats[i], 1, 1));
+    fail_unless (gst_video_info_set_format (&ref_info, format, 1, 1));
 
     ref_buf = gst_buffer_new_and_alloc (ref_info.size);
     fail_unless (gst_video_frame_map (&ref_frame, &ref_info,
@@ -5693,8 +5953,8 @@ GST_START_TEST (test_video_convert_border_color)
     gst_video_converter_frame (convert, &src_frame, &ref_frame);
     gst_video_converter_free (convert);
 
-    /* 2nd path, do actual conversion with border enabled */
-    fail_unless (gst_video_info_set_format (&out_info, formats[i], 3, 3));
+    /* Keep the left border aligned to a full chroma sample for I422. */
+    fail_unless (gst_video_info_set_format (&out_info, format, 4, 3));
 
     out_buf = gst_buffer_new_and_alloc (out_info.size);
     gst_buffer_memset (out_buf, 0, 0, out_info.size);
@@ -5704,12 +5964,11 @@ GST_START_TEST (test_video_convert_border_color)
 
     convert = gst_video_converter_new (&src_info, &out_info,
         gst_structure_new ("options",
-            GST_VIDEO_CONVERTER_OPT_DEST_X, G_TYPE_INT, 1,
+            GST_VIDEO_CONVERTER_OPT_DEST_X, G_TYPE_INT, 2,
             GST_VIDEO_CONVERTER_OPT_DEST_Y, G_TYPE_INT, 1,
             GST_VIDEO_CONVERTER_OPT_DEST_WIDTH, G_TYPE_INT, 1,
             GST_VIDEO_CONVERTER_OPT_DEST_HEIGHT, G_TYPE_INT, 1,
-            GST_VIDEO_CONVERTER_OPT_BORDER_ARGB, G_TYPE_UINT,
-            border_argb, NULL));
+            GST_VIDEO_CONVERTER_OPT_BORDER_ARGB, G_TYPE_UINT, color, NULL));
     fail_unless (convert);
 
     gst_video_converter_frame (convert, &src_frame, &out_frame);
@@ -5717,11 +5976,11 @@ GST_START_TEST (test_video_convert_border_color)
 
     /* compare color values between reference (converted via normal conversion
      * path) and produced borders */
-    unpack_u8_pixel (&ref_frame, 0, 0, ref);
-    unpack_u8_pixel (&out_frame, 0, 1, border);
+    unpack_border_test_pixel (&ref_frame, 0, 0, ref);
+    unpack_border_test_pixel (&out_frame, 0, 1, border);
     for (c = 0; c < 4; c++) {
       fail_unless (ref[c] == border[c], "%s comp %u, ref %u, border %u",
-          gst_video_format_to_string (formats[i]), c, ref[c], border[c]);
+          gst_video_format_to_string (format), c, ref[c], border[c]);
     }
 
     gst_video_frame_unmap (&out_frame);
@@ -5884,6 +6143,7 @@ video_suite (void)
   tcase_add_test (tc_chain, test_video_chroma_site);
   tcase_add_test (tc_chain, test_video_scaler);
   tcase_add_test (tc_chain, test_video_color_convert_rgb_rgb);
+  tcase_add_test (tc_chain, test_video_color_convert_rgb_rgb_clip_matrix);
   tcase_add_test (tc_chain, test_video_color_convert_rgb_yuv);
   tcase_add_test (tc_chain, test_video_color_convert_yuv_yuv);
   tcase_add_test (tc_chain, test_video_color_convert_yuv_rgb);
@@ -5906,9 +6166,18 @@ video_suite (void)
   tcase_add_test (tc_chain, test_video_flags);
   tcase_add_test (tc_chain, test_video_make_raw_caps);
   tcase_add_test (tc_chain, test_video_extrapolate_stride);
+  tcase_add_test (tc_chain, test_video_frame_check_tightly_packed);
+  tcase_add_test (tc_chain,
+      test_video_frame_check_tightly_packed_on_row_padded);
+  tcase_add_test (tc_chain,
+      test_video_frame_check_tightly_packed_on_plane_offset);
+  tcase_add_test (tc_chain, test_video_frame_check_tightly_packed_unsupported);
+  tcase_add_test (tc_chain,
+      test_video_frame_check_tightly_packed_on_row_and_plane_padded);
   tcase_add_test (tc_chain, test_auto_video_frame_unmap);
   tcase_add_test (tc_chain, test_video_color_primaries_equivalent);
   tcase_add_test (tc_chain, test_info_dma_drm);
+  tcase_add_test (tc_chain, test_info_dma_drm_from_video_info);
   tcase_add_test (tc_chain, test_info_ahb_fmt);
   tcase_add_test (tc_chain, test_video_meta_serialize);
   tcase_add_test (tc_chain, test_video_meta_deserialize);

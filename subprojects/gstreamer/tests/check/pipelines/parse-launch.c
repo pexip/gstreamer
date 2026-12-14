@@ -534,7 +534,14 @@ typedef struct _GstParseTestElement
   GstBin parent;
 
   GstElement *fakesrc;
+  guint uint_prop;
 } GstParseTestElement;
+
+enum
+{
+  PROP_0,
+  PROP_UINT_PROP,
+};
 
 typedef struct _GstParseTestElementClass
 {
@@ -552,9 +559,52 @@ gst_parse_test_element_change_state (GstElement * element,
     GstStateChange transition);
 
 static void
+gst_parse_test_element_set_property (GObject * object, guint prop_id,
+    const GValue * value, GParamSpec * pspec)
+{
+  GstParseTestElement *src = (GstParseTestElement *) object;
+
+  switch (prop_id) {
+    case PROP_UINT_PROP:
+      src->uint_prop = g_value_get_uint (value);
+      break;
+    default:
+      G_OBJECT_CLASS (parent_class)->set_property (object, prop_id, value,
+          pspec);
+      break;
+  }
+}
+
+static void
+gst_parse_test_element_get_property (GObject * object, guint prop_id,
+    GValue * value, GParamSpec * pspec)
+{
+  GstParseTestElement *src = (GstParseTestElement *) object;
+
+  switch (prop_id) {
+    case PROP_UINT_PROP:
+      g_value_set_uint (value, src->uint_prop);
+      break;
+    default:
+      G_OBJECT_CLASS (parent_class)->get_property (object, prop_id, value,
+          pspec);
+      break;
+  }
+}
+
+static void
 gst_parse_test_element_class_init (GstParseTestElementClass * klass)
 {
+  GObjectClass *gobject_class = G_OBJECT_CLASS (klass);
   GstElementClass *gstelement_class = GST_ELEMENT_CLASS (klass);
+
+  gobject_class->set_property = gst_parse_test_element_set_property;
+  gobject_class->get_property = gst_parse_test_element_get_property;
+
+  g_object_class_install_property (gobject_class, PROP_UINT_PROP,
+      g_param_spec_uint ("uint-prop", "Uint property",
+          "Property with a narrow range for parse tests", 0, 100, 0,
+          G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
   gst_element_class_add_static_pad_template (gstelement_class,
       &test_element_pad_template);
@@ -604,6 +654,226 @@ gst_parse_test_element_change_state (GstElement * element,
 
   return GST_ELEMENT_CLASS (parent_class)->change_state (element, transition);
 }
+
+/* A bin with its own sink/src ghost pads on an internal identity, which
+ * keeps the children added from a parse description out of the datapath */
+typedef struct _GstParseManagedBin
+{
+  GstBin parent;
+} GstParseManagedBin;
+
+typedef struct _GstParseManagedBinClass
+{
+  GstBinClass parent;
+} GstParseManagedBinClass;
+
+static GType gst_parse_managed_bin_get_type (void);
+G_DEFINE_TYPE (GstParseManagedBin, gst_parse_managed_bin, GST_TYPE_BIN);
+
+static void
+gst_parse_managed_bin_class_init (GstParseManagedBinClass * klass)
+{
+  gst_element_class_set_metadata (GST_ELEMENT_CLASS (klass),
+      "Managed bin for parse launch tests", "Generic",
+      "Test bin managing its own pads for parse launch tests in core",
+      "GStreamer Devel <gstreamer-devel@lists.sf.net>");
+}
+
+static void
+gst_parse_managed_bin_init (GstParseManagedBin * self)
+{
+  GstElement *identity = gst_element_factory_make ("identity", "internal");
+  GstPad *pad;
+
+  GST_OBJECT_FLAG_SET (self, GST_BIN_FLAG_NO_AUTO_GHOSTPADS);
+  gst_bin_add (GST_BIN (self), identity);
+
+  pad = gst_element_get_static_pad (identity, "sink");
+  gst_element_add_pad (GST_ELEMENT (self), gst_ghost_pad_new ("sink", pad));
+  gst_object_unref (pad);
+  pad = gst_element_get_static_pad (identity, "src");
+  gst_element_add_pad (GST_ELEMENT (self), gst_ghost_pad_new ("src", pad));
+  gst_object_unref (pad);
+}
+
+GST_START_TEST (test_bin_no_auto_ghostpads)
+{
+  GstElement *pipeline, *src, *sink, *bin, *child;
+  GstPad *pad, *peer, *binpad;
+  GstBus *bus;
+  GstMessage *msg;
+
+  fail_unless (gst_element_register (NULL, "parsemanagedbin",
+          GST_RANK_NONE, gst_parse_managed_bin_get_type ()));
+
+  pipeline = setup_pipeline ("fakesrc num-buffers=4 name=src ! "
+      "parsemanagedbin.( name=bin identity name=child ) ! "
+      "fakesink name=sink");
+
+  src = gst_bin_get_by_name (GST_BIN (pipeline), "src");
+  sink = gst_bin_get_by_name (GST_BIN (pipeline), "sink");
+  bin = gst_bin_get_by_name (GST_BIN (pipeline), "bin");
+  child = gst_bin_get_by_name (GST_BIN (bin), "child");
+  fail_unless (src && sink && bin && child);
+  fail_unless (GST_OBJECT_PARENT (child) == GST_OBJECT (bin));
+
+  /* The outer graph is linked to the bin's own pads */
+  pad = gst_element_get_static_pad (src, "src");
+  peer = gst_pad_get_peer (pad);
+  binpad = gst_element_get_static_pad (bin, "sink");
+  fail_unless (peer == binpad);
+  gst_object_unref (binpad);
+  gst_object_unref (peer);
+  gst_object_unref (pad);
+
+  pad = gst_element_get_static_pad (sink, "sink");
+  peer = gst_pad_get_peer (pad);
+  binpad = gst_element_get_static_pad (bin, "src");
+  fail_unless (peer == binpad);
+  gst_object_unref (binpad);
+  gst_object_unref (peer);
+  gst_object_unref (pad);
+
+  /* ... and the child is not in the datapath */
+  pad = gst_element_get_static_pad (child, "sink");
+  fail_if (gst_pad_is_linked (pad));
+  gst_object_unref (pad);
+  pad = gst_element_get_static_pad (child, "src");
+  fail_if (gst_pad_is_linked (pad));
+  gst_object_unref (pad);
+
+  fail_unless_equals_int (gst_element_set_state (pipeline, GST_STATE_PLAYING),
+      GST_STATE_CHANGE_ASYNC);
+  bus = gst_element_get_bus (pipeline);
+  msg = gst_bus_timed_pop_filtered (bus, GST_CLOCK_TIME_NONE,
+      GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
+  fail_unless_equals_int (GST_MESSAGE_TYPE (msg), GST_MESSAGE_EOS);
+  gst_message_unref (msg);
+  gst_object_unref (bus);
+
+  gst_element_set_state (pipeline, GST_STATE_NULL);
+  gst_object_unref (child);
+  gst_object_unref (bin);
+  gst_object_unref (sink);
+  gst_object_unref (src);
+  gst_object_unref (pipeline);
+}
+
+GST_END_TEST;
+
+static void
+check_ghost_target (GstElement * bin, const gchar * pad_name,
+    GstElement * expected_target_parent)
+{
+  GstPad *ghost, *target, *expected_target;
+
+  ghost = gst_element_get_static_pad (bin, pad_name);
+  fail_unless (ghost != NULL && GST_IS_GHOST_PAD (ghost));
+  target = gst_ghost_pad_get_target (GST_GHOST_PAD (ghost));
+  expected_target = gst_element_get_static_pad (expected_target_parent,
+      pad_name);
+  fail_unless (target == expected_target);
+  gst_object_unref (expected_target);
+  gst_object_unref (target);
+  gst_object_unref (ghost);
+}
+
+GST_START_TEST (test_bin_no_auto_ghostpads_parse_bin)
+{
+  GstElement *parsed_bin, *first, *last, *unused_child;
+  GstPad *pad;
+  GError *err = NULL;
+
+  fail_unless (gst_element_register (NULL, "parsemanagedbin",
+          GST_RANK_NONE, gst_parse_managed_bin_get_type ()));
+
+  parsed_bin = gst_parse_bin_from_description ("identity name=first ! "
+      "parsemanagedbin.( identity name=unused_child ) ! identity name=last",
+      TRUE, &err);
+  fail_unless (parsed_bin != NULL && err == NULL);
+
+  first = gst_bin_get_by_name (GST_BIN (parsed_bin), "first");
+  last = gst_bin_get_by_name (GST_BIN (parsed_bin), "last");
+  unused_child = gst_bin_get_by_name (GST_BIN (parsed_bin), "unused_child");
+  fail_unless (first && last && unused_child);
+
+  /* The child kept out of the datapath is not linked, and not ghosted */
+  check_ghost_target (parsed_bin, "sink", first);
+  check_ghost_target (parsed_bin, "src", last);
+
+  pad = gst_element_get_static_pad (unused_child, "sink");
+  fail_if (gst_pad_is_linked (pad));
+  gst_object_unref (pad);
+  pad = gst_element_get_static_pad (unused_child, "src");
+  fail_if (gst_pad_is_linked (pad));
+  gst_object_unref (pad);
+
+  gst_object_unref (unused_child);
+  gst_object_unref (last);
+  gst_object_unref (first);
+  gst_object_unref (parsed_bin);
+}
+
+GST_END_TEST;
+
+static void
+check_property_rejected (const gchar * descr)
+{
+  GstElement *pipeline;
+  GError *error = NULL;
+
+  pipeline = gst_parse_launch_full (descr, NULL, GST_PARSE_FLAG_FATAL_ERRORS,
+      &error);
+  fail_unless (pipeline == NULL, "expected \"%s\" to be rejected", descr);
+  fail_unless (error != NULL, "expected an error for \"%s\"", descr);
+  fail_unless_equals_int (error->code, GST_PARSE_ERROR_COULD_NOT_SET_PROPERTY);
+  g_error_free (error);
+}
+
+static void
+check_property_accepted (const gchar * descr)
+{
+  GstElement *pipeline;
+  GError *error = NULL;
+
+  pipeline = gst_parse_launch_full (descr, NULL, GST_PARSE_FLAG_FATAL_ERRORS,
+      &error);
+  fail_unless (error == NULL, "unexpected error for \"%s\": %s", descr,
+      error ? error->message : "");
+  fail_unless (pipeline != NULL, "expected \"%s\" to be accepted", descr);
+  gst_object_unref (pipeline);
+}
+
+GST_START_TEST (test_property_range)
+{
+  fail_unless (gst_element_register (NULL, "parsetestelement",
+          GST_RANK_NONE, GST_TYPE_PARSE_TEST_ELEMENT));
+
+  /* int outside the range of the property */
+  check_property_rejected ("fakesrc sizemin=-1 ! fakesink");
+  check_property_accepted ("fakesrc sizemin=4 ! fakesink");
+
+  /* uint outside the range of the property */
+  check_property_rejected ("parsetestelement uint-prop=101");
+  check_property_accepted ("parsetestelement uint-prop=100");
+
+  /* string: a normal value is accepted */
+  check_property_accepted ("parsetestelement name=parse-test");
+
+  /* boolean: only valid values are accepted */
+  check_property_accepted ("fakesink silent=true");
+  check_property_rejected ("fakesink silent=notabool");
+
+  /* enum: only defined values are accepted */
+  check_property_accepted ("fakesrc sizetype=random");
+  check_property_rejected ("fakesrc sizetype=999");
+
+  /* float outside the range of the property */
+  check_property_rejected ("identity drop-probability=2.0");
+  check_property_accepted ("identity drop-probability=1.0");
+}
+
+GST_END_TEST;
 
 GST_START_TEST (test_missing_elements)
 {
@@ -837,6 +1107,35 @@ GST_START_TEST (test_untrusted_properties)
 
 GST_END_TEST;
 
+/* Caps in a link specification are untrusted input: an invalid structure name
+ * must be reported as a link error, not trip a precondition. */
+GST_START_TEST (test_link_invalid_caps_name)
+{
+  GstElement *element;
+  GError *err = NULL;
+
+  if (!g_getenv ("GST_DEBUG"))
+    gst_debug_set_default_threshold (GST_LEVEL_NONE);
+
+  /* oss-fuzz 5202479235792896 */
+  element = gst_parse_launch_full ("fakesrc ! 0/T ! fakesink", NULL,
+      GST_PARSE_FLAG_FATAL_ERRORS, &err);
+  fail_unless (err != NULL, "expected error");
+  fail_unless_equals_int (err->code, GST_PARSE_ERROR_LINK);
+  fail_unless (element == NULL, "expected NULL return with FATAL_ERRORS");
+  g_clear_error (&err);
+
+  /* link-all takes the same caps parse */
+  element = gst_parse_launch_full ("fakesrc : 0/T : fakesink", NULL,
+      GST_PARSE_FLAG_FATAL_ERRORS, &err);
+  fail_unless (err != NULL, "expected error");
+  fail_unless_equals_int (err->code, GST_PARSE_ERROR_LINK);
+  fail_unless (element == NULL, "expected NULL return with FATAL_ERRORS");
+  g_clear_error (&err);
+}
+
+GST_END_TEST;
+
 static Suite *
 parse_suite (void)
 {
@@ -852,11 +1151,15 @@ parse_suite (void)
   tcase_add_test (tc_chain, expected_to_fail_pipes);
   tcase_add_test (tc_chain, leaking_fail_pipes);
   tcase_add_test (tc_chain, delayed_link);
+  tcase_add_test (tc_chain, test_bin_no_auto_ghostpads);
+  tcase_add_test (tc_chain, test_bin_no_auto_ghostpads_parse_bin);
+  tcase_add_test (tc_chain, test_property_range);
   tcase_add_test (tc_chain, test_flags);
   tcase_add_test (tc_chain, test_missing_elements);
   tcase_add_test (tc_chain, test_parsing);
   tcase_add_test (tc_chain, test_untrusted_properties);
   tcase_add_test (tc_chain, test_preset);
+  tcase_add_test (tc_chain, test_link_invalid_caps_name);
   return s;
 }
 

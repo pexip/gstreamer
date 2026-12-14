@@ -1291,12 +1291,8 @@ gst_mxf_mux_handle_buffer (GstMXFMux * mux, GstMXFMuxPad * pad)
         mxf_uuid_init (&s.instance_id, mux->metadata);
         memcpy (&s.index_edit_rate, &pad->source_track->edit_rate,
             sizeof (s.index_edit_rate));
-        if (mux->index_table->len > 0)
-          s.index_start_position =
-              g_array_index (mux->index_table, MXFIndexTableSegment,
-              mux->index_table->len - 1).index_start_position;
-        else
-          s.index_start_position = 0;
+        s.index_start_position =
+            (guint64) mux->index_table->len * max_segment_size;
         s.index_duration = 0;
         s.edit_unit_byte_count = 0;
         s.index_sid =
@@ -1346,12 +1342,8 @@ gst_mxf_mux_handle_buffer (GstMXFMux * mux, GstMXFMuxPad * pad)
             mxf_uuid_init (&s.instance_id, mux->metadata);
             memcpy (&s.index_edit_rate, &pad->source_track->edit_rate,
                 sizeof (s.index_edit_rate));
-            if (mux->index_table->len > 0)
-              s.index_start_position =
-                  g_array_index (mux->index_table, MXFIndexTableSegment,
-                  mux->index_table->len - 1).index_start_position;
-            else
-              s.index_start_position = 0;
+            s.index_start_position =
+                (guint64) mux->index_table->len * max_segment_size;
             s.index_duration = 0;
             s.edit_unit_byte_count = 0;
             s.index_sid =
@@ -1398,8 +1390,11 @@ gst_mxf_mux_handle_buffer (GstMXFMux * mux, GstMXFMuxPad * pad)
     ;
     if (is_keyframe)
       mux->last_keyframe_pos = pad->pos;
-    segment->index_entries[segment->n_index_entries].key_frame_offset =
-        MIN (pad->pos - mux->last_keyframe_pos, 127);
+    if (pad->pos - mux->last_keyframe_pos <= 128)
+      segment->index_entries[segment->n_index_entries].key_frame_offset =
+          -(gint) (pad->pos - mux->last_keyframe_pos);
+    else
+      segment->index_entries[segment->n_index_entries].key_frame_offset = 0;
     segment->index_entries[segment->n_index_entries].flags = is_keyframe ? 0x80 : 0x20; /* FIXME: Need to distinguish all the cases */
     segment->index_entries[segment->n_index_entries].stream_offset =
         mux->partition.body_offset;
@@ -1696,7 +1691,7 @@ _sort_mux_pads (gconstpointer a, gconstpointer b)
     return ta - tb;
 
   return pa->source_track->parent.track_number -
-      pa->source_track->parent.track_number;
+      pb->source_track->parent.track_number;
 }
 
 

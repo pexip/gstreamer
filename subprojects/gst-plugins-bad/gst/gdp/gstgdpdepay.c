@@ -448,12 +448,14 @@ gst_gdp_depay_chain (GstPad * pad, GstObject * parent, GstBuffer * buffer)
         event = gst_dp_event_from_packet (GST_DP_HEADER_LENGTH, this->header,
             payload);
         g_free (payload);
-        if (!event)
-          goto event_failed;
-
-        GST_DEBUG_OBJECT (this, "deserialized event %p of type %s, pushing",
-            event, gst_event_type_get_name (event->type));
-        gst_pad_push_event (this->srcpad, event);
+        if (event) {
+          GST_DEBUG_OBJECT (this, "deserialized event %p of type %s, pushing",
+              event, gst_event_type_get_name (event->type));
+          gst_pad_push_event (this->srcpad, event);
+        } else {
+          GST_ELEMENT_WARNING (this, STREAM, DECODE, (NULL),
+              ("could not create event from GDP packet, skipping it"));
+        }
 
         GST_LOG_OBJECT (this, "switching to state HEADER");
         this->state = GST_GDP_DEPAY_STATE_HEADER;
@@ -510,13 +512,6 @@ caps_failed:
   {
     GST_ELEMENT_ERROR (this, STREAM, DECODE, (NULL),
         ("could not create caps from GDP packet"));
-    ret = GST_FLOW_ERROR;
-    goto done;
-  }
-event_failed:
-  {
-    GST_ELEMENT_ERROR (this, STREAM, DECODE, (NULL),
-        ("could not create event from GDP packet"));
     ret = GST_FLOW_ERROR;
     goto done;
   }

@@ -403,6 +403,8 @@ static gboolean gst_qtdemux_activate_segment (GstQTDemux * qtdemux,
 static gboolean gst_qtdemux_stream_update_segment (GstQTDemux * qtdemux,
     QtDemuxStream * stream, gint seg_idx, GstClockTime offset,
     GstClockTime * _start, GstClockTime * _stop);
+static gboolean gst_qtdemux_stream_shrink_crypto_info (GstQTDemux * qtdemux,
+    QtDemuxStream * stream);
 static void gst_qtdemux_send_gap_for_segment (GstQTDemux * demux,
     QtDemuxStream * stream, gint segment_index, GstClockTime pos);
 
@@ -2085,7 +2087,7 @@ _create_stream (GstQTDemux * demux, guint32 track_id)
   g_queue_init (&stream->protection_scheme_event_queue);
   gst_video_info_init (&stream->info);
   gst_video_info_init (&stream->pre_info);
-  stream->ref_count = 1;
+  g_atomic_ref_count_init (&stream->ref_count);
   /* consistent default for push based mode */
   gst_segment_init (&stream->segment, GST_FORMAT_TIME);
   return stream;
@@ -2346,7 +2348,8 @@ gst_qtdemux_map_and_push_segments (GstQTDemux * qtdemux, GstSegment * segment)
      * at the beginning and then one segment after, other scenarios are not
      * supported and are discarded when parsing the edts */
     for (i = 0; i < stream->n_segments; i++) {
-      if (stream->segments[i].stop_time > segment->start) {
+      if ((stream->segments[i].stop_time > segment->start)
+          || (i == stream->n_segments - 1)) {
         /* push the empty segment and move to the next one */
         gst_qtdemux_activate_segment (qtdemux, stream, i,
             stream->cur_global_pts);
@@ -2750,6 +2753,49 @@ gst_qtdemux_stream_flush_samples_data (QtDemuxStream * stream)
   stream->duration_last_moof = 0;
 }
 
+/* protection_scheme_info's actual type is decided by protection_scheme_type.
+ * free its contents only for the type it was allocated for. */
+static void
+gst_qtdemux_stream_free_protection_scheme_info (QtDemuxStream * stream)
+{
+  if (stream->protection_scheme_info) {
+    switch (stream->protection_scheme_type) {
+      case FOURCC_cenc:
+      case FOURCC_cbcs:
+        /* piff uses the same struct and is converted to cenc once fully
+         * parsed, but may be left over if parsing failed halfway */
+      case FOURCC_piff:{
+        QtDemuxCencSampleSetInfo *info =
+            (QtDemuxCencSampleSetInfo *) stream->protection_scheme_info;
+        if (info->default_properties)
+          gst_structure_free (info->default_properties);
+        if (info->crypto_info)
+          g_ptr_array_free (info->crypto_info, TRUE);
+        if (info->fragment_group_properties)
+          g_ptr_array_free (info->fragment_group_properties, TRUE);
+        if (info->track_group_properties)
+          g_ptr_array_free (info->track_group_properties, TRUE);
+        if (info->sample_to_group_map)
+          g_ptr_array_free (info->sample_to_group_map, FALSE);
+        break;
+      }
+      case FOURCC_aavd:{
+        QtDemuxAavdEncryptionInfo *info =
+            (QtDemuxAavdEncryptionInfo *) stream->protection_scheme_info;
+        if (info->default_properties)
+          gst_structure_free (info->default_properties);
+        break;
+      }
+      default:
+        break;
+    }
+    g_free (stream->protection_scheme_info);
+    stream->protection_scheme_info = NULL;
+  }
+  stream->protection_scheme_type = 0;
+  stream->protection_scheme_version = 0;
+}
+
 static void
 gst_qtdemux_stream_clear (QtDemuxStream * stream)
 {
@@ -2780,33 +2826,7 @@ gst_qtdemux_stream_clear (QtDemuxStream * stream)
   stream->redirect_uri = NULL;
   stream->sent_eos = FALSE;
   stream->protected = FALSE;
-  if (stream->protection_scheme_info) {
-    if (stream->protection_scheme_type == FOURCC_cenc
-        || stream->protection_scheme_type == FOURCC_cbcs) {
-      QtDemuxCencSampleSetInfo *info =
-          (QtDemuxCencSampleSetInfo *) stream->protection_scheme_info;
-      if (info->default_properties)
-        gst_structure_free (info->default_properties);
-      if (info->crypto_info)
-        g_ptr_array_free (info->crypto_info, TRUE);
-      if (info->fragment_group_properties)
-        g_ptr_array_free (info->fragment_group_properties, TRUE);
-      if (info->track_group_properties)
-        g_ptr_array_free (info->track_group_properties, TRUE);
-      if (info->sample_to_group_map)
-        g_ptr_array_free (info->sample_to_group_map, FALSE);
-    }
-    if (stream->protection_scheme_type == FOURCC_aavd) {
-      QtDemuxAavdEncryptionInfo *info =
-          (QtDemuxAavdEncryptionInfo *) stream->protection_scheme_info;
-      if (info->default_properties)
-        gst_structure_free (info->default_properties);
-    }
-    g_free (stream->protection_scheme_info);
-    stream->protection_scheme_info = NULL;
-  }
-  stream->protection_scheme_type = 0;
-  stream->protection_scheme_version = 0;
+  gst_qtdemux_stream_free_protection_scheme_info (stream);
   g_queue_clear_full (&stream->protection_scheme_event_queue,
       (GDestroyNotify) gst_event_unref);
   gst_qtdemux_stream_flush_segments_data (stream);
@@ -2833,7 +2853,7 @@ gst_qtdemux_stream_reset (QtDemuxStream * stream)
 static QtDemuxStream *
 gst_qtdemux_stream_ref (QtDemuxStream * stream)
 {
-  g_atomic_int_add (&stream->ref_count, 1);
+  g_atomic_ref_count_inc (&stream->ref_count);
 
   return stream;
 }
@@ -2841,7 +2861,7 @@ gst_qtdemux_stream_ref (QtDemuxStream * stream)
 static void
 gst_qtdemux_stream_unref (QtDemuxStream * stream)
 {
-  if (g_atomic_int_dec_and_test (&stream->ref_count)) {
+  if (g_atomic_ref_count_dec (&stream->ref_count)) {
     gst_qtdemux_stream_reset (stream);
     gst_tag_list_unref (stream->stream_tags);
     if (stream->pad) {
@@ -3046,6 +3066,75 @@ qtdemux_update_default_piff_encryption_settings (GstQTDemux * qtdemux,
   return TRUE;
 }
 
+static gboolean
+qtdemux_parse_iv (GstQTDemux * qtdemux, QtDemuxStream * stream,
+    GstByteReader * br, guint iv_size, GstStructure * properties)
+{
+  guint8 *data;
+  gboolean could_read_iv;
+  GstBuffer *buf;
+
+  could_read_iv =
+      iv_size > 0 ? gst_byte_reader_dup_data (br, iv_size, &data) : FALSE;
+  if (could_read_iv) {
+    buf = gst_buffer_new_wrapped (data, iv_size);
+    gst_structure_set (properties, "iv", GST_TYPE_BUFFER, buf, NULL);
+    gst_buffer_unref (buf);
+  } else if (stream->protection_scheme_type == FOURCC_cbcs) {
+    const GValue *constant_iv_size_value =
+        gst_structure_get_value (properties, "constant_iv_size");
+    const GValue *constant_iv_value =
+        gst_structure_get_value (properties, "iv");
+    if (constant_iv_size_value == NULL || constant_iv_value == NULL) {
+      GST_ERROR_OBJECT (qtdemux, "failed to get constant_iv");
+      return FALSE;
+    }
+    gst_structure_set_value (properties, "iv_size", constant_iv_size_value);
+    gst_structure_remove_field (properties, "constant_iv_size");
+  } else if (stream->protection_scheme_type == FOURCC_cenc) {
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+static gboolean
+qtdemux_parse_cenc_subsample (GstQTDemux * qtdemux, GstByteReader * br,
+    GstStructure * properties, guint sample_index)
+{
+  guint8 *data;
+  GstBuffer *buf;
+  guint16 n_subsamples;
+
+  g_return_val_if_fail (br != NULL, FALSE);
+  g_return_val_if_fail (properties != NULL, FALSE);
+
+  if (!gst_byte_reader_get_uint16_be (br, &n_subsamples)
+      || n_subsamples == 0) {
+    GST_ERROR_OBJECT (qtdemux,
+        "failed to get subsample count for sample %u", sample_index);
+    return FALSE;
+  }
+
+  GST_LOG_OBJECT (qtdemux, "subsample count: %u", n_subsamples);
+  if (!gst_byte_reader_dup_data (br, n_subsamples * 6, &data)) {
+    GST_ERROR_OBJECT (qtdemux, "failed to get subsample data for sample %u",
+        sample_index);
+    return FALSE;
+  }
+
+  buf = gst_buffer_new_wrapped (data, n_subsamples * 6);
+
+  if (!buf)
+    return FALSE;
+
+  gst_structure_set (properties,
+      "subsample_count", G_TYPE_UINT, n_subsamples,
+      "subsamples", GST_TYPE_BUFFER, buf, NULL);
+  gst_buffer_unref (buf);
+
+  return TRUE;
+}
 
 static void
 qtdemux_parse_piff (GstQTDemux * qtdemux, const guint8 * buffer, gint length,
@@ -3083,6 +3172,11 @@ qtdemux_parse_piff (GstQTDemux * qtdemux, const guint8 * buffer, gint length,
   }
 
   gst_qtdemux_append_protection_system_id (qtdemux, system_id);
+
+  /* an existing info object may be for aavd */
+  if (G_UNLIKELY (stream->protection_scheme_info
+          && stream->protection_scheme_type == FOURCC_aavd))
+    gst_qtdemux_stream_free_protection_scheme_info (stream);
 
   stream->protected = TRUE;
   stream->protection_scheme_type = FOURCC_cenc;
@@ -3137,6 +3231,21 @@ qtdemux_parse_piff (GstQTDemux * qtdemux, const guint8 * buffer, gint length,
     return;
   }
 
+  /* Each sample entry needs at least iv_size bytes, plus a 2 byte subsample
+   * count and one 6 byte subsample entry when subsample encryption is used
+   * (a subsample count of 0 is rejected below). */
+  {
+    guint remaining = gst_byte_reader_get_remaining (&br);
+    guint min_bytes = iv_size + (uses_sub_sample_encryption ? 2 + 6 : 0);
+
+    if (sample_count > remaining / MAX (min_bytes, 1)) {
+      GST_ERROR_OBJECT (qtdemux,
+          "sample_count %u exceeds available data (%u bytes, %u per sample)",
+          sample_count, remaining, min_bytes);
+      return;
+    }
+  }
+
   ss_info->crypto_info =
       g_ptr_array_new_full (sample_count,
       (GDestroyNotify) qtdemux_gst_structure_free);
@@ -3164,35 +3273,17 @@ qtdemux_parse_piff (GstQTDemux * qtdemux, const guint8 * buffer, gint length,
     gst_buffer_unref (buf);
 
     if (uses_sub_sample_encryption) {
-      guint16 n_subsamples;
       const GValue *kid_buf_value;
 
-      if (!gst_byte_reader_get_uint16_be (&br, &n_subsamples)
-          || n_subsamples == 0) {
-        GST_ERROR_OBJECT (qtdemux,
-            "failed to get subsample count for sample %u", i);
+      if (!qtdemux_parse_cenc_subsample (qtdemux, &br, properties, i)) {
         gst_structure_free (properties);
         qtdemux->cenc_aux_sample_count = i;
         return;
       }
-      GST_LOG_OBJECT (qtdemux, "subsample count: %u", n_subsamples);
-      if (!gst_byte_reader_dup_data (&br, n_subsamples * 6, &data)) {
-        GST_ERROR_OBJECT (qtdemux, "failed to get subsample data for sample %u",
-            i);
-        gst_structure_free (properties);
-        qtdemux->cenc_aux_sample_count = i;
-        return;
-      }
-      buf = gst_buffer_new_wrapped (data, n_subsamples * 6);
 
       kid_buf_value =
           gst_structure_get_value (ss_info->default_properties, "kid");
-
-      gst_structure_set (properties,
-          "subsample_count", G_TYPE_UINT, n_subsamples,
-          "subsamples", GST_TYPE_BUFFER, buf, NULL);
       gst_structure_set_value (properties, "kid", kid_buf_value);
-      gst_buffer_unref (buf);
     } else {
       gst_structure_set (properties, "subsample_count", G_TYPE_UINT, 0, NULL);
     }
@@ -4269,7 +4360,7 @@ error:
  * or NULL on failure */
 static guint8 *
 qtdemux_parse_saiz (GstQTDemux * qtdemux, QtDemuxStream * stream,
-    GstByteReader * br, guint32 * sample_count)
+    GstByteReader * br, guint64 max_samples, guint32 * sample_count)
 {
   guint32 flags = 0;
   guint8 *info_sizes;
@@ -4297,12 +4388,25 @@ qtdemux_parse_saiz (GstQTDemux * qtdemux, QtDemuxStream * stream,
     return NULL;
   GST_DEBUG_OBJECT (qtdemux, "sample_count: %u", *sample_count);
 
+  /* There can't be auxiliary information for more samples than the track
+   * runs of this fragment contain. */
+  if (*sample_count > max_samples) {
+    GST_ERROR_OBJECT (qtdemux, "saiz sample_count %u exceeds the %"
+        G_GUINT64_FORMAT " samples of the fragment", *sample_count,
+        max_samples);
+    return NULL;
+  }
 
   if (default_info_size == 0) {
     if (!gst_byte_reader_dup_data (br, *sample_count, &info_sizes)) {
       return NULL;
     }
   } else {
+    if (*sample_count >= QTDEMUX_MAX_SAMPLE_INDEX_SIZE / sizeof (QtDemuxSample)) {
+      GST_WARNING_OBJECT (qtdemux, "not allocating info_sizes for %u samples, "
+          "such number is suspiciously large (broken file?)", *sample_count);
+      return NULL;
+    }
     info_sizes = g_new (guint8, *sample_count);
     memset (info_sizes, default_info_size, *sample_count);
   }
@@ -4382,6 +4486,134 @@ qtdemux_parse_saio (GstQTDemux * qtdemux, QtDemuxStream * stream,
   return TRUE;
 }
 
+/* Parse Sample Encryption (senc) which contains sample auxiliary information
+ * like combination of saio and saiz (but much simpler than them) */
+static gboolean
+qtdemux_parse_senc (GstQTDemux * qtdemux, QtDemuxStream * stream,
+    GstByteReader * br, guint64 max_samples)
+{
+  QtDemuxCencSampleSetInfo *ss_info = NULL;
+  guint i;
+  guint orig_crypto_info_len = 0;
+  guint8 version;
+  guint32 flags, sample_count;
+  gboolean uses_sub_sample_encryption = FALSE;
+
+  g_return_val_if_fail (qtdemux != NULL, FALSE);
+  g_return_val_if_fail (stream != NULL, FALSE);
+  g_return_val_if_fail (br != NULL, FALSE);
+
+  if (G_UNLIKELY (!stream->protected || !stream->protection_scheme_info
+          || (stream->protection_scheme_type != FOURCC_cenc
+              && stream->protection_scheme_type != FOURCC_cbcs))) {
+    GST_ERROR_OBJECT (qtdemux, "Got a senc box for a non-CENC stream");
+    return FALSE;
+  }
+
+  ss_info = (QtDemuxCencSampleSetInfo *) stream->protection_scheme_info;
+
+  if (!gst_byte_reader_get_uint8 (br, &version)) {
+    GST_ERROR_OBJECT (qtdemux, "failed to get version");
+    return FALSE;
+  }
+
+  if (version != 0) {
+    GST_ERROR_OBJECT (qtdemux, "unsupported senc version %u", version);
+    return FALSE;
+  }
+
+  if (!gst_byte_reader_get_uint24_be (br, &flags)) {
+    GST_ERROR_OBJECT (qtdemux, "failed to get flags");
+    return FALSE;
+  }
+
+  uses_sub_sample_encryption = flags & 0x000002;
+
+  if (!gst_byte_reader_get_uint32_be (br, &sample_count)) {
+    GST_ERROR_OBJECT (qtdemux, "failed to get sample_count for sample");
+    return FALSE;
+  }
+
+  /* There can't be senc entries for more samples than the track runs of this
+   * fragment contain. */
+  if (sample_count > max_samples) {
+    GST_ERROR_OBJECT (qtdemux, "senc sample_count %u exceeds the %"
+        G_GUINT64_FORMAT " samples of the fragment", sample_count, max_samples);
+    return FALSE;
+  }
+
+  if (sample_count > 0) {
+    GstStructure *properties;
+    guint iv_size;
+    guint min_entry_size;
+    gboolean res;
+
+    properties = qtdemux_get_cenc_sample_properties (qtdemux, stream, 0);
+    res = properties
+        && gst_structure_get_uint (properties, "iv_size", &iv_size);
+    gst_clear_structure (&properties);
+
+    if (!res) {
+      GST_ERROR_OBJECT (qtdemux, "failed to get IV size");
+      return FALSE;
+    }
+
+    if (!gst_qtdemux_stream_shrink_crypto_info (qtdemux, stream)) {
+      return FALSE;
+    }
+
+    /* Rough check that the data for the declared sample_count may reasonably
+     * fit into the 'senc' box. */
+    min_entry_size = iv_size + (uses_sub_sample_encryption ? 2 : 0);
+    if (min_entry_size == 0) {
+      min_entry_size = 1;
+    }
+    if (sample_count > (gst_byte_reader_get_remaining (br) / min_entry_size)) {
+      GST_ERROR_OBJECT (qtdemux,
+          "senc sample_count %u exceeds remaining box size", sample_count);
+      return FALSE;
+    }
+    orig_crypto_info_len = ss_info->crypto_info->len;
+  }
+
+  for (i = 0; i < sample_count; ++i) {
+    GstStructure *properties;
+    guint iv_size;
+
+    properties = qtdemux_get_cenc_sample_properties (qtdemux, stream, i);
+    if (properties == NULL) {
+      GST_ERROR_OBJECT (qtdemux, "failed to get properties for sample %u", i);
+      goto parse_error;
+    }
+
+    g_ptr_array_add (ss_info->crypto_info, properties);
+
+    if (!gst_structure_get_uint (properties, "iv_size", &iv_size)) {
+      GST_ERROR_OBJECT (qtdemux, "failed to get IV size for sample %u", i);
+      goto parse_error;
+    }
+    if (!qtdemux_parse_iv (qtdemux, stream, br, iv_size, properties)) {
+      GST_ERROR_OBJECT (qtdemux, "failed to get IV for sample %u", i);
+      goto parse_error;
+    }
+    if (uses_sub_sample_encryption) {
+      if (!qtdemux_parse_cenc_subsample (qtdemux, br, properties, i)) {
+        goto parse_error;
+      }
+    } else {
+      gst_structure_set (properties, "subsample_count", G_TYPE_UINT, 0, NULL);
+    }
+  }
+
+  return TRUE;
+
+parse_error:
+  /* Remove infos added by parse_senc. We will later try to add them using saiz
+   * and saio if they are present. */
+  g_ptr_array_set_size (ss_info->crypto_info, orig_crypto_info_len);
+  return FALSE;
+}
+
 static void
 qtdemux_gst_structure_free (GstStructure * gststructure)
 {
@@ -4401,57 +4633,44 @@ qtdemux_parse_cenc_aux_info (GstQTDemux * qtdemux, QtDemuxStream * stream,
   QtDemuxCencSampleSetInfo *ss_info = NULL;
   guint8 size;
   gint i;
-  GPtrArray *old_crypto_info = NULL;
-  guint old_entries = 0;
 
   g_return_val_if_fail (qtdemux != NULL, FALSE);
   g_return_val_if_fail (stream != NULL, FALSE);
   g_return_val_if_fail (br != NULL, FALSE);
-  g_return_val_if_fail (stream->protected, FALSE);
-  g_return_val_if_fail (stream->protection_scheme_info != NULL, FALSE);
+
+  if (G_UNLIKELY (!stream->protected || !stream->protection_scheme_info
+          || (stream->protection_scheme_type != FOURCC_cenc
+              && stream->protection_scheme_type != FOURCC_cbcs))) {
+    GST_ERROR_OBJECT (qtdemux,
+        "Got auxiliary information for a non-CENC stream");
+    return FALSE;
+  }
 
   ss_info = (QtDemuxCencSampleSetInfo *) stream->protection_scheme_info;
 
-  if (ss_info->crypto_info) {
-    old_crypto_info = ss_info->crypto_info;
-    /* Count number of non-null entries remaining at the tail end */
-    for (i = old_crypto_info->len - 1; i >= 0; i--) {
-      if (g_ptr_array_index (old_crypto_info, i) == NULL)
-        break;
-      old_entries++;
+  /* The auxiliary information of all samples has to fit into the data */
+  {
+    guint64 total_size = 0;
+    guint32 n;
+
+    for (n = 0; n < sample_count; n++)
+      total_size += info_sizes[n];
+
+    if (total_size > gst_byte_reader_get_remaining (br)) {
+      GST_ERROR_OBJECT (qtdemux, "cenc auxiliary info of %u samples needs %"
+          G_GUINT64_FORMAT " bytes, only %u available", sample_count,
+          total_size, gst_byte_reader_get_remaining (br));
+      return FALSE;
     }
   }
 
-  ss_info->crypto_info =
-      g_ptr_array_new_full (sample_count + old_entries,
-      (GDestroyNotify) qtdemux_gst_structure_free);
-
-  /* We preserve old entries because we parse the next moof in advance
-   * of consuming all samples from the previous moof, and otherwise
-   * we'd discard the corresponding crypto info for the samples
-   * from the previous fragment. */
-  if (old_entries) {
-    GST_DEBUG_OBJECT (qtdemux, "Preserving %d old crypto info entries",
-        old_entries);
-    for (i = old_crypto_info->len - old_entries; i < old_crypto_info->len; i++) {
-      g_ptr_array_add (ss_info->crypto_info, g_ptr_array_index (old_crypto_info,
-              i));
-      g_ptr_array_index (old_crypto_info, i) = NULL;
-    }
-  }
-
-  if (old_crypto_info) {
-    /* Everything now belongs to the new array */
-    g_ptr_array_free (old_crypto_info, TRUE);
+  if (!gst_qtdemux_stream_shrink_crypto_info (qtdemux, stream)) {
+    return FALSE;
   }
 
   for (i = 0; i < sample_count; ++i) {
     GstStructure *properties;
-    guint16 n_subsamples = 0;
-    guint8 *data;
     guint iv_size;
-    GstBuffer *buf;
-    gboolean could_read_iv;
 
     properties = qtdemux_get_cenc_sample_properties (qtdemux, stream, i);
     if (properties == NULL) {
@@ -4463,54 +4682,18 @@ qtdemux_parse_cenc_aux_info (GstQTDemux * qtdemux, QtDemuxStream * stream,
       gst_structure_free (properties);
       return FALSE;
     }
-    could_read_iv =
-        iv_size > 0 ? gst_byte_reader_dup_data (br, iv_size, &data) : FALSE;
-    if (could_read_iv) {
-      buf = gst_buffer_new_wrapped (data, iv_size);
-      gst_structure_set (properties, "iv", GST_TYPE_BUFFER, buf, NULL);
-      gst_buffer_unref (buf);
-    } else if (stream->protection_scheme_type == FOURCC_cbcs) {
-      const GValue *constant_iv_size_value =
-          gst_structure_get_value (properties, "constant_iv_size");
-      const GValue *constant_iv_value =
-          gst_structure_get_value (properties, "iv");
-      if (constant_iv_size_value == NULL || constant_iv_value == NULL) {
-        GST_ERROR_OBJECT (qtdemux, "failed to get constant_iv");
-        gst_structure_free (properties);
-        return FALSE;
-      }
-      gst_structure_set_value (properties, "iv_size", constant_iv_size_value);
-      gst_structure_remove_field (properties, "constant_iv_size");
-    } else if (stream->protection_scheme_type == FOURCC_cenc) {
+
+    if (!qtdemux_parse_iv (qtdemux, stream, br, iv_size, properties)) {
       GST_ERROR_OBJECT (qtdemux, "failed to get IV for sample %u", i);
       gst_structure_free (properties);
       return FALSE;
     }
     size = info_sizes[i];
     if (size > iv_size) {
-      if (!gst_byte_reader_get_uint16_be (br, &n_subsamples)
-          || !(n_subsamples > 0)) {
-        gst_structure_free (properties);
-        GST_ERROR_OBJECT (qtdemux,
-            "failed to get subsample count for sample %u", i);
-        return FALSE;
-      }
-      GST_LOG_OBJECT (qtdemux, "subsample count: %u", n_subsamples);
-      if (!gst_byte_reader_dup_data (br, n_subsamples * 6, &data)) {
-        GST_ERROR_OBJECT (qtdemux, "failed to get subsample data for sample %u",
-            i);
+      if (!qtdemux_parse_cenc_subsample (qtdemux, br, properties, i)) {
         gst_structure_free (properties);
         return FALSE;
       }
-      buf = gst_buffer_new_wrapped (data, n_subsamples * 6);
-      if (!buf) {
-        gst_structure_free (properties);
-        return FALSE;
-      }
-      gst_structure_set (properties,
-          "subsample_count", G_TYPE_UINT, n_subsamples,
-          "subsamples", GST_TYPE_BUFFER, buf, NULL);
-      gst_buffer_unref (buf);
     } else {
       gst_structure_set (properties, "subsample_count", G_TYPE_UINT, 0, NULL);
     }
@@ -4584,6 +4767,39 @@ qtdemux_parse_pssh (GstQTDemux * qtdemux, GNode * node)
 }
 
 static gboolean
+qtdemux_count_trun_samples (GstQTDemux * qtdemux, GNode * traf_node,
+    guint64 * trun_samples)
+{
+  GNode *trun_node;
+  GstByteReader trun_peek;
+
+  *trun_samples = 0;
+
+  trun_node =
+      qtdemux_tree_get_child_by_type_full (traf_node, FOURCC_trun, &trun_peek);
+  while (trun_node) {
+    guint32 trun_count;
+
+    if (!gst_byte_reader_skip (&trun_peek, 4) ||
+        !gst_byte_reader_get_uint32_be (&trun_peek, &trun_count)) {
+      GST_ERROR_OBJECT (qtdemux, "failed to read trun sample count");
+      return FALSE;
+    }
+    *trun_samples += trun_count;
+    /* qtdemux_parse_trun() rejects fragments above this anyway */
+    if (*trun_samples >= QTDEMUX_MAX_SAMPLE_INDEX_SIZE / sizeof (QtDemuxSample)) {
+      GST_ERROR_OBJECT (qtdemux, "too many samples in track runs");
+      return FALSE;
+    }
+    trun_node =
+        qtdemux_tree_get_sibling_by_type_full (trun_node, FOURCC_trun,
+        &trun_peek);
+  }
+
+  return TRUE;
+}
+
+static gboolean
 qtdemux_parse_moof (GstQTDemux * qtdemux, const guint8 * buffer, guint length,
     guint64 moof_offset, QtDemuxStream * stream)
 {
@@ -4629,14 +4845,19 @@ qtdemux_parse_moof (GstQTDemux * qtdemux, const guint8 * buffer, guint length,
             &ds_size, &ds_flags, &base_offset))
       goto missing_tfhd;
 
-    /* Sample grouping support */
+    saiz_node =
+        qtdemux_tree_get_child_by_type_full (traf_node, FOURCC_saiz,
+        &saiz_data);
+
+    /* CENC or CBCS encrypted stream */
     if (stream != NULL && stream->protected
         && (stream->protection_scheme_type == FOURCC_cenc
             || stream->protection_scheme_type == FOURCC_cbcs)) {
       QtDemuxCencSampleSetInfo *info = stream->protection_scheme_info;
-      GNode *sgpd_node;
-      GstByteReader sgpd_data;
+      GNode *sgpd_node, *senc_node;
+      GstByteReader sgpd_data, senc_data;
 
+      /* Sample grouping support */
       if (!info) {
         GST_ERROR_OBJECT (qtdemux, "Have no valid protection scheme info");
         goto fail;
@@ -4681,24 +4902,54 @@ qtdemux_parse_moof (GstQTDemux * qtdemux, const guint8 * buffer, guint length,
               FOURCC_sbgp, &sbgp_data);
         }
       }
+
+      /* Sample Encryption node */
+      senc_node =
+          qtdemux_tree_get_child_by_type_full (traf_node, FOURCC_senc,
+          &senc_data);
+      if (senc_node) {
+        guint64 trun_samples;
+
+        if (!qtdemux_count_trun_samples (qtdemux, traf_node, &trun_samples)) {
+          goto fail;
+        }
+
+        if (qtdemux_parse_senc (qtdemux, stream, &senc_data, trun_samples)) {
+          /* Use senc instead of saiz/saio */
+          saiz_node = NULL;
+        } else if (!saiz_node) {
+          GST_ERROR_OBJECT (qtdemux, "failed to parse senc and saiz not found");
+          goto fail;
+        } else {
+          GST_WARNING_OBJECT (qtdemux,
+              "failed to parse senc; will try saiz instead");
+        }
+      }
     }
 
     /* The following code assumes at most a single set of sample auxiliary
      * data in the fragment (consisting of a saiz box and a corresponding saio
      * box); in theory, however, there could be multiple sets of sample
      * auxiliary data in a fragment. */
-    saiz_node =
-        qtdemux_tree_get_child_by_type_full (traf_node, FOURCC_saiz,
-        &saiz_data);
-    if (saiz_node) {
+    /* auxiliary info can only be parsed for CENC streams */
+    if (saiz_node && stream != NULL && stream->protected
+        && (stream->protection_scheme_type == FOURCC_cenc
+            || stream->protection_scheme_type == FOURCC_cbcs)) {
       guint32 info_type = 0;
       guint64 offset = 0;
       guint32 info_type_parameter = 0;
+      guint64 trun_samples;
 
-      g_free (qtdemux->cenc_aux_info_sizes);
+      g_clear_pointer (&qtdemux->cenc_aux_info_sizes, g_free);
+
+      /* Validate saiz against the sample count of the track runs, which
+       * are only parsed further below */
+      if (!qtdemux_count_trun_samples (qtdemux, traf_node, &trun_samples)) {
+        goto fail;
+      }
 
       qtdemux->cenc_aux_info_sizes =
-          qtdemux_parse_saiz (qtdemux, stream, &saiz_data,
+          qtdemux_parse_saiz (qtdemux, stream, &saiz_data, trun_samples,
           &qtdemux->cenc_aux_sample_count);
       if (qtdemux->cenc_aux_info_sizes == NULL) {
         GST_ERROR_OBJECT (qtdemux, "failed to parse saiz box");
@@ -6872,7 +7123,8 @@ gst_qtdemux_push_buffer (GstQTDemux * qtdemux, QtDemuxStream * stream,
     num_start_padding_pcm_frames =
         qtdemux->gapless_audio_info.num_start_padding_pcm_frames;
 
-    audio_sample_offset = stream->sample_index * stream->stts_duration;
+    audio_sample_offset =
+        (guint64) stream->sample_index * stream->stts_duration;
     audio_sample_offset_end = audio_sample_offset + stream->stts_duration;
     start_of_trailing_padding = num_start_padding_pcm_frames +
         qtdemux->gapless_audio_info.num_valid_pcm_frames;
@@ -9421,7 +9673,7 @@ qtdemux_parse_node (GstQTDemux * qtdemux, GNode * node, const guint8 * buffer,
       case GST_MAKE_FOURCC ('O', 'g', 'g', 'V'):
       case GST_MAKE_FOURCC ('d', 'v', 'c', 'a'):
       case GST_MAKE_FOURCC ('Q', 'c', 'l', 'p'):
-      case GST_MAKE_FOURCC ('a', 'c', '-', '4'):
+      case FOURCC_ac_4:
       case FOURCC_enca:
       case FOURCC_mha1:
       case FOURCC_mhm1:
@@ -12146,6 +12398,11 @@ qtdemux_parse_protection_aavd (GstQTDemux * qtdemux,
   adrm_size = QT_UINT32 (adrm->data);
   adrm_buf = gst_buffer_new_memdup (adrm->data, adrm_size);
 
+  /* an existing info object may be for another protection scheme */
+  if (G_UNLIKELY (stream->protection_scheme_info
+          && stream->protection_scheme_type != FOURCC_aavd))
+    gst_qtdemux_stream_free_protection_scheme_info (stream);
+
   stream->protection_scheme_type = FOURCC_aavd;
 
   if (!stream->protection_scheme_info)
@@ -12214,6 +12471,11 @@ qtdemux_parse_protection_scheme_info (GstQTDemux * qtdemux,
     GST_DEBUG_OBJECT (qtdemux, "sinf box does not contain schm box");
     return FALSE;
   }
+  /* an existing info object may be for aavd */
+  if (G_UNLIKELY (stream->protection_scheme_info
+          && stream->protection_scheme_type == FOURCC_aavd))
+    gst_qtdemux_stream_free_protection_scheme_info (stream);
+
   stream->protection_scheme_type = QT_FOURCC ((const guint8 *) schm->data + 12);
   stream->protection_scheme_version =
       QT_UINT32 ((const guint8 *) schm->data + 16);
@@ -13908,6 +14170,133 @@ error:
           default_mask, NULL);
     }
   }
+}
+
+/* TS 103 190-2 table 56 */
+static const guint8 ac4_ch_mode_channels[] = {
+  1, 2, 3, 5, 6, 7, 8, 7, 8, 7, 8, 11, 12, 13, 14, 24
+};
+
+static void
+qtdemux_parse_ac4_dsi (GstQTDemux * qtdemux, const guint8 * data, guint size,
+    QtDemuxStreamStsdEntry * entry)
+{
+  GstBitReader br = GST_BIT_READER_INIT (data, size);
+  guint8 ac4_dsi_version, bitstream_version, fs_index, flag;
+  guint8 presentation_version, presentation_config_v1, ch_mode;
+  guint8 b_4_back_channels_present, top_channel_pairs;
+  guint16 n_presentations;
+  guint n_channels;
+
+  if (!gst_bit_reader_get_bits_uint8 (&br, &ac4_dsi_version, 3) ||
+      !gst_bit_reader_get_bits_uint8 (&br, &bitstream_version, 7) ||
+      !gst_bit_reader_get_bits_uint8 (&br, &fs_index, 1) ||
+      !gst_bit_reader_skip (&br, 4) ||
+      !gst_bit_reader_get_bits_uint16 (&br, &n_presentations, 9))
+    goto truncated;
+
+  GST_DEBUG_OBJECT (qtdemux, "ac4_dsi_version %u, bitstream_version %u, "
+      "fs_index %u, n_presentations %u", ac4_dsi_version, bitstream_version,
+      fs_index, n_presentations);
+
+  if (ac4_dsi_version != 1) {
+    GST_WARNING_OBJECT (qtdemux, "unhandled ac4_dsi_version %u",
+        ac4_dsi_version);
+    return;
+  }
+
+  entry->rate = fs_index ? 48000 : 44100;
+
+  if (bitstream_version > 1) {
+    if (!gst_bit_reader_get_bits_uint8 (&br, &flag, 1))
+      goto truncated;
+    if (flag) {
+      if (!gst_bit_reader_skip (&br, 16) ||
+          !gst_bit_reader_get_bits_uint8 (&br, &flag, 1))
+        goto truncated;
+      if (flag && !gst_bit_reader_skip (&br, 16 * 8))
+        goto truncated;
+    }
+  }
+
+  /* skip ac4_bitrate_dsi() */
+  if (!gst_bit_reader_skip (&br, 2 + 32 + 32))
+    goto truncated;
+  gst_bit_reader_skip_to_byte (&br);
+
+  if (n_presentations == 0) {
+    GST_WARNING_OBJECT (qtdemux, "no presentations, cannot determine "
+        "channel configuration");
+    return;
+  }
+
+  {
+    guint8 pres_bytes;
+
+    if (!gst_bit_reader_get_bits_uint8 (&br, &presentation_version, 8) ||
+        !gst_bit_reader_get_bits_uint8 (&br, &pres_bytes, 8))
+      goto truncated;
+
+    if (pres_bytes == 255 && !gst_bit_reader_skip (&br, 16))
+      goto truncated;
+  }
+
+  if (presentation_version != 1 && presentation_version != 2) {
+    GST_WARNING_OBJECT (qtdemux, "unhandled presentation_version %u",
+        presentation_version);
+    return;
+  }
+
+  if (!gst_bit_reader_get_bits_uint8 (&br, &presentation_config_v1, 5))
+    goto truncated;
+  if (presentation_config_v1 == 0x06) {
+    GST_WARNING_OBJECT (qtdemux, "unhandled dsi_presentation_config_v1 %u",
+        presentation_config_v1);
+    return;
+  }
+
+  if (!gst_bit_reader_skip (&br, 3) ||
+      !gst_bit_reader_get_bits_uint8 (&br, &flag, 1))
+    goto truncated;
+  if (flag && !gst_bit_reader_skip (&br, 5))
+    goto truncated;
+  if (!gst_bit_reader_skip (&br, 2 + 2 + 5 + 10) ||
+      !gst_bit_reader_get_bits_uint8 (&br, &flag, 1))
+    goto truncated;
+  if (!flag) {
+    GST_DEBUG_OBJECT (qtdemux, "first presentation is not channel coded");
+    return;
+  }
+
+  if (!gst_bit_reader_get_bits_uint8 (&br, &ch_mode, 5))
+    goto truncated;
+  if (ch_mode >= G_N_ELEMENTS (ac4_ch_mode_channels)) {
+    GST_WARNING_OBJECT (qtdemux, "invalid dsi_presentation_ch_mode %u",
+        ch_mode);
+    return;
+  }
+
+  n_channels = ac4_ch_mode_channels[ch_mode];
+
+  if (ch_mode >= 11 && ch_mode <= 14) {
+    if (!gst_bit_reader_get_bits_uint8 (&br, &b_4_back_channels_present, 1) ||
+        !gst_bit_reader_get_bits_uint8 (&br, &top_channel_pairs, 2))
+      goto truncated;
+    if (!b_4_back_channels_present)
+      n_channels -= 2;
+    if (top_channel_pairs == 0)
+      n_channels -= 4;
+    else if (top_channel_pairs == 1)
+      n_channels -= 2;
+  }
+
+  GST_DEBUG_OBJECT (qtdemux, "dsi_presentation_ch_mode %u, %u channels",
+      ch_mode, n_channels);
+  entry->n_channels = n_channels;
+  return;
+
+truncated:
+  GST_WARNING_OBJECT (qtdemux, "truncated ac4_dsi_v1");
 }
 
 // See CoreAudioTypes.h and ffmpeg's mov_chan.h
@@ -16798,6 +17187,7 @@ qtdemux_parse_trak (GstQTDemux * qtdemux, GNode * trak, guint32 * mvhd_matrix)
         case GST_MAKE_FOURCC ('e', 'c', '-', '3'):
         case GST_MAKE_FOURCC ('s', 'a', 'c', '3'):     // Nero Recode
         case FOURCC_ac_3:
+        case FOURCC_ac_4:
           entry->n_channels = 0;
           break;
 
@@ -17681,6 +18071,26 @@ qtdemux_parse_trak (GstQTDemux * qtdemux, GNode * trak, guint32 * mvhd_matrix)
                 GST_ERROR_OBJECT (qtdemux, "mha1 sample entry does not contain"
                     " mhaC configuration box");
                 goto corrupt_file;
+              }
+            }
+            break;
+          }
+          case FOURCC_ac_4:
+          {
+            /* parse the ac4_dsi from dac4 to get rate/channels for caps */
+            GNode *dac4 =
+                qtdemux_tree_get_child_by_type (stsd_entry, FOURCC_dac4);
+
+            if (dac4) {
+              const guint8 *data = dac4->data;
+              guint32 len = QT_UINT32 (data);
+
+              /* header + 3 bytes of ac4_dsi */
+              if (len < 8 + 3) {
+                GST_WARNING_OBJECT (qtdemux,
+                    "discarding dac4 atom with unexpected len %u", len);
+              } else {
+                qtdemux_parse_ac4_dsi (qtdemux, data + 8, len - 8, entry);
               }
             }
             break;
@@ -19772,7 +20182,7 @@ qtdemux_video_caps (GstQTDemux * qtdemux, QtDemuxStream * stream,
 
       if (!qtdemux_parse_uncC (qtdemux, &reader, &uncC)) {
         GST_WARNING_OBJECT (qtdemux, "Failed parsing uncC box");
-        break;
+        goto uncv_done;
       }
 
       cmpd_node =
@@ -19781,12 +20191,12 @@ qtdemux_video_caps (GstQTDemux * qtdemux, QtDemuxStream * stream,
       if (uncC.version == 0 && !cmpd_node) {
         GST_WARNING_OBJECT (qtdemux,
             "Expected to find cmpd box when parsing uncv");
-        break;
+        goto uncv_done;
       }
 
       if (cmpd_node && !qtdemux_parse_cmpd (qtdemux, &reader, &cmpd)) {
         GST_WARNING_OBJECT (qtdemux, "Failed parsing cmpd box");
-        break;
+        goto uncv_done;
       }
 
       /* Parse cpat if present */
@@ -19840,6 +20250,7 @@ qtdemux_video_caps (GstQTDemux * qtdemux, QtDemuxStream * stream,
           format = GST_VIDEO_FORMAT_UNKNOWN;
       }
 
+    uncv_done:
       /* Free Memory */
       qtdemux_clear_cpat (&cpat);
       qtdemux_clear_uncC (&uncC);
@@ -20453,11 +20864,12 @@ qtdemux_audio_caps (GstQTDemux * qtdemux, QtDemuxStream * stream,
           "interleaved", NULL);
       break;
     }
-    case GST_MAKE_FOURCC ('a', 'c', '-', '4'):
+    case FOURCC_ac_4:
     {
       _codec ("AC4");
       caps = gst_caps_new_simple ("audio/x-ac4",
           "stream-format", G_TYPE_STRING, "raw", NULL);
+      entry->sampled = TRUE;
       break;
     }
     case FOURCC_mha1:
@@ -20676,4 +21088,55 @@ gst_qtdemux_append_protection_system_id (GstQTDemux * qtdemux,
   GST_DEBUG_OBJECT (qtdemux, "Adding cenc protection system ID %s", system_id);
   g_ptr_array_add (qtdemux->protection_system_ids, g_ascii_strdown (system_id,
           -1));
+}
+
+static gboolean
+gst_qtdemux_stream_shrink_crypto_info (GstQTDemux * qtdemux,
+    QtDemuxStream * stream)
+{
+  QtDemuxCencSampleSetInfo *ss_info = NULL;
+  GPtrArray *old_crypto_info = NULL;
+  guint old_entries = 0;
+  guint i;
+
+  g_return_val_if_fail (qtdemux != NULL, FALSE);
+  g_return_val_if_fail (stream != NULL, FALSE);
+  g_return_val_if_fail (stream->protection_scheme_info != NULL, FALSE);
+  g_return_val_if_fail (stream->protection_scheme_type == FOURCC_cenc
+      || stream->protection_scheme_type == FOURCC_cbcs, FALSE);
+
+  ss_info = (QtDemuxCencSampleSetInfo *) stream->protection_scheme_info;
+
+  if (ss_info->crypto_info) {
+    old_crypto_info = ss_info->crypto_info;
+    /* Count number of non-null entries remaining at the tail end */
+    for (i = old_crypto_info->len; i > 0; i--) {
+      if (g_ptr_array_index (old_crypto_info, i - 1) == NULL)
+        break;
+      old_entries++;
+    }
+  }
+
+  /* Don't pre-allocate from the untrusted sample_count, let the array grow */
+  ss_info->crypto_info = g_ptr_array_new_with_free_func ((GDestroyNotify)
+      qtdemux_gst_structure_free);
+
+  /* We preserve old entries because we parse the next moof in advance
+   * of consuming all samples from the previous moof, and otherwise
+   * we'd discard the corresponding crypto info for the samples
+   * from the previous fragment. */
+  if (old_entries) {
+    GST_DEBUG_OBJECT (qtdemux, "Preserving %u old crypto info entries",
+        old_entries);
+    for (i = old_crypto_info->len - old_entries; i < old_crypto_info->len; i++) {
+      g_ptr_array_add (ss_info->crypto_info, g_ptr_array_index (old_crypto_info,
+              i));
+      g_ptr_array_index (old_crypto_info, i) = NULL;
+    }
+  }
+
+  /* Everything now belongs to the new array */
+  g_clear_pointer (&old_crypto_info, g_ptr_array_unref);
+
+  return TRUE;
 }

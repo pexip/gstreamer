@@ -3429,6 +3429,9 @@ if desired.</doc>
             <type name="BaseParseFrame" c:type="GstBaseParseFrame*"/>
           </parameter>
           <parameter name="skipsize" direction="out" caller-allocates="0" transfer-ownership="full">
+            <doc xml:space="preserve" filename="../subprojects/gstreamer/libs/gst/base/gstbaseparse.h">amount of bytes to skip from the start of the
+  frame if no frame could be parsed, 0 if no skipping is needed.
+  Negative values are invalid.</doc>
             <type name="gint" c:type="gint*"/>
           </parameter>
         </parameters>
@@ -4060,6 +4063,14 @@ If set to %FALSE, decision of whether to parse the data or not is up to
 the implementation (standard behaviour).</doc>
         <type name="gboolean" c:type="gboolean"/>
       </property>
+      <property name="error-no-valid-frames" version="1.30" writable="1" transfer-ownership="none" default-value="TRUE">
+        <doc xml:space="preserve" filename="../subprojects/gstreamer/libs/gst/base/gstbaseparse.c">If set to %TRUE, baseparse will post an error on the bus if no valid frames
+were produced on EOS. This is the default legacy behaviour. If set to
+%FALSE, a warning message will be posted instead, the user will have to
+ensure it properly handles the fact that a parser might potentially push
+EOS without any data.</doc>
+        <type name="gboolean" c:type="gboolean"/>
+      </property>
       <field name="element">
         <doc xml:space="preserve" filename="../subprojects/gstreamer/libs/gst/base/gstbaseparse.h">the parent element.</doc>
         <type name="Gst.Element" c:type="GstElement"/>
@@ -4167,6 +4178,9 @@ needed. At minimum @handle_frame needs to be overridden.</doc>
               <type name="BaseParseFrame" c:type="GstBaseParseFrame*"/>
             </parameter>
             <parameter name="skipsize" direction="out" caller-allocates="0" transfer-ownership="full">
+              <doc xml:space="preserve" filename="../subprojects/gstreamer/libs/gst/base/gstbaseparse.h">amount of bytes to skip from the start of the
+  frame if no frame could be parsed, 0 if no skipping is needed.
+  Negative values are invalid.</doc>
               <type name="gint" c:type="gint*"/>
             </parameter>
           </parameters>
@@ -5592,7 +5606,9 @@ with name `application/x-gst-base-sink-stats` with the following fields:
 
 - "average-rate"  G_TYPE_DOUBLE   average frame rate
 - "dropped" G_TYPE_UINT64   Number of dropped frames
-- "rendered" G_TYPE_UINT64   Number of rendered frames</doc>
+- "rendered" G_TYPE_UINT64   Number of rendered frames
+- "total-dropped" G_TYPE_UINT64   Number of dropped frames (no reset). Since: 1.30
+- "total-rendered" G_TYPE_UINT64   Number of rendered frames (no reset). Since: 1.30</doc>
         <type name="Gst.Structure"/>
       </property>
       <property name="sync" writable="1" transfer-ownership="none" setter="set_sync" getter="get_sync" default-value="TRUE">

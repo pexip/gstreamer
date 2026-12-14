@@ -24,8 +24,8 @@
 #include "gstonnximporter-hip.h"
 #include <string.h>
 
-GST_DEBUG_CATEGORY_EXTERN (onnx_inference_debug);
-#define GST_CAT_DEFAULT onnx_inference_debug
+GST_DEBUG_CATEGORY_EXTERN (onnx_base_inference_debug);
+#define GST_CAT_DEFAULT onnx_base_inference_debug
 
 /* *INDENT-OFF* */
 static const gchar kernel_source[] =
@@ -195,21 +195,17 @@ struct _GstOnnxImporterHip
 {
   GstOnnxImporter parent;
 
-  const OrtApi *api;
   OrtMemoryInfo *memory_info;
-
-  GstVideoInfo info;
-  GstOnnxImporterConfig config;
-  ONNXTensorElementDataType data_type_onnx;
-  gboolean needs_normalization;
+  OrtValue *value;
+  GArray *wrapped_array;
 
   gboolean is_packed;
-  gsize elem_size;
-  GstVideoFrame frame;
 
   GstHipDevice *device;
   GstHipStream *stream;
 
+  GstVideoFrame frame;
+  gsize device_ptr_size;
   gpointer device_ptr;
 
   hipModule_t kernel_module;
@@ -218,13 +214,18 @@ struct _GstOnnxImporterHip
   hipFunction_t scale_packed_func_u8;
   hipFunction_t scale_plane_func_u8;
   hipFunction_t active_func;
+
+  gboolean configured;
 };
 
 static void gst_onnx_importer_hip_finalize (GObject * object);
-static gboolean gst_onnx_importer_hip_setup (GstOnnxImporter * importer,
+static void gst_onnx_importer_hip_setup (GstOnnxImporter * importer,
     const GstVideoInfo * info, const GstOnnxImporterConfig * config);
 static OrtValue *gst_onnx_importer_hip_prepare (GstOnnxImporter * importer,
     GstBuffer * buffer);
+static OrtValue *gst_onnx_importer_hip_prepare_wrapped (GstOnnxImporter *
+    importer, GstBuffer * buffer, ONNXTensorElementDataType data_type,
+    const gint64 * dims, gsize dims_count);
 static void gst_onnx_importer_hip_unprepare (GstOnnxImporter * importer);
 
 #define gst_onnx_importer_hip_parent_class parent_class
@@ -241,6 +242,7 @@ gst_onnx_importer_hip_class_init (GstOnnxImporterHipClass * klass)
 
   importer_class->setup = gst_onnx_importer_hip_setup;
   importer_class->prepare = gst_onnx_importer_hip_prepare;
+  importer_class->prepare_wrapped = gst_onnx_importer_hip_prepare_wrapped;
   importer_class->unprepare = gst_onnx_importer_hip_unprepare;
 }
 
@@ -250,13 +252,41 @@ gst_onnx_importer_hip_init (GstOnnxImporterHip * self)
 }
 
 static void
+gst_onnx_importer_hip_unprepare_internal (GstOnnxImporterHip * self)
+{
+  if (self->value) {
+    GstOnnxImporter *base = GST_ONNX_IMPORTER (self);
+    base->api->ReleaseValue (self->value);
+    self->value = NULL;
+  }
+
+  if (self->wrapped_array)
+    g_array_set_size (self->wrapped_array, 0);
+
+  if (self->frame.buffer)
+    gst_video_frame_unmap (&self->frame);
+}
+
+static void
+gst_onnx_importer_hip_unprepare (GstOnnxImporter * importer)
+{
+  GstOnnxImporterHip *self = GST_ONNX_IMPORTER_HIP (importer);
+
+  gst_onnx_importer_hip_unprepare_internal (self);
+
+  GST_ONNX_IMPORTER_CLASS (parent_class)->unprepare (importer);
+}
+
+static void
 gst_onnx_importer_hip_reset (GstOnnxImporterHip * self, gboolean hard)
 {
-  gst_onnx_importer_hip_unprepare (GST_ONNX_IMPORTER (self));
+  self->configured = FALSE;
+
+  gst_onnx_importer_hip_unprepare_internal (self);
 
   if (hard) {
     gst_hip_device_set_current (self->device);
-    self->config.tensor_size = 0;
+    self->device_ptr_size = 0;
 
     if (self->device_ptr)
       HipFree (GST_HIP_VENDOR_AMD, self->device_ptr);
@@ -268,10 +298,15 @@ static void
 gst_onnx_importer_hip_finalize (GObject * object)
 {
   GstOnnxImporterHip *self = GST_ONNX_IMPORTER_HIP (object);
+  GstOnnxImporter *base = GST_ONNX_IMPORTER (object);
 
   gst_onnx_importer_hip_reset (self, TRUE);
+
+  if (self->wrapped_array)
+    g_array_unref (self->wrapped_array);
+
   if (self->memory_info)
-    self->api->ReleaseMemoryInfo (self->memory_info);
+    base->api->ReleaseMemoryInfo (self->memory_info);
 
   gst_hip_device_set_current (self->device);
   if (self->kernel_module)
@@ -283,59 +318,73 @@ gst_onnx_importer_hip_finalize (GObject * object)
   G_OBJECT_CLASS (parent_class)->finalize (object);
 }
 
-static gboolean
+static void
 gst_onnx_importer_hip_setup (GstOnnxImporter * importer,
     const GstVideoInfo * info, const GstOnnxImporterConfig * config)
 {
   GstOnnxImporterHip *self = GST_ONNX_IMPORTER_HIP (importer);
   hipError_t hip_ret;
 
+  /* reset will clear configured flag */
   gst_onnx_importer_hip_reset (self, FALSE);
 
   if (!gst_hip_device_set_current (self->device)) {
     GST_ERROR_OBJECT (self, "Couldn't make device current");
-    return FALSE;
+    return;
   }
 
   self->is_packed = GST_VIDEO_INFO_N_COMPONENTS (info) == 3 &&
       GST_VIDEO_INFO_N_PLANES (info) == 1;
 
-  switch (config->data_type) {
-    case GST_TENSOR_DATA_TYPE_UINT8:
-      self->data_type_onnx = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
-      self->elem_size = sizeof (guint8);
-      self->active_func = self->is_packed ? self->scale_packed_func_u8 :
-          self->scale_plane_func_u8;
-      break;
-    case GST_TENSOR_DATA_TYPE_FLOAT32:
-      self->data_type_onnx = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-      self->elem_size = sizeof (gfloat);
-      self->active_func = self->is_packed ?
-          self->scale_packed_func_f32 : self->scale_plane_func_f32;
-      break;
-    default:
-      g_assert_not_reached ();
-      return FALSE;
+  if (config->data_type == GST_TENSOR_DATA_TYPE_FLOAT32) {
+    self->active_func = self->is_packed ?
+        self->scale_packed_func_f32 : self->scale_plane_func_f32;
+  } else {
+    self->active_func = self->is_packed ?
+        self->scale_packed_func_u8 : self->scale_plane_func_u8;
   }
 
-  if (self->config.tensor_size != config->tensor_size) {
+  if (self->device_ptr_size != config->tensor_size) {
     if (self->device_ptr)
       HipFree (GST_HIP_VENDOR_AMD, self->device_ptr);
     self->device_ptr = NULL;
+    self->device_ptr_size = 0;
   }
-
-  self->info = *info;
-  self->config = *config;
-  self->needs_normalization =
-      gst_onnx_importer_config_needs_normalization (config, info);
 
   if (!self->device_ptr) {
     hip_ret = HipMalloc (GST_HIP_VENDOR_AMD, &self->device_ptr,
         config->tensor_size);
     if (!gst_hip_result (hip_ret, GST_HIP_VENDOR_AMD)) {
-      GST_ERROR_OBJECT (self, "Couldn't allocate device memory");
-      return FALSE;
+      GST_ERROR_OBJECT (self, "Couldn't allocate memory");
+      return;
     }
+
+    self->device_ptr_size = config->tensor_size;
+  }
+
+  self->configured = TRUE;
+}
+
+static gboolean
+is_compatible_buffer (GstOnnxImporterHip * self, GstBuffer * buffer)
+{
+  guint n_mem = gst_buffer_n_memory (buffer);
+  if (n_mem != 1) {
+    /* GstHip expects a single memory per buffer */
+    GST_DEBUG_OBJECT (self, "Unexpected memory layout");
+    return FALSE;
+  }
+
+  GstMemory *mem = gst_buffer_peek_memory (buffer, 0);
+  if (!gst_is_hip_memory (mem)) {
+    GST_DEBUG_OBJECT (self, "Not a HIP memory");
+    return FALSE;
+  }
+
+  GstHipMemory *hmem = GST_HIP_MEMORY_CAST (mem);
+  if (!gst_hip_device_is_equal (hmem->device, self->device)) {
+    GST_DEBUG_OBJECT (self, "Different device, need CPU fallback");
+    return FALSE;
   }
 
   return TRUE;
@@ -345,39 +394,28 @@ static OrtValue *
 gst_onnx_importer_hip_prepare (GstOnnxImporter * importer, GstBuffer * buffer)
 {
   GstOnnxImporterHip *self = GST_ONNX_IMPORTER_HIP (importer);
-  const GstVideoInfo *info = &self->info;
+  const GstVideoInfo *info = &importer->info;
   GstVideoFrame *vframe = &self->frame;
-  const OrtApi *api = self->api;
+  const OrtApi *api = importer->api;
   OrtStatus *status = NULL;
   OrtValue *ret = NULL;
   gpointer tensor_data = NULL;
   hipStream_t stream;
   GstHipStream *mem_stream;
   hipError_t hip_ret = hipSuccess;
-  const GstOnnxImporterConfig *config = &self->config;
+  const GstOnnxImporterConfig *config = &importer->config;
 
-  gst_onnx_importer_hip_unprepare (importer);
+  gst_onnx_importer_hip_unprepare_internal (self);
 
-  guint n_mem = gst_buffer_n_memory (buffer);
-  if (n_mem != 1) {
-    /* GstHip expects a single memory per buffer */
-    GST_DEBUG_OBJECT (self, "Unexpected memory layout");
-    return NULL;
-  }
+  /* We failed to configure, do CPU fallback */
+  if (!self->configured)
+    return GST_ONNX_IMPORTER_CLASS (parent_class)->prepare (importer, buffer);
+
+  if (!is_compatible_buffer (self, buffer))
+    return GST_ONNX_IMPORTER_CLASS (parent_class)->prepare (importer, buffer);
 
   GstMemory *mem = gst_buffer_peek_memory (buffer, 0);
-  if (!gst_is_hip_memory (mem)) {
-    GST_DEBUG_OBJECT (self, "Not a HIP memory");
-    return NULL;
-  }
-
   GstHipMemory *hmem = GST_HIP_MEMORY_CAST (mem);
-  if (gst_hip_device_get_vendor (hmem->device) != GST_HIP_VENDOR_AMD ||
-      gst_hip_device_get_device_id (hmem->device) !=
-      gst_hip_device_get_device_id (self->device)) {
-    GST_DEBUG_OBJECT (self, "Different device, need CPU fallback");
-    return NULL;
-  }
 
   if (!gst_video_frame_map (vframe, info, buffer,
           (GstMapFlags) (GST_MAP_READ_HIP | GST_VIDEO_FRAME_MAP_FLAG_NO_REF))) {
@@ -398,7 +436,7 @@ gst_onnx_importer_hip_prepare (GstOnnxImporter * importer, GstBuffer * buffer)
 
   {
     guint n_planes = GST_VIDEO_INFO_N_PLANES (info);
-    gboolean direct = !self->needs_normalization;
+    gboolean direct = !importer->needs_normalization;
 
     if (direct) {
       for (guint p = 0; p < n_planes; p++) {
@@ -445,7 +483,7 @@ gst_onnx_importer_hip_prepare (GstOnnxImporter * importer, GstBuffer * buffer)
         size_t src_stride = GST_VIDEO_FRAME_PLANE_STRIDE (vframe, 0);
         gpointer dst = self->device_ptr;
 
-        if (self->needs_normalization) {
+        if (importer->needs_normalization) {
           float scale0 = (float) config->scales[0];
           float scale1 = (float) config->scales[1];
           float scale2 = (float) config->scales[2];
@@ -502,7 +540,7 @@ gst_onnx_importer_hip_prepare (GstOnnxImporter * importer, GstBuffer * buffer)
           size_t src_stride = GST_VIDEO_FRAME_PLANE_STRIDE (vframe, comp);
           guint8 *dst = (guint8 *) self->device_ptr + dst_offset;
 
-          if (self->needs_normalization) {
+          if (importer->needs_normalization) {
             float scale = (float) config->scales[comp];
             float offset = (float) config->offsets[comp];
 
@@ -548,7 +586,7 @@ gst_onnx_importer_hip_prepare (GstOnnxImporter * importer, GstBuffer * buffer)
             goto error;
           }
 
-          dst_offset += self->elem_size * plane_width * plane_height;
+          dst_offset += importer->elem_size * plane_width * plane_height;
         }
       }
 
@@ -568,11 +606,13 @@ gst_onnx_importer_hip_prepare (GstOnnxImporter * importer, GstBuffer * buffer)
 
   status = api->CreateTensorWithDataAsOrtValue (self->memory_info,
       tensor_data, config->tensor_size,
-      config->dims, config->dims_count, self->data_type_onnx, &ret);
+      config->dims, config->dims_count, importer->data_type_onnx, &ret);
   if (status)
     goto error;
 
   GST_LOG_OBJECT (self, "Exporting done");
+
+  self->value = ret;
 
   return ret;
 
@@ -583,39 +623,106 @@ error:
     api->ReleaseStatus (status);
   }
 
-  gst_onnx_importer_hip_unprepare (importer);
+  gst_onnx_importer_hip_unprepare_internal (self);
+
   return NULL;
 }
 
-static void
-gst_onnx_importer_hip_unprepare (GstOnnxImporter * importer)
+static OrtValue *
+gst_onnx_importer_hip_prepare_wrapped (GstOnnxImporter * importer,
+    GstBuffer * buffer, ONNXTensorElementDataType data_type,
+    const gint64 * dims, gsize dims_count)
 {
   GstOnnxImporterHip *self = GST_ONNX_IMPORTER_HIP (importer);
+  OrtStatus *status = NULL;
+  GstOnnxImporterWrapData data = { NULL, };
+  const OrtApi *api = importer->api;
 
-  if (self->frame.buffer)
-    gst_video_frame_unmap (&self->frame);
+  if (!is_compatible_buffer (self, buffer)) {
+    return GST_ONNX_IMPORTER_CLASS (parent_class)->prepare_wrapped (importer,
+        buffer, data_type, dims, dims_count);
+  }
 
-  memset (&self->frame, 0, sizeof (GstVideoFrame));
+  if (!gst_buffer_map (buffer, &data.map, GST_MAP_READ_HIP)) {
+    GST_ERROR_OBJECT (self, "Couldn't map tensor buffer");
+    return NULL;
+  }
+
+  GstMemory *mem = gst_buffer_peek_memory (buffer, 0);
+  gst_hip_memory_sync (GST_HIP_MEMORY_CAST (mem));
+
+  status = api->CreateTensorWithDataAsOrtValue (self->memory_info,
+      data.map.data, data.map.size, dims, dims_count, data_type, &data.value);
+  if (status) {
+    GST_ERROR_OBJECT (self, "Couldn't create input: %s",
+        api->GetErrorMessage (status));
+    api->ReleaseStatus (status);
+    gst_buffer_unmap (buffer, &data.map);
+    return NULL;
+  }
+
+  data.api = api;
+  data.buffer = gst_buffer_ref (buffer);
+
+  GST_DEBUG_OBJECT (self, "Wrapped tensor buffer %" GST_PTR_FORMAT, buffer);
+
+  g_array_append_val (self->wrapped_array, data);
+
+  return data.value;
 }
 
 GstOnnxImporter *
-gst_onnx_importer_hip_new (const OrtApi * api, GstHipDevice * device)
+gst_onnx_importer_hip_new (const OrtApi * api, GstHipDevice * device,
+    GstOnnxImporterProcType proc_type)
 {
-  OrtMemoryInfo *memory_info;
   guint device_id = gst_hip_device_get_device_id (device);
+  OrtMemoryInfo *memory_info;
+  OrtStatus *status = NULL;
+  hipModule_t kernel_module = NULL;
+
+  GstOnnxImporterHip *self = g_object_new (GST_TYPE_ONNX_IMPORTER_HIP, NULL);
+  gst_object_ref_sink (self);
+
+  self->device = (GstHipDevice *) gst_object_ref (device);
+
+  GstOnnxImporter *base = GST_ONNX_IMPORTER (self);
+  if (!gst_onnx_importer_create_system_memory_info (base, api, proc_type)) {
+    gst_object_unref (self);
+    return NULL;
+  }
+
+  status = api->CreateMemoryInfo ("Hip",
+      OrtDeviceAllocator, device_id, OrtMemTypeDefault, &memory_info);
+  if (status) {
+    GST_ERROR ("Couldn't create memory info: %s",
+        api->GetErrorMessage (status));
+    api->ReleaseStatus (status);
+    gst_object_unref (self);
+    return NULL;
+  }
+
+  self->memory_info = memory_info;
+
+  if (proc_type == GST_ONNX_IMPORTER_PROC_WRAP) {
+    self->wrapped_array = g_array_new (FALSE,
+        TRUE, sizeof (GstOnnxImporterWrapData));
+    g_array_set_clear_func (self->wrapped_array,
+        (GDestroyNotify) gst_onnx_importer_wrap_data_clear);
+
+    return base;
+  }
 
   const gchar *blob = get_blob_for_device (device);
   if (!blob) {
     GST_WARNING_OBJECT (device, "Couldn't get compiled blob");
-    return NULL;
+    goto error;
   }
 
   if (!gst_hip_device_set_current (device)) {
     GST_ERROR_OBJECT (device, "Could't make device current");
-    return NULL;
+    goto error;
   }
 
-  hipModule_t kernel_module;
   hipFunction_t scale_packed_func_f32;
   hipFunction_t scale_plane_func_f32;
   hipFunction_t scale_packed_func_u8;
@@ -625,57 +732,37 @@ gst_onnx_importer_hip_new (const OrtApi * api, GstHipDevice * device)
       HipModuleLoadData (GST_HIP_VENDOR_AMD, &kernel_module, blob);
   if (!gst_hip_result (hip_ret, GST_HIP_VENDOR_AMD)) {
     GST_ERROR_OBJECT (device, "Couldn't load kernel");
-    return NULL;
+    goto error;
   }
 
   hip_ret = HipModuleGetFunction (GST_HIP_VENDOR_AMD, &scale_packed_func_f32,
       kernel_module, "scale_packed_f32");
   if (!gst_hip_result (hip_ret, GST_HIP_VENDOR_AMD)) {
     GST_ERROR_OBJECT (device, "Couldn't get kernel function");
-    HipModuleUnload (GST_HIP_VENDOR_AMD, kernel_module);
-    return NULL;
+    goto error;
   }
 
   hip_ret = HipModuleGetFunction (GST_HIP_VENDOR_AMD, &scale_plane_func_f32,
       kernel_module, "scale_plane_f32");
   if (!gst_hip_result (hip_ret, GST_HIP_VENDOR_AMD)) {
     GST_ERROR_OBJECT (device, "Couldn't get kernel function");
-    HipModuleUnload (GST_HIP_VENDOR_AMD, kernel_module);
-    return NULL;
+    goto error;
   }
 
   hip_ret = HipModuleGetFunction (GST_HIP_VENDOR_AMD, &scale_packed_func_u8,
       kernel_module, "scale_packed_u8");
   if (!gst_hip_result (hip_ret, GST_HIP_VENDOR_AMD)) {
     GST_ERROR_OBJECT (device, "Couldn't get kernel function");
-    HipModuleUnload (GST_HIP_VENDOR_AMD, kernel_module);
-    return NULL;
+    goto error;
   }
 
   hip_ret = HipModuleGetFunction (GST_HIP_VENDOR_AMD, &scale_plane_func_u8,
       kernel_module, "scale_plane_u8");
   if (!gst_hip_result (hip_ret, GST_HIP_VENDOR_AMD)) {
     GST_ERROR_OBJECT (device, "Couldn't get kernel function");
-    HipModuleUnload (GST_HIP_VENDOR_AMD, kernel_module);
-    return NULL;
+    goto error;
   }
 
-  OrtStatus *status = api->CreateMemoryInfo ("Hip",
-      OrtDeviceAllocator, device_id, OrtMemTypeDefault, &memory_info);
-  if (status) {
-    GST_ERROR ("Couldn't create memory info: %s",
-        api->GetErrorMessage (status));
-    api->ReleaseStatus (status);
-    HipModuleUnload (GST_HIP_VENDOR_AMD, kernel_module);
-    return NULL;
-  }
-
-  GstOnnxImporterHip *self = g_object_new (GST_TYPE_ONNX_IMPORTER_HIP, NULL);
-
-  gst_object_ref_sink (self);
-  self->api = api;
-  self->memory_info = memory_info;
-  self->device = (GstHipDevice *) gst_object_ref (device);
   self->stream = gst_hip_stream_new (GST_HIP_VENDOR_AMD, device_id);
   if (!self->stream) {
     GST_WARNING_OBJECT (self,
@@ -688,5 +775,12 @@ gst_onnx_importer_hip_new (const OrtApi * api, GstHipDevice * device)
   self->scale_packed_func_u8 = scale_packed_func_u8;
   self->scale_plane_func_u8 = scale_plane_func_u8;
 
-  return (GstOnnxImporter *) self;
+  return base;
+
+error:
+  if (kernel_module)
+    HipModuleUnload (GST_HIP_VENDOR_AMD, kernel_module);
+
+  gst_object_unref (self);
+  return NULL;
 }

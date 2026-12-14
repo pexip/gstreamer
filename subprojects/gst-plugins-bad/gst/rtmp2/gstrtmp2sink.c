@@ -30,7 +30,9 @@
  * gst-launch -v videotestsrc ! x264enc ! flvmux ! rtmp2sink
  *     location=rtmp://server.example.com/live/myStream
  * ]|
- * FIXME Describe what the pipeline does.
+ *
+ * Encode a test video stream to FLV video format and stream it via RTMP. Note
+ * that stream keys are configured via the location URL itself.
  * </refsect2>
  */
 
@@ -97,6 +99,29 @@ typedef struct
   GstBaseSinkClass parent_class;
 } GstRtmp2SinkClass;
 
+/* Wrapper subclass for legacy rtmpsink with its own GType, needed for hotdoc */
+typedef struct
+{
+  GstRtmp2Sink parent;
+} GstRTMPSink;
+
+typedef struct
+{
+  GstRtmp2SinkClass parent_class;
+} GstRTMPSinkClass;
+
+G_DEFINE_TYPE (GstRTMPSink, gst_rtmp_sink, GST_TYPE_RTMP2_SINK);
+
+static void
+gst_rtmp_sink_init (GstRTMPSink * sink)
+{
+}
+
+static void
+gst_rtmp_sink_class_init (GstRTMPSinkClass * klass)
+{
+}
+
 /* GObject virtual functions */
 static void gst_rtmp2_sink_set_property (GObject * object,
     guint property_id, const GValue * value, GParamSpec * pspec);
@@ -137,6 +162,7 @@ enum
   PROP_SCHEME,
   PROP_HOST,
   PROP_PORT,
+  PROP_LOCAL_ADDRESS,
   PROP_APPLICATION,
   PROP_STREAM,
   PROP_SECURE_TOKEN,
@@ -171,6 +197,8 @@ G_DEFINE_TYPE_WITH_CODE (GstRtmp2Sink, gst_rtmp2_sink, GST_TYPE_BASE_SINK,
     G_IMPLEMENT_INTERFACE (GST_TYPE_RTMP_LOCATION_HANDLER, NULL));
 GST_ELEMENT_REGISTER_DEFINE_WITH_CODE (rtmp2sink, "rtmp2sink",
     GST_RANK_PRIMARY + 1, GST_TYPE_RTMP2_SINK, rtmp2_element_init (plugin));
+GST_ELEMENT_REGISTER_DEFINE (rtmpsink, "rtmpsink", GST_RANK_NONE,
+    gst_rtmp_sink_get_type ());
 
 static void
 gst_rtmp2_sink_class_init (GstRtmp2SinkClass * klass)
@@ -200,6 +228,8 @@ gst_rtmp2_sink_class_init (GstRtmp2SinkClass * klass)
   g_object_class_override_property (gobject_class, PROP_SCHEME, "scheme");
   g_object_class_override_property (gobject_class, PROP_HOST, "host");
   g_object_class_override_property (gobject_class, PROP_PORT, "port");
+  g_object_class_override_property (gobject_class, PROP_LOCAL_ADDRESS,
+      "local-address");
   g_object_class_override_property (gobject_class, PROP_APPLICATION,
       "application");
   g_object_class_override_property (gobject_class, PROP_STREAM, "stream");
@@ -328,6 +358,12 @@ gst_rtmp2_sink_set_property (GObject * object, guint property_id,
       self->location.port = g_value_get_int (value);
       GST_OBJECT_UNLOCK (self);
       break;
+    case PROP_LOCAL_ADDRESS:
+      GST_OBJECT_LOCK (self);
+      g_free (self->location.local_address);
+      self->location.local_address = g_value_dup_string (value);
+      GST_OBJECT_UNLOCK (self);
+      break;
     case PROP_APPLICATION:
       GST_OBJECT_LOCK (self);
       g_free (self->location.application);
@@ -447,6 +483,11 @@ gst_rtmp2_sink_get_property (GObject * object, guint property_id,
     case PROP_PORT:
       GST_OBJECT_LOCK (self);
       g_value_set_int (value, self->location.port);
+      GST_OBJECT_UNLOCK (self);
+      break;
+    case PROP_LOCAL_ADDRESS:
+      GST_OBJECT_LOCK (self);
+      g_value_set_string (value, self->location.local_address);
       GST_OBJECT_UNLOCK (self);
       break;
     case PROP_APPLICATION:

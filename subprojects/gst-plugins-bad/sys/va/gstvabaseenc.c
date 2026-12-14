@@ -62,8 +62,6 @@ G_DEFINE_ABSTRACT_TYPE_WITH_CODE (GstVaBaseEnc, gst_va_base_enc,
         "vabaseenc", 0, "vabaseenc element"););
 /* *INDENT-ON* */
 
-extern GRecMutex GST_VA_SHARED_LOCK;
-
 static void
 gst_va_base_enc_reset_state_default (GstVaBaseEnc * base)
 {
@@ -144,12 +142,25 @@ gst_va_base_enc_close (GstVideoEncoder * venc)
   return TRUE;
 }
 
+static void
+_release_all_frames (GstVaBaseEnc * base)
+{
+  GstVideoEncoder *venc = GST_VIDEO_ENCODER (base);
+  GList *frames, *l;
+
+  frames = gst_video_encoder_get_frames (venc);
+  for (l = frames; l; l = l->next)
+    gst_video_encoder_release_frame (venc, (GstVideoCodecFrame *) l->data);
+  g_list_free_full (frames, (GDestroyNotify) gst_video_codec_frame_unref);
+}
+
 static gboolean
 gst_va_base_enc_stop (GstVideoEncoder * venc)
 {
   GstVaBaseEnc *base = GST_VA_BASE_ENC (venc);
 
   _flush_all_frames (base);
+  _release_all_frames (base);
 
   if (!gst_va_encoder_close (base->encoder)) {
     GST_ERROR_OBJECT (base, "Failed to close the VA encoder");
@@ -218,8 +229,7 @@ _get_sinkpad_pool (GstElement * element, gpointer data)
 
   allocator = gst_va_allocator_new (base->display, surface_formats);
 
-  usage_hint = va_get_surface_usage_hint (base->display,
-      klass->entrypoint, GST_PAD_SINK, FALSE);
+  usage_hint = va_get_surface_usage_hint (klass->entrypoint, GST_PAD_SINK);
 
   base->priv->raw_pool = gst_va_pool_new_with_config (caps, 1, 0, usage_hint,
       GST_VA_FEATURE_AUTO, allocator, &params);
@@ -501,20 +511,24 @@ gst_va_base_enc_propose_allocation (GstVideoEncoder * venc, GstQuery * query)
   GstCaps *caps;
   gboolean need_pool = FALSE;
   guint size = 0, usage_hint;
+  guint min_buffers = base->min_buffers;
 
   gst_query_parse_allocation (query, &caps, &need_pool);
   if (!caps)
     return FALSE;
 
-  usage_hint = va_get_surface_usage_hint (base->display,
-      VAEntrypointEncSlice, GST_PAD_SINK, gst_video_is_dma_drm_caps (caps));
+  usage_hint = va_get_surface_usage_hint (GST_VA_BASE_ENC_ENTRYPOINT (base),
+      GST_PAD_SINK);
 
   gst_allocation_params_init (&params);
 
   if (!(allocator = _allocator_from_caps (base, caps)))
     return FALSE;
 
-  pool = gst_va_pool_new_with_config (caps, base->min_buffers, 0, usage_hint,
+  /* Testing showed that we need at least 3 buffers for good performance */
+  min_buffers = MAX (min_buffers, 3);
+
+  pool = gst_va_pool_new_with_config (caps, min_buffers, 0, usage_hint,
       GST_VA_FEATURE_AUTO, allocator, &params);
   if (!pool) {
     gst_object_unref (allocator);
@@ -525,7 +539,7 @@ gst_va_base_enc_propose_allocation (GstVideoEncoder * venc, GstQuery * query)
     goto config_failed;
 
   gst_query_add_allocation_param (query, allocator, &params);
-  gst_query_add_allocation_pool (query, pool, size, base->min_buffers, 0);
+  gst_query_add_allocation_pool (query, pool, size, min_buffers, 0);
 
   GST_DEBUG_OBJECT (base,
       "proposing %" GST_PTR_FORMAT " with allocator %" GST_PTR_FORMAT,

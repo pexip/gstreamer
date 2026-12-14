@@ -36,7 +36,7 @@
  * gst-launch-1.0 filesrc location=bouncing.mp4  ! decodebin
  * ! videoconvertscale add-borders=1 ! 'video/x-raw,pixel-aspect-ratio=1/1' \
  * ! onnxinference execution-provider=cpu model-file=./yolov8s.onnx  \
- * ! yolotensordecoder class-confidence-threshold=0.5 \
+ * ! yolov8tensordec class-confidence-threshold=0.5 \
  * ! ioutracker iou-score-threshold=0.7 \
  * ! videoconvert ! glimagesink
  * ]|
@@ -393,7 +393,7 @@ gst_iou_tracker_transform_ip (GstBaseTransform * trans, GstBuffer * buf)
       } else {
         //  Since object is not seen in this frame, we need to calulate predicted position
         //  based on previous position change
-        guint count = tdata->bbqueue.length;
+        gint count = tdata->bbqueue.length;
         BBox *new_box = g_new0 (BBox, 1);
 
         BBox *cur_box = g_queue_peek_head (&tdata->bbqueue);

@@ -212,6 +212,10 @@ mp3_type_frame_length_from_header (GstElement * mp3parse, guint32 header,
   version = 1 + lsf + mpg25;
 
   layer = 4 - ((header >> 17) & 0x3);
+  if (G_UNLIKELY (layer == 4)) {
+    GST_DEBUG_OBJECT (mp3parse, "invalid layer");
+    return 0;
+  }
 
   crc = (header >> 16) & 0x1;
 
@@ -225,6 +229,10 @@ mp3_type_frame_length_from_header (GstElement * mp3parse, guint32 header,
   }
 
   samplerate = (header >> 10) & 0x3;
+  if (G_UNLIKELY (samplerate == 3)) {
+    GST_DEBUG_OBJECT (mp3parse, "invalid samplerate index");
+    return 0;
+  }
   samplerate = mp3types_freqs[lsf + mpg25][samplerate];
 
   padding = (header >> 9) & 0x1;
@@ -359,7 +367,7 @@ gst_rtp_mpa_robust_depay_queue_frame (GstRtpMPARobustDepay * rtpmpadepay,
 
   /* ADU data would then extend past MP3 frame,
    * even using past byte reservoir */
-  if (-frame->backpointer + (gint) (map.size) > frame->size)
+  if (-frame->backpointer + (gint) (map.size) > (gint) frame->size)
     goto corrupt_frame;
 
   gst_buffer_unmap (buf, &map);
@@ -416,6 +424,14 @@ gst_rtp_mpa_robust_depay_deinterleave (GstRtpMPARobustDepay * rtpmpadepay,
   gboolean ret = FALSE;
   GstMapInfo map;
   guint val, iindex, icc;
+
+  /* every ADU starts with an 11 bit sync marker */
+  if (G_UNLIKELY (gst_buffer_get_size (buf) < 2)) {
+    GST_WARNING_OBJECT (rtpmpadepay,
+        "ADU too short to contain sync marker, ignoring");
+    gst_buffer_unref (buf);
+    return FALSE;
+  }
 
   gst_buffer_map (buf, &map, GST_MAP_READ);
   val = GST_READ_UINT16_BE (map.data) >> 5;
@@ -701,6 +717,10 @@ gst_rtp_mpa_robust_depay_process (GstRTPBaseDepayload * depayload,
       dtype = -1;
       size = payload_len;
     }
+
+    /* ADUs carry at least the 11 bit sync marker */
+    if (G_UNLIKELY (size < 2))
+      goto short_read;
 
     GST_LOG_OBJECT (rtpmpadepay, "offset %d has cont: %d, dtype: %d, size: %d",
         offset, cont, dtype, size);

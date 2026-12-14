@@ -42,6 +42,8 @@ GType gst_vulkan_timeline_semaphore_get_type (void);
  * GstVulkanTimelineSemaphore:
  * @parent: parent #GstMiniObject
  * @semaphore: the #GstVulkanHandle containing the sempahore
+ * @export_handle_types: the VkExternalSemaphoreHandleTypeFlags the semaphore
+ *     was created exportable with, or 0
  *
  * Since: 1.30
  */
@@ -50,6 +52,7 @@ struct _GstVulkanTimelineSemaphore
   GstMiniObject parent;
 
   GstVulkanHandle *semaphore;
+  VkExternalSemaphoreHandleTypeFlags export_handle_types;
 
   /* <private> */
   GMutex lock;
@@ -113,7 +116,9 @@ gst_clear_vulkan_timeline_semaphore (GstVulkanTimelineSemaphore ** timeline_ptr)
 
 GST_VULKAN_API
 GstVulkanTimelineSemaphore * gst_vulkan_timeline_semaphore_new (GstVulkanDevice * device);
-
+GST_VULKAN_API
+GstVulkanTimelineSemaphore * gst_vulkan_timeline_semaphore_new_with_exportable (GstVulkanDevice * device,
+                                                                  VkExternalSemaphoreHandleTypeFlags ext_flags);
 GST_VULKAN_API
 void            gst_vulkan_timeline_semaphore_lock            (GstVulkanTimelineSemaphore * timeline);
 GST_VULKAN_API

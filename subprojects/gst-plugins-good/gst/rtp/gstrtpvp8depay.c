@@ -63,6 +63,10 @@ GST_STATIC_PAD_TEMPLATE ("sink",
         "media = (string) \"video\","
         "encoding-name = (string) { \"VP8\", \"VP8-DRAFT-IETF-01\" }"));
 
+/* A frame is only bounded by the RTP marker bit, so this is a robustness
+ * bound on the memory accumulated while waiting for it. */
+#define DEFAULT_MAX_FRAGMENTATION_UNIT_SIZE (32 * 1024 * 1024)
+
 enum
 {
   PROP_0,
@@ -610,6 +614,16 @@ gst_rtp_vp8_depay_process (GstRTPBaseDepayload * depay, GstRTPBuffer * rtp)
     /* Store rtp payload data in adapter */
     gst_adapter_push (self->adapter, gst_rtp_buffer_get_payload_subbuffer (rtp,
             packet_info.hdrsize, -1));
+
+    if (!packet_info.end_of_frame &&
+        gst_adapter_available (self->adapter) >
+        DEFAULT_MAX_FRAGMENTATION_UNIT_SIZE) {
+      GST_WARNING_OBJECT (self, "Too big (> %u bytes) frame, dropping.",
+          DEFAULT_MAX_FRAGMENTATION_UNIT_SIZE);
+      gst_rtp_vp8_depay_reset_current_frame (self, &packet_info,
+          "Too big frame");
+      return NULL;
+    }
 
     /* Marker indicates that it was the last rtp packet for this frame */
     if (packet_info.end_of_frame) {

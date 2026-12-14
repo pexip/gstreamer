@@ -670,6 +670,7 @@ _reset_rc_props (GstVulkanH264Encoder * self,
     const GstVulkanVideoCapabilities * vk_caps)
 {
   GstVulkanVideoCapabilities _vkcaps;
+  gint32 min_qp_caps, max_qp_caps;
 
   if (!self->encoder)
     return;
@@ -683,12 +684,20 @@ _reset_rc_props (GstVulkanH264Encoder * self,
     vk_caps = &_vkcaps;
   }
 
+  /* minQp is signed and may be negative for high bit depths, while the QP
+   * properties are unsigned. */
+  if (vk_caps->encoder.codec.h264.minQp < 0)
+    GST_FIXME ("Ignoring driver's negative minQp capability");
+
+  min_qp_caps = MAX (vk_caps->encoder.codec.h264.minQp, 0);
+  max_qp_caps = vk_caps->encoder.codec.h264.maxQp;
+
   GST_OBJECT_LOCK (self);
   self->rc.ratecontrol = self->prop.ratecontrol;
   self->rc.min_qp = (self->prop.min_qp > 0) ?
-      MAX (self->prop.min_qp, vk_caps->encoder.codec.h264.minQp) : 0;
+      MAX ((gint32) self->prop.min_qp, min_qp_caps) : 0;
   self->rc.max_qp = (self->prop.max_qp > 0) ?
-      MIN (self->prop.max_qp, vk_caps->encoder.codec.h264.maxQp) : 0;
+      MIN ((gint32) self->prop.max_qp, max_qp_caps) : 0;
   GST_OBJECT_UNLOCK (self);
 
   {
@@ -702,15 +711,9 @@ _reset_rc_props (GstVulkanH264Encoder * self,
   if (self->rc.ratecontrol ==
       VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR) {
     GST_OBJECT_LOCK (self);
-    self->rc.qp_i =
-        CLAMP (self->prop.qp_i, vk_caps->encoder.codec.h264.minQp,
-        vk_caps->encoder.codec.h264.maxQp);
-    self->rc.qp_p =
-        CLAMP (self->prop.qp_p, vk_caps->encoder.codec.h264.minQp,
-        vk_caps->encoder.codec.h264.maxQp);
-    self->rc.qp_b =
-        CLAMP (self->prop.qp_b, vk_caps->encoder.codec.h264.minQp,
-        vk_caps->encoder.codec.h264.maxQp);
+    self->rc.qp_i = CLAMP ((gint32) self->prop.qp_i, min_qp_caps, max_qp_caps);
+    self->rc.qp_p = CLAMP ((gint32) self->prop.qp_p, min_qp_caps, max_qp_caps);
+    self->rc.qp_b = CLAMP ((gint32) self->prop.qp_b, min_qp_caps, max_qp_caps);
     GST_OBJECT_UNLOCK (self);
   } else {
     self->rc.qp_i = 0;
@@ -868,14 +871,14 @@ gst_vulkan_h264_encoder_new_sequence (GstH264Encoder * encoder,
       return GST_FLOW_ERROR;
 
     self->rc.bitrate =
-        desc->max_br * gst_h264_get_cpb_nal_factor (profile) / 1024;
+        (desc->max_br / 1024) * (gst_h264_get_cpb_nal_factor (profile) / 1024);
   }
 
   if (*level == 0) {
     const GstH264LevelDescriptor *desc;
 
-    desc = gst_h264_get_level_descriptor (profile, self->rc.bitrate,
-        &in_state->info, dpb_size);
+    desc = gst_h264_get_level_descriptor (profile,
+        (guint64) self->rc.bitrate * 1024, &in_state->info, dpb_size);
     if (!desc)
       return GST_FLOW_ERROR;
 
@@ -1978,39 +1981,33 @@ _query_context (GstVulkanH264Encoder * self, GstQuery * query,
 static gboolean
 gst_vulkan_h264_encoder_src_query (GstVideoEncoder * encoder, GstQuery * query)
 {
-  gboolean ret = FALSE;
-
   switch (GST_QUERY_TYPE (query)) {
     case GST_QUERY_CONTEXT:
-      ret =
-          _query_context (GST_VULKAN_H264_ENCODER (encoder), query,
-          GST_PAD_SINK);
+      if (_query_context (GST_VULKAN_H264_ENCODER (encoder), query,
+              GST_PAD_SINK))
+        return TRUE;
       break;
     default:
-      ret = GST_VIDEO_ENCODER_CLASS (parent_class)->src_query (encoder, query);
       break;
   }
 
-  return ret;
+  return GST_VIDEO_ENCODER_CLASS (parent_class)->src_query (encoder, query);
 }
 
 static gboolean
 gst_vulkan_h264_encoder_sink_query (GstVideoEncoder * encoder, GstQuery * query)
 {
-  gboolean ret = FALSE;
-
   switch (GST_QUERY_TYPE (query)) {
     case GST_QUERY_CONTEXT:
-      ret =
-          _query_context (GST_VULKAN_H264_ENCODER (encoder), query,
-          GST_PAD_SRC);
+      if (_query_context (GST_VULKAN_H264_ENCODER (encoder), query,
+              GST_PAD_SRC))
+        return TRUE;
       break;
     default:
-      ret = GST_VIDEO_ENCODER_CLASS (parent_class)->sink_query (encoder, query);
       break;
   }
 
-  return ret;
+  return GST_VIDEO_ENCODER_CLASS (parent_class)->sink_query (encoder, query);
 }
 
 static gboolean

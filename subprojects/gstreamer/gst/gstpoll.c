@@ -689,8 +689,22 @@ gst_poll_new (gboolean controllable)
   {
     gint control_sock[2];
 
+#ifdef SOCK_CLOEXEC
+    if (socketpair (PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, control_sock) < 0) {
+      if (errno != EINVAL)
+        goto no_socket_pair;
+      /* kernel without SOCK_CLOEXEC support */
+      if (socketpair (PF_UNIX, SOCK_STREAM, 0, control_sock) < 0)
+        goto no_socket_pair;
+      fcntl (control_sock[0], F_SETFD, FD_CLOEXEC);
+      fcntl (control_sock[1], F_SETFD, FD_CLOEXEC);
+    }
+#else
     if (socketpair (PF_UNIX, SOCK_STREAM, 0, control_sock) < 0)
       goto no_socket_pair;
+    fcntl (control_sock[0], F_SETFD, FD_CLOEXEC);
+    fcntl (control_sock[1], F_SETFD, FD_CLOEXEC);
+#endif
 
     nset->control_read_fd.fd = control_sock[0];
     nset->control_write_fd.fd = control_sock[1];
@@ -1389,9 +1403,16 @@ gst_poll_fd_has_pri (const GstPoll * set, GstPollFD * fd)
  * Wait for activity on the file descriptors in @set. This function waits up to
  * the specified @timeout.  A timeout of #GST_CLOCK_TIME_NONE waits forever.
  *
+ * This function can be interrupted by a signal, in which case -1 will be
+ * returned with errno set to EINTR.
+ *
  * For #GstPoll objects created with gst_poll_new(), this function can only be
  * called from a single thread at a time.  If called from multiple threads,
  * -1 will be returned with errno set to EPERM.
+ *
+ * When the #GstPoll is in flushing state, as set with
+ * gst_poll_set_flushing(), this function will return -1 with errno set to
+ * EBUSY.
  *
  * This is not true for timer #GstPoll objects created with
  * gst_poll_new_timer(), where it is allowed to have multiple threads waiting

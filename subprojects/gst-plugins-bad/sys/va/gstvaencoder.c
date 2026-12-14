@@ -460,8 +460,7 @@ _get_reconstructed_buffer_pool (GstVaEncoder * self)
     goto bail;
   }
 
-  usage_hint = va_get_surface_usage_hint (self->display, self->entrypoint,
-      GST_PAD_SINK, FALSE);
+  usage_hint = va_get_surface_usage_hint (self->entrypoint, GST_PAD_SINK);
 
   gst_allocation_params_init (&params);
 
@@ -1020,7 +1019,8 @@ gst_va_encoder_get_sinkpad_caps (GstVaEncoder * self)
     config = self->config;
     GST_OBJECT_UNLOCK (self);
 
-    sinkpad_caps = gst_va_create_raw_caps_from_config (self->display, config);
+    sinkpad_caps = gst_va_create_raw_caps_from_config (self->display, config,
+        GST_PAD_SINK);
     if (!sinkpad_caps) {
       GST_WARNING_OBJECT (self, "Invalid configuration caps");
       return NULL;
@@ -1067,18 +1067,13 @@ gst_va_encoder_get_srcpad_caps (GstVaEncoder * self)
 static gboolean
 _destroy_all_buffers (GstVaEncodePicture * pic)
 {
-  GstVaDisplay *display;
   VABufferID buffer;
   guint i;
   gboolean ret = TRUE;
 
-  display = gst_va_buffer_peek_display (pic->raw_buffer);
-  if (!display)
-    return FALSE;
-
   for (i = 0; i < pic->params->len; i++) {
     buffer = g_array_index (pic->params, VABufferID, i);
-    ret &= _destroy_buffer (display, buffer);
+    ret &= _destroy_buffer (pic->display, buffer);
   }
   pic->params = g_array_set_size (pic->params, 0);
 
@@ -1157,7 +1152,8 @@ gst_va_encode_picture_get_reconstruct_surface (GstVaEncodePicture * pic)
   g_return_val_if_fail (pic, VA_INVALID_ID);
   g_return_val_if_fail (pic->reconstruct_buffer, VA_INVALID_ID);
 
-  return gst_va_buffer_get_surface (pic->reconstruct_buffer);
+  return gst_va_display_get_buffer_surface (pic->display,
+      pic->reconstruct_buffer);
 }
 
 VASurfaceID
@@ -1166,7 +1162,7 @@ gst_va_encode_picture_get_raw_surface (GstVaEncodePicture * pic)
   g_return_val_if_fail (pic, VA_INVALID_ID);
   g_return_val_if_fail (pic->raw_buffer, VA_INVALID_ID);
 
-  return gst_va_buffer_get_surface (pic->raw_buffer);
+  return gst_va_display_get_buffer_surface (pic->display, pic->raw_buffer);
 }
 
 GstVaEncodePicture *
@@ -1228,6 +1224,7 @@ gst_va_encode_picture_new (GstVaEncoder * self, GstBuffer * raw_buffer)
   pic = g_new (GstVaEncodePicture, 1);
   pic->raw_buffer = gst_buffer_ref (raw_buffer);
   pic->reconstruct_buffer = reconstruct_buffer;
+  pic->display = gst_object_ref (self->display);
   pic->coded_buffer = coded_buffer;
   pic->corrupt = FALSE;
 
@@ -1239,21 +1236,16 @@ gst_va_encode_picture_new (GstVaEncoder * self, GstBuffer * raw_buffer)
 void
 gst_va_encode_picture_free (GstVaEncodePicture * pic)
 {
-  GstVaDisplay *display;
-
   g_return_if_fail (pic);
 
   _destroy_all_buffers (pic);
 
-  display = gst_va_buffer_peek_display (pic->raw_buffer);
-  if (!display)
-    return;
-
   if (pic->coded_buffer != VA_INVALID_ID)
-    _destroy_buffer (display, pic->coded_buffer);
+    _destroy_buffer (pic->display, pic->coded_buffer);
 
   gst_buffer_unref (pic->raw_buffer);
   gst_buffer_unref (pic->reconstruct_buffer);
+  gst_object_unref (pic->display);
 
   g_clear_pointer (&pic->params, g_array_unref);
 

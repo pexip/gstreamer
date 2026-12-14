@@ -2142,6 +2142,15 @@ connect_pad (GstParseBin * parsebin, GstElement * src, GstParsePad * parsepad,
       subtitle = FALSE;
     }
 
+    /* We can handle streams without any data coming from parsers */
+    pspec = g_object_class_find_property (G_OBJECT_GET_CLASS (element),
+        "error-no-valid-frames");
+    if (pspec && G_PARAM_SPEC_VALUE_TYPE (pspec) == G_TYPE_BOOLEAN) {
+      GST_DEBUG_OBJECT (parsebin,
+          "Disabling `error-no-valid-frames` on element");
+      g_object_set (G_OBJECT (element), "error-no-valid-frames", FALSE, NULL);
+    }
+
     /* link this element further */
     to_connect = connect_element (parsebin, pelem, chain);
 
@@ -3148,9 +3157,17 @@ gst_parse_chain_is_complete (GstParseChain * chain)
     }
   }
 
-  if (chain->parsed) {
-    complete = TRUE;
-    goto out;
+  if (chain->parsed && chain->endpad) {
+    /* Plugging a parser is not enough to expose: the parser creates its
+     * stream-id lazily, on the first data it pushes, so a pad exposed here
+     * would publish a stream-collection built from an earlier stream-start
+     * and then emit a different one. The ghost mirrors its target's sticky
+     * events, so wait until the pad we are about to publish knows its own
+     * identity; the block probe on the target triggers exposure once it does. */
+    gchar *sid = gst_pad_get_stream_id (GST_PAD (chain->endpad));
+
+    complete = (sid != NULL);
+    g_free (sid);
   }
 
 out:

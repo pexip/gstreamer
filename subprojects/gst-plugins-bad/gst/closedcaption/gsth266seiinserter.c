@@ -35,7 +35,6 @@
 
 #include "gsth266seiinserter.h"
 #include <gst/codecparsers/gsth266parser.h>
-#include <gst/codecparsers/gsth274parser.h>
 #include <gst/video/gstvideodscmeta.h>
 #include <gst/video/video-sei.h>
 #include <gst/video/gsth274.h>
@@ -240,9 +239,11 @@ process_unregistered_sei_metas (GstH266SEIInserter * self, GPtrArray * metas)
     memcpy (udu->uuid, sei_meta->uuid, 16);
     udu->size = sei_meta->size;
 
-    data = g_malloc (sei_meta->size);
-    memcpy (data, sei_meta->data, sei_meta->size);
-    udu->data = data;
+    if (sei_meta->size > 0) {
+      data = g_malloc (sei_meta->size);
+      memcpy (data, sei_meta->data, sei_meta->size);
+      udu->data = data;
+    }
 
     g_array_append_val (self->sei_array, sei);
   }

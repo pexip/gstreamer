@@ -277,10 +277,6 @@ forced_key_unit_event_compare (const ForcedKeyUnitEvent * a,
 static GstElementClass *parent_class = NULL;
 static gint private_offset = 0;
 
-/* cached quark to avoid contention on the global quark table lock */
-#define META_TAG_VIDEO meta_tag_video_quark
-static GQuark meta_tag_video_quark;
-
 static void gst_video_encoder_class_init (GstVideoEncoderClass * klass);
 static void gst_video_encoder_init (GstVideoEncoder * enc,
     GstVideoEncoderClass * klass);
@@ -712,8 +708,6 @@ gst_video_encoder_class_init (GstVideoEncoderClass * klass)
           "Minimum interval between force-keyunit requests in nanoseconds", 0,
           G_MAXUINT64, DEFAULT_MIN_FORCE_KEY_UNIT_INTERVAL,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
-
-  meta_tag_video_quark = g_quark_from_static_string (GST_META_TAG_VIDEO_STR);
 }
 
 static GList *
@@ -924,7 +918,7 @@ _new_output_state (GstCaps * caps, GstVideoCodecState * reference)
   GstVideoCodecState *state;
 
   state = g_new0 (GstVideoCodecState, 1);
-  state->ref_count = 1;
+  g_atomic_ref_count_init ((gatomicrefcount *) & state->ref_count);
   gst_video_info_init (&state->info);
 
   if (!gst_video_info_set_format (&state->info, GST_VIDEO_FORMAT_ENCODED, 0, 0)) {
@@ -980,7 +974,7 @@ _new_input_state (GstCaps * caps)
   const gchar *s;
 
   state = g_new0 (GstVideoCodecState, 1);
-  state->ref_count = 1;
+  g_atomic_ref_count_init ((gatomicrefcount *) & state->ref_count);
   gst_video_info_init (&state->info);
   if (G_UNLIKELY (!gst_video_info_from_caps (&state->info, caps)))
     goto parse_fail;
@@ -1801,7 +1795,7 @@ gst_video_encoder_new_frame (GstVideoEncoder * encoder, GstBuffer * buf,
 
   frame = g_new0 (GstVideoCodecFrame, 1);
 
-  frame->ref_count = 1;
+  g_atomic_ref_count_init ((gatomicrefcount *) & frame->ref_count);
 
   GST_VIDEO_ENCODER_STREAM_LOCK (encoder);
   frame->system_frame_number = priv->system_frame_number;

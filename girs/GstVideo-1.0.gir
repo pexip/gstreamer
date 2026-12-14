@@ -8,6 +8,152 @@ and/or use gtk-doc annotations.  -->
   <c:include name="gst/video/video.h"/>
   <doc:format name="unknown"/>
   <namespace name="GstVideo" version="1.0" shared-library="libgstvideo-1.0.so.0" c:identifier-prefixes="Gst" c:symbol-prefixes="gst">
+    <constant name="ALPHA_DECODE_BIN_RANK_OFFSET" value="10" c:type="GST_ALPHA_DECODE_BIN_RANK_OFFSET" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">Rank offset for alpha decode bin wrappers.
+
+When wrapping a decoder, use the original decoder rank plus this offset. The
+offset is large enough to let an alpha wrapper outrank small rank adjustments
+used by hardware decoders, while keeping lower-ranked wrappers below the
+primary rank threshold.</doc>
+      <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h"/>
+      <type name="gint" c:type="gint"/>
+    </constant>
+    <class name="AlphaDecodeBin" c:symbol-prefix="alpha_decode_bin" c:type="GstAlphaDecodeBin" version="1.30" parent="Gst.Bin" abstract="1" glib:type-name="GstAlphaDecodeBin" glib:get-type="gst_alpha_decode_bin_get_type" glib:type-struct="AlphaDecodeBinClass">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">Base class for alpha decode bin wrapper elements.</doc>
+      <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h"/>
+      <implements name="Gst.ChildProxy"/>
+      <virtual-method name="create_role_element" version="1.30" throws="1">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">Called when constructing the internal pipeline to let subclasses create an
+element for the requested #GstAlphaDecodeBinRole. Subclasses can use
+@input_caps to select role elements for the encoded stream before data
+flow starts. If the vfunc returns %NULL without setting @error, the
+factory name configured with
+gst_alpha_decode_bin_class_set_role_factory_name() is used as fallback.
+If the vfunc returns %NULL and sets @error, construction fails. If the
+vfunc returns an element and sets @error, the error is logged as a warning
+and ignored.</doc>
+        <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h"/>
+        <return-value transfer-ownership="full" nullable="1">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">a role element, or %NULL to use the
+    configured fallback factory</doc>
+          <type name="Gst.Element" c:type="GstElement*"/>
+        </return-value>
+        <parameters>
+          <instance-parameter name="self" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">a #GstAlphaDecodeBin</doc>
+            <type name="AlphaDecodeBin" c:type="GstAlphaDecodeBin*"/>
+          </instance-parameter>
+          <parameter name="role" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">a #GstAlphaDecodeBinRole</doc>
+            <type name="AlphaDecodeBinRole" c:type="GstAlphaDecodeBinRole"/>
+          </parameter>
+          <parameter name="input_caps" transfer-ownership="none" nullable="1" allow-none="1">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">upstream caps allowed on the alpha decode bin
+    sink pad</doc>
+            <type name="Gst.Caps" c:type="const GstCaps*"/>
+          </parameter>
+        </parameters>
+      </virtual-method>
+      <field name="parent_instance" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">Parent instance.</doc>
+        <type name="Gst.Bin" c:type="GstBin"/>
+      </field>
+    </class>
+    <record name="AlphaDecodeBinClass" c:type="GstAlphaDecodeBinClass" glib:is-gtype-struct-for="AlphaDecodeBin" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">Base class for bins that decode streams with encoded alpha data by
+demuxing, decoding the color and alpha streams separately, and combining the
+decoded output.
+
+Subclasses must add their own sink pad template. For each
+#GstAlphaDecodeBinRole, subclasses can either create an element from
+@create_role_element or configure a fallback factory name with
+gst_alpha_decode_bin_class_set_role_factory_name().</doc>
+      <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h"/>
+      <field name="parent_class" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">Parent class.</doc>
+        <type name="Gst.BinClass" c:type="GstBinClass"/>
+      </field>
+      <field name="create_role_element">
+        <callback name="create_role_element" throws="1">
+          <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h"/>
+          <return-value transfer-ownership="full" nullable="1">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">a role element, or %NULL to use the
+    configured fallback factory</doc>
+            <type name="Gst.Element" c:type="GstElement*"/>
+          </return-value>
+          <parameters>
+            <parameter name="self" transfer-ownership="none">
+              <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">a #GstAlphaDecodeBin</doc>
+              <type name="AlphaDecodeBin" c:type="GstAlphaDecodeBin*"/>
+            </parameter>
+            <parameter name="role" transfer-ownership="none">
+              <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">a #GstAlphaDecodeBinRole</doc>
+              <type name="AlphaDecodeBinRole" c:type="GstAlphaDecodeBinRole"/>
+            </parameter>
+            <parameter name="input_caps" transfer-ownership="none" nullable="1" allow-none="1">
+              <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">upstream caps allowed on the alpha decode bin
+    sink pad</doc>
+              <type name="Gst.Caps" c:type="const GstCaps*"/>
+            </parameter>
+          </parameters>
+        </callback>
+      </field>
+      <field name="_gst_reserved" readable="0" private="1">
+        <array zero-terminated="0" fixed-size="4">
+          <type name="gpointer" c:type="gpointer"/>
+        </array>
+      </field>
+      <method name="set_role_factory_name" c:identifier="gst_alpha_decode_bin_class_set_role_factory_name" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">Sets the element factory name to use for @role when constructing instances
+of @klass.
+
+This is usually called from a subclass' class init function. The configured
+factory name is used when the subclass does not implement
+#GstAlphaDecodeBinClass.create_role_element, or when that vfunc returns
+%NULL without setting an error.</doc>
+        <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h"/>
+        <return-value transfer-ownership="none">
+          <type name="none" c:type="void"/>
+        </return-value>
+        <parameters>
+          <instance-parameter name="klass" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">a #GstAlphaDecodeBinClass</doc>
+            <type name="AlphaDecodeBinClass" c:type="GstAlphaDecodeBinClass*"/>
+          </instance-parameter>
+          <parameter name="role" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">a #GstAlphaDecodeBinRole</doc>
+            <type name="AlphaDecodeBinRole" c:type="GstAlphaDecodeBinRole"/>
+          </parameter>
+          <parameter name="factory_name" transfer-ownership="none" nullable="1" allow-none="1">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">element factory name to use for @role, or %NULL
+    to unset the configured factory</doc>
+            <type name="utf8" c:type="const gchar*"/>
+          </parameter>
+        </parameters>
+      </method>
+    </record>
+    <enumeration name="AlphaDecodeBinRole" version="1.30" glib:type-name="GstAlphaDecodeBinRole" glib:get-type="gst_alpha_decode_bin_role_get_type" c:type="GstAlphaDecodeBinRole">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">The element roles used to construct a #GstAlphaDecodeBin subclass.</doc>
+      <member name="demux" value="0" c:identifier="GST_ALPHA_DECODE_BIN_ROLE_DEMUX" glib:nick="demux" glib:name="GST_ALPHA_DECODE_BIN_ROLE_DEMUX">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">the element that separates the encoded
+    color stream from the encoded alpha stream</doc>
+      </member>
+      <member name="color_decoder" value="1" c:identifier="GST_ALPHA_DECODE_BIN_ROLE_COLOR_DECODER" glib:nick="color-decoder" glib:name="GST_ALPHA_DECODE_BIN_ROLE_COLOR_DECODER">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">the decoder for the encoded color
+    stream</doc>
+      </member>
+      <member name="alpha_decoder" value="2" c:identifier="GST_ALPHA_DECODE_BIN_ROLE_ALPHA_DECODER" glib:nick="alpha-decoder" glib:name="GST_ALPHA_DECODE_BIN_ROLE_ALPHA_DECODER">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">the decoder for the encoded alpha
+    stream</doc>
+      </member>
+      <member name="combine" value="3" c:identifier="GST_ALPHA_DECODE_BIN_ROLE_COMBINE" glib:nick="combine" glib:name="GST_ALPHA_DECODE_BIN_ROLE_COMBINE">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">the element that combines decoded color
+    and alpha streams into one decoded stream</doc>
+      </member>
+      <member name="count" value="4" c:identifier="GST_ALPHA_DECODE_BIN_ROLE_COUNT" glib:nick="count" glib:name="GST_ALPHA_DECODE_BIN_ROLE_COUNT">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstalphadecodebin.h">the number of alpha decode bin roles</doc>
+      </member>
+    </enumeration>
     <record name="AncillaryMeta" c:type="GstAncillaryMeta" version="1.24">
       <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-anc.h">#GstMeta for carrying SMPTE-291M Ancillary data. Note that all the ADF fields
    (@DID to @checksum) are 10bit values with parity/non-parity high-bits set.</doc>
@@ -2945,6 +3091,12 @@ Default is 0: let the resampler choose a good value.</doc>
     <constant name="VIDEO_CONVERTER_OPT_THREADS" value="GstVideoConverter.threads" c:type="GST_VIDEO_CONVERTER_OPT_THREADS">
       <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-converter.h">#G_TYPE_UINT, maximum number of threads to use. Default 1, 0 for the number
 of cores.</doc>
+      <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-converter.h"/>
+      <type name="utf8" c:type="gchar*"/>
+    </constant>
+    <constant name="VIDEO_CONVERTER_OPT_USE_FASTPATHS" value="GstVideoConverter.use-fastpaths" c:type="GST_VIDEO_CONVERTER_OPT_USE_FASTPATHS" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-converter.h">#G_TYPE_BOOLEAN, whether to use fast paths. Fast paths can lead to slightly
+less accurate conversions. Default %TRUE</doc>
       <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-converter.h"/>
       <type name="utf8" c:type="gchar*"/>
     </constant>
@@ -6966,6 +7118,72 @@ with the parsed values.</doc>
         </parameter>
       </parameters>
     </callback>
+    <bitfield name="VideoConvertScaleFixateFlags" version="1.30" c:type="GstVideoConvertScaleFixateFlags">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h">Flags for gst_video_convertscale_fixate_caps().</doc>
+      <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h"/>
+      <member name="none" value="0" c:identifier="GST_VIDEO_CONVERTSCALE_FIXATE_FLAG_NONE">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h">no flags</doc>
+      </member>
+      <member name="format" value="1" c:identifier="GST_VIDEO_CONVERTSCALE_FIXATE_FLAG_FORMAT">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h">fixate the format</doc>
+      </member>
+      <member name="size" value="2" c:identifier="GST_VIDEO_CONVERTSCALE_FIXATE_FLAG_SIZE">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h">fixate the size</doc>
+      </member>
+      <member name="default_colorimetry" value="4" c:identifier="GST_VIDEO_CONVERTSCALE_FIXATE_FLAG_DEFAULT_COLORIMETRY">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h">if colorimetry
+  is not present in the output caps, set the default colorimetry of the
+  output format instead of copying the colorimetry from the input caps. This
+  should be used when the conversion also changes colorimetry, for example
+  when doing HDR tone mapping.</doc>
+      </member>
+    </bitfield>
+    <callback name="VideoConvertScaleFormatLossFunc" c:type="GstVideoConvertScaleFormatLossFunc" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h">Callback to guestimate conversion loss between the input and output formats.
+A value of %G_MAXINT means the conversion is not possible, a value of 0 means
+it is passthrough.
+
+This function only needs to consider extra loss caused by custom fields,
+"format" and "drm-format" are already taken into account.
+
+@outs is writable to allow custom fields to be fixated.
+For example, this is used by glcolorconvert to fixate "target-texture" field.</doc>
+      <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h"/>
+      <return-value transfer-ownership="none">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h">An integer representing the estimated loss. Lower values indicate less loss.</doc>
+        <type name="gint" c:type="gint"/>
+      </return-value>
+      <parameters>
+        <parameter name="object" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h">The object passed to gst_video_convertscale_fixate_caps()</doc>
+          <type name="Gst.Object" c:type="GstObject*"/>
+        </parameter>
+        <parameter name="in_info" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h">The input #GstVideoFormatInfo</doc>
+          <type name="VideoFormatInfo" c:type="const GstVideoFormatInfo*"/>
+        </parameter>
+        <parameter name="out_info" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h">The output #GstVideoFormatInfo</doc>
+          <type name="VideoFormatInfo" c:type="const GstVideoFormatInfo*"/>
+        </parameter>
+        <parameter name="out_features" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h">The output #GstCapsFeatures</doc>
+          <type name="Gst.CapsFeatures" c:type="const GstCapsFeatures*"/>
+        </parameter>
+        <parameter name="ins" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h">#GstStructure of the input caps</doc>
+          <type name="Gst.Structure" c:type="const GstStructure*"/>
+        </parameter>
+        <parameter name="outs" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h">#GstStructure of the output caps</doc>
+          <type name="Gst.Structure" c:type="GstStructure*"/>
+        </parameter>
+        <parameter name="user_data" transfer-ownership="none" nullable="1" allow-none="1" closure="6">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h">The user data passed to gst_video_convertscale_fixate_caps()</doc>
+          <type name="gpointer" c:type="gpointer"/>
+        </parameter>
+      </parameters>
+    </callback>
     <record name="VideoConverter" c:type="GstVideoConverter" disguised="1" opaque="1">
       <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-converter.h"/>
       <method name="frame" c:identifier="gst_video_converter_frame" version="1.6">
@@ -8646,6 +8864,14 @@ if packet loss was reported by upstream.</doc>
 corrupted instead of outputting them.</doc>
         <type name="gboolean" c:type="gboolean"/>
       </property>
+      <property name="error-no-valid-frames" version="1.30" writable="1" transfer-ownership="none" default-value="TRUE">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideodecoder.c">If set to %TRUE, the element will post an error on the bus if no valid
+frames were produced on EOS. This is the default legacy behaviour. If set
+to %FALSE, a warning message will be posted instead, the user will have to
+ensure it properly handles the fact that a decoder might potentially push
+EOS without any data.</doc>
+        <type name="gboolean" c:type="gboolean"/>
+      </property>
       <property name="max-errors" version="1.18" writable="1" transfer-ownership="none" setter="set_max_errors" getter="get_max_errors" default-value="-1">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideodecoder.c">Maximum number of tolerated consecutive decode errors. See
 gst_video_decoder_set_max_errors() for more details.</doc>
@@ -8666,6 +8892,15 @@ from downstream elements.
 This includes dropping output frames which are detected as late
 using the metrics reported by those events.</doc>
         <type name="gboolean" c:type="gboolean"/>
+      </property>
+      <property name="qos-max-skip" version="1.30" writable="1" transfer-ownership="none" default-value="1000000000">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideodecoder.c">When downstream reports that frames are arriving late and
+#GstVideoDecoder:qos handling is enabled, the decoder will skip
+decoding or output of some video frames to catch up based on how
+late things are.
+This property places an upper limit on the length of time that
+will be skipped before sending at least 1 frame downstream.</doc>
+        <type name="guint64" c:type="guint64"/>
       </property>
       <field name="element" readable="0" private="1">
         <type name="Gst.Element" c:type="GstElement"/>
@@ -9288,6 +9523,93 @@ performance is achieved when @quantizer is a power of 2.
         <type name="VideoBufferPoolClass" c:type="GstVideoBufferPoolClass"/>
       </field>
     </record>
+    <class name="VideoDmabufSyncHandler" c:symbol-prefix="video_dmabuf_sync_handler" c:type="GstVideoDmabufSyncHandler" version="1.30" parent="Gst.Object" glib:type-name="GstVideoDmabufSyncHandler" glib:get-type="gst_video_dmabuf_sync_handler_get_type" glib:type-struct="VideoDmabufSyncHandlerClass">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideodmabufsynchandler.h">Private instance object for #GstVideoDmabufSyncHandler.</doc>
+      <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideodmabufsynchandler.h"/>
+      <constructor name="new" c:identifier="gst_video_dmabuf_sync_handler_new" version="1.30" introspectable="0">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideodmabufsynchandler.c">Create a new #GstVideoDmabufSyncHandler instance.</doc>
+        <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideodmabufsynchandler.h"/>
+        <return-value transfer-ownership="full" nullable="1">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideodmabufsynchandler.c">a #GstVideoDmabufSyncHandler or %NULL
+    if dmabufs are not supported.</doc>
+          <type name="VideoDmabufSyncHandler" c:type="GstVideoDmabufSyncHandler*"/>
+        </return-value>
+        <parameters>
+          <parameter name="release_buffer" transfer-ownership="none" closure="1">
+            <type name="VideoDmabufSyncHandlerReleaseBuffer" c:type="GstVideoDmabufSyncHandlerReleaseBuffer"/>
+          </parameter>
+          <parameter name="user_data" transfer-ownership="none" nullable="1" allow-none="1">
+            <type name="gpointer" c:type="gpointer"/>
+          </parameter>
+        </parameters>
+      </constructor>
+      <method name="release_buffer" c:identifier="gst_video_dmabuf_sync_handler_release_buffer">
+        <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideodmabufsynchandler.h"/>
+        <return-value transfer-ownership="none">
+          <type name="none" c:type="void"/>
+        </return-value>
+        <parameters>
+          <instance-parameter name="sync_handler" transfer-ownership="none">
+            <type name="VideoDmabufSyncHandler" c:type="GstVideoDmabufSyncHandler*"/>
+          </instance-parameter>
+          <parameter name="buffer" transfer-ownership="none" nullable="1" allow-none="1">
+            <type name="gpointer" c:type="gpointer"/>
+          </parameter>
+          <parameter name="memories" transfer-ownership="none">
+            <type name="Gst.Memory" c:type="GstMemory**"/>
+          </parameter>
+          <parameter name="n_memories" transfer-ownership="none">
+            <type name="guint" c:type="guint"/>
+          </parameter>
+        </parameters>
+      </method>
+      <method name="start" c:identifier="gst_video_dmabuf_sync_handler_start">
+        <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideodmabufsynchandler.h"/>
+        <return-value transfer-ownership="none">
+          <type name="gboolean" c:type="gboolean"/>
+        </return-value>
+        <parameters>
+          <instance-parameter name="sync_handler" transfer-ownership="none">
+            <type name="VideoDmabufSyncHandler" c:type="GstVideoDmabufSyncHandler*"/>
+          </instance-parameter>
+        </parameters>
+      </method>
+      <method name="stop" c:identifier="gst_video_dmabuf_sync_handler_stop">
+        <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideodmabufsynchandler.h"/>
+        <return-value transfer-ownership="none">
+          <type name="gboolean" c:type="gboolean"/>
+        </return-value>
+        <parameters>
+          <instance-parameter name="sync_handler" transfer-ownership="none">
+            <type name="VideoDmabufSyncHandler" c:type="GstVideoDmabufSyncHandler*"/>
+          </instance-parameter>
+        </parameters>
+      </method>
+    </class>
+    <record name="VideoDmabufSyncHandlerClass" c:type="GstVideoDmabufSyncHandlerClass" glib:is-gtype-struct-for="VideoDmabufSyncHandler">
+      <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideodmabufsynchandler.h"/>
+      <field name="parent_class">
+        <type name="Gst.ObjectClass" c:type="GstObjectClass"/>
+      </field>
+    </record>
+    <callback name="VideoDmabufSyncHandlerReleaseBuffer" c:type="GstVideoDmabufSyncHandlerReleaseBuffer" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideodmabufsynchandler.h">@user_data privated data as configured in gst_video_dmabuf_sync_handler_new()
+@buffer the buffer that is released
+
+The prototype of a function that will be called to release a buffer.</doc>
+      <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideodmabufsynchandler.h"/>
+      <return-value transfer-ownership="none">
+        <type name="none" c:type="void"/>
+      </return-value>
+      <parameters>
+        <parameter name="user_data" transfer-ownership="none" nullable="1" allow-none="1" closure="0">
+          <type name="gpointer" c:type="gpointer"/>
+        </parameter>
+        <parameter name="buffer" transfer-ownership="none" nullable="1" allow-none="1">
+          <type name="gpointer" c:type="gpointer"/>
+        </parameter>
+      </parameters>
+    </callback>
     <class name="VideoEncoder" c:symbol-prefix="video_encoder" c:type="GstVideoEncoder" parent="Gst.Element" abstract="1" glib:type-name="GstVideoEncoder" glib:get-type="gst_video_encoder_get_type" glib:type-struct="VideoEncoderClass">
       <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideoencoder.c">This base class is for video encoders turning raw video into
 encoded video data.
@@ -11961,6 +12283,31 @@ separate step after unpacking.</doc>
           <type name="gpointer" c:type="gpointer"/>
         </array>
       </field>
+      <method name="check_tightly_packed" c:identifier="gst_video_frame_check_tightly_packed" version="1.30">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-frame.c">Checks the plane strides and offsets of @frame for row padding and gaps
+between planes. A tightly packed frame has, for each plane, a stride that
+is exactly the component width in bytes, and each plane starts right after
+the previous one.
+
+Complex, tiled and paletted formats are unsupported, as their layout can't
+be described by a per-component pixel stride. In that case %FALSE is
+returned and @tightly_packed is left untouched.</doc>
+        <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-frame.h"/>
+        <return-value transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-frame.c">%TRUE if the layout could be checked, otherwise %FALSE.</doc>
+          <type name="gboolean" c:type="gboolean"/>
+        </return-value>
+        <parameters>
+          <instance-parameter name="frame" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-frame.c">a mapped #GstVideoFrame</doc>
+            <type name="VideoFrame" c:type="const GstVideoFrame*"/>
+          </instance-parameter>
+          <parameter name="tightly_packed" direction="out" caller-allocates="0" transfer-ownership="full">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-frame.c">set to whether @frame is tightly packed on success</doc>
+            <type name="gboolean" c:type="gboolean*"/>
+          </parameter>
+        </parameters>
+      </method>
       <method name="copy" c:identifier="gst_video_frame_copy">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-frame.c">Copy the contents from @src to @dest.
 
@@ -12857,8 +13204,10 @@ info in @drm_info.</doc>
       </method>
       <method name="to_video_info" c:identifier="gst_video_info_dma_drm_to_video_info" version="1.24">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-info-dma.c">Convert the #GstVideoInfoDmaDrm into a traditional #GstVideoInfo with
-recognized video format. For DMA kind memory, the non linear DMA format
-should be recognized as #GST_VIDEO_FORMAT_DMA_DRM. This helper function
+recognized video format. For DMA kind memory, if no native GStreamer format
+corresponds to the same fourcc and modifier, it fallbacks to a format with
+the same fourcc ignoring the modifier. If no native GStreamer format
+corresponds to this fourcc, %FALSE is returned. This helper function
 sets @info's video format into the default value according to @drm_info's
 drm_fourcc field.</doc>
         <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-info-dma.h"/>
@@ -12899,7 +13248,17 @@ it before calling this function.</doc>
       </function>
       <function name="from_video_info" c:identifier="gst_video_info_dma_drm_from_video_info" version="1.24">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-info-dma.c">Fills @drm_info if @info's format has a valid drm format and @modifier is also
-valid</doc>
+valid
+
+Since 1.30 non-linear @info formats are allowed, they will be converted to
+the corresponding format with the same fourcc and @modifier. If @modifier is
+DRM_FORMAT_MOD_INVALID, the modifier from @info is preserved. If non-linear
+#GstVideoFormat exists for the given fourcc and modifier
+(e.g. GST_VIDEO_FORMAT_NV12_4L4), it will be used instead of
+#GST_VIDEO_FORMAT_DMA_DRM.
+
+The @modifier parameter is considered deprecated, and should always be set to
+DRM_FORMAT_MOD_INVALID.</doc>
         <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-info-dma.h"/>
         <return-value transfer-ownership="none">
           <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-info-dma.c">%TRUE if @drm_info is filled correctly.</doc>
@@ -17686,7 +18045,9 @@ parameters.</doc>
         </parameter>
         <parameter name="data" transfer-ownership="none">
           <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-hdr.c">contains the dynamic HDR data</doc>
-          <type name="guint8" c:type="const guint8*"/>
+          <array length="3" zero-terminated="0" c:type="const guint8*">
+            <type name="guint8" c:type="guint8"/>
+          </array>
         </parameter>
         <parameter name="size" transfer-ownership="none">
           <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-hdr.c">The size in bytes of @data</doc>
@@ -20090,6 +20451,55 @@ Returns (nullable): a #GstVideoConverter or %NULL if conversion is not possible.
         </parameter>
       </parameters>
     </function>
+    <function name="video_convertscale_fixate_caps" c:identifier="gst_video_convertscale_fixate_caps" version="1.30">
+      <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.c">Fixates the output video format and resolution given the input caps and the pad direction.
+This uses heuristics to minimize the loss when converting the video format and/or resolution.
+
+When fixating the format, also transfer colorimetry and chroma-site from the input if possible.
+
+@format_loss callback is used to estimate the conversion loss between input and output formats.
+If %NULL, all format conversions are considered supported.</doc>
+      <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.h"/>
+      <return-value transfer-ownership="full" nullable="1">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.c">The fixated output caps or %NULL if fixating failed.</doc>
+        <type name="Gst.Caps" c:type="GstCaps*"/>
+      </return-value>
+      <parameters>
+        <parameter name="object" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.c">The object to use for logging</doc>
+          <type name="Gst.Object" c:type="GstObject*"/>
+        </parameter>
+        <parameter name="direction" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.c">The #GstPadDirection of the pad</doc>
+          <type name="Gst.PadDirection" c:type="GstPadDirection"/>
+        </parameter>
+        <parameter name="orientation" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.c">The #GstVideoOrientationMethod</doc>
+          <type name="VideoOrientationMethod" c:type="GstVideoOrientationMethod"/>
+        </parameter>
+        <parameter name="format_loss" transfer-ownership="none" nullable="1" allow-none="1" scope="call" closure="7">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.c">A callback to
+  estimate the conversion loss, or %NULL</doc>
+          <type name="VideoConvertScaleFormatLossFunc" c:type="GstVideoConvertScaleFormatLossFunc"/>
+        </parameter>
+        <parameter name="flags" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.c">#GstVideoConvertScaleFixateFlags</doc>
+          <type name="VideoConvertScaleFixateFlags" c:type="GstVideoConvertScaleFixateFlags"/>
+        </parameter>
+        <parameter name="caps" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.c">The input #GstCaps</doc>
+          <type name="Gst.Caps" c:type="GstCaps*"/>
+        </parameter>
+        <parameter name="othercaps" transfer-ownership="none">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.c">The output #GstCaps</doc>
+          <type name="Gst.Caps" c:type="GstCaps*"/>
+        </parameter>
+        <parameter name="user_data" transfer-ownership="none" nullable="1" allow-none="1">
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-convertscale-helper.c">User data passed to @format_loss</doc>
+          <type name="gpointer" c:type="gpointer"/>
+        </parameter>
+      </parameters>
+    </function>
     <function name="video_crop_meta_api_get_type" c:identifier="gst_video_crop_meta_api_get_type">
       <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/gstvideometa.h"/>
       <return-value transfer-ownership="none">
@@ -20890,7 +21300,9 @@ and SMPTE ST2094-40</doc>
       <parameters>
         <parameter name="data" transfer-ownership="none">
           <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-hdr.c">HDR10+ data</doc>
-          <type name="guint8" c:type="const guint8*"/>
+          <array length="1" zero-terminated="0" c:type="const guint8*">
+            <type name="guint8" c:type="guint8"/>
+          </array>
         </parameter>
         <parameter name="size" transfer-ownership="none">
           <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-hdr.c">size of data</doc>
@@ -20924,7 +21336,17 @@ it before calling this function.</doc>
     </function>
     <function name="video_info_dma_drm_from_video_info" c:identifier="gst_video_info_dma_drm_from_video_info" moved-to="VideoInfoDmaDrm.from_video_info" version="1.24">
       <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-info-dma.c">Fills @drm_info if @info's format has a valid drm format and @modifier is also
-valid</doc>
+valid
+
+Since 1.30 non-linear @info formats are allowed, they will be converted to
+the corresponding format with the same fourcc and @modifier. If @modifier is
+DRM_FORMAT_MOD_INVALID, the modifier from @info is preserved. If non-linear
+#GstVideoFormat exists for the given fourcc and modifier
+(e.g. GST_VIDEO_FORMAT_NV12_4L4), it will be used instead of
+#GST_VIDEO_FORMAT_DMA_DRM.
+
+The @modifier parameter is considered deprecated, and should always be set to
+DRM_FORMAT_MOD_INVALID.</doc>
       <source-position filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-info-dma.h"/>
       <return-value transfer-ownership="none">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-base/gst-libs/gst/video/video-info-dma.c">%TRUE if @drm_info is filled correctly.</doc>

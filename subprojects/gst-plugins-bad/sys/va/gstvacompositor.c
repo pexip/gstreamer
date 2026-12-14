@@ -59,7 +59,11 @@
 #include "gstvapluginutils.h"
 
 GST_DEBUG_CATEGORY_STATIC (gst_va_compositor_debug);
+#ifndef GST_DISABLE_GST_DEBUG
 #define GST_CAT_DEFAULT gst_va_compositor_debug
+#else
+#define GST_CAT_DEFAULT NULL
+#endif
 
 /**
  * GstVaCompositorPad:
@@ -602,79 +606,15 @@ gst_va_compositor_propose_allocation (GstAggregator * agg,
     GstAggregatorPad * aggpad, GstQuery * decide_query, GstQuery * query)
 {
   GstVaCompositor *self = GST_VA_COMPOSITOR (agg);
-  GstAllocator *allocator = NULL;
-  GstAllocationParams params = { 0, };
-  GstBufferPool *pool;
-  GstCaps *caps;
-  GstVideoInfo info;
-  gboolean update_allocator = FALSE;
-  guint size, usage_hint;
 
-  gst_query_parse_allocation (query, &caps, NULL);
-
-  if (!caps)
+  if (!gst_va_base_propose_allocation (GST_ELEMENT (self), GST_CAT_DEFAULT,
+          self->display, VAEntrypointVideoProc,
+          gst_va_filter_get_surface_formats (self->filter), 1, query))
     return FALSE;
 
-  if (!gst_video_info_from_caps (&info, caps))
-    return FALSE;
-
-  if (gst_query_get_n_allocation_pools (query) > 0)
-    return TRUE;
-
-  usage_hint = va_get_surface_usage_hint (self->display,
-      VAEntrypointVideoProc, GST_PAD_SINK, gst_video_is_dma_drm_caps (caps));
-
-  if (gst_query_get_n_allocation_params (query) > 0) {
-    gst_query_parse_nth_allocation_param (query, 0, &allocator, &params);
-    if (!GST_IS_VA_DMABUF_ALLOCATOR (allocator)
-        && !GST_IS_VA_ALLOCATOR (allocator))
-      gst_clear_object (&allocator);
-    update_allocator = TRUE;
-  } else {
-    gst_allocation_params_init (&params);
-  }
-
-  if (!allocator) {
-    if (!(allocator = gst_va_compositor_allocator_from_caps (self, caps)))
-      return FALSE;
-  }
-
-  /* Now we have a VA-based allocator */
-
-  pool = gst_va_pool_new_with_config (caps, 1, 0, usage_hint,
-      GST_VA_FEATURE_AUTO, allocator, &params);
-  if (!pool) {
-    gst_object_unref (allocator);
-    goto config_failed;
-  }
-
-  if (!gst_va_pool_get_buffer_size (pool, &size))
-    goto config_failed;
-
-  if (update_allocator)
-    gst_query_set_nth_allocation_param (query, 0, allocator, &params);
-  else
-    gst_query_add_allocation_param (query, allocator, &params);
-
-  gst_query_add_allocation_pool (query, pool, size, 1, 0);
-
-  GST_DEBUG_OBJECT (self,
-      "proposing %" GST_PTR_FORMAT " with allocator %" GST_PTR_FORMAT,
-      pool, allocator);
-
-  gst_object_unref (allocator);
-  gst_object_unref (pool);
-
-  gst_query_add_allocation_meta (query, GST_VIDEO_META_API_TYPE, NULL);
   gst_query_add_allocation_meta (query, GST_VIDEO_CROP_META_API_TYPE, NULL);
 
   return TRUE;
-
-config_failed:
-  {
-    GST_ERROR_OBJECT (self, "failed to set config");
-    return FALSE;
-  }
 }
 
 /* configure the allocation query that was answered downstream */
@@ -766,8 +706,8 @@ gst_va_compositor_decide_allocation (GstAggregator * agg, GstQuery * query)
     if (gst_video_is_dma_drm_caps (caps) && GST_VIDEO_INFO_IS_RGB (&info)) {
       usage_hint = VA_SURFACE_ATTRIB_USAGE_HINT_GENERIC;
     } else {
-      usage_hint = va_get_surface_usage_hint (self->display,
-          VAEntrypointVideoProc, GST_PAD_SRC, gst_video_is_dma_drm_caps (caps));
+      usage_hint =
+          va_get_surface_usage_hint (VAEntrypointVideoProc, GST_PAD_SRC);
     }
   }
 
@@ -861,8 +801,7 @@ _get_sinkpad_pool (GstElement * element, gpointer data)
     return NULL;
   }
 
-  usage_hint = va_get_surface_usage_hint (self->display,
-      VAEntrypointVideoProc, GST_PAD_SINK, FALSE);
+  usage_hint = va_get_surface_usage_hint (VAEntrypointVideoProc, GST_PAD_SINK);
 
   allocator = gst_va_compositor_allocator_from_caps (self, caps);
   pad->pool = gst_va_pool_new_with_config (caps, 1, 0, usage_hint,
@@ -1576,7 +1515,7 @@ static const gchar *caps_str =
 static void
 gst_va_compositor_class_init (gpointer g_class, gpointer class_data)
 {
-  GstCaps *doc_caps, *caps = NULL;
+  GstCaps *doc_caps, *sink_caps = NULL, *src_caps = NULL;
   GstPadTemplate *sink_pad_templ, *src_pad_templ;
   GObjectClass *object_class = G_OBJECT_CLASS (g_class);
   GstElementClass *element_class = GST_ELEMENT_CLASS (g_class);
@@ -1603,9 +1542,11 @@ gst_va_compositor_class_init (gpointer g_class, gpointer class_data)
   filter = gst_va_filter_new (display);
 
   if (gst_va_filter_open (filter)) {
-    caps = gst_va_filter_get_caps (filter);
+    sink_caps = gst_va_filter_get_caps (filter, GST_PAD_SINK);
+    src_caps = gst_va_filter_get_caps (filter, GST_PAD_SRC);
   } else {
-    caps = gst_caps_from_string (caps_str);
+    sink_caps = gst_caps_from_string (caps_str);
+    src_caps = gst_caps_ref (sink_caps);
   }
 
   object_class->dispose = GST_DEBUG_FUNCPTR (gst_va_compositor_dispose);
@@ -1629,20 +1570,21 @@ gst_va_compositor_class_init (gpointer g_class, gpointer class_data)
   doc_caps = gst_caps_from_string (caps_str);
 
   sink_pad_templ = gst_pad_template_new_with_gtype ("sink_%u", GST_PAD_SINK,
-      GST_PAD_REQUEST, caps, GST_TYPE_VA_COMPOSITOR_PAD);
+      GST_PAD_REQUEST, sink_caps, GST_TYPE_VA_COMPOSITOR_PAD);
   gst_element_class_add_pad_template (element_class, sink_pad_templ);
   gst_pad_template_set_documentation_caps (sink_pad_templ,
       gst_caps_ref (doc_caps));
   gst_type_mark_as_plugin_api (GST_TYPE_VA_COMPOSITOR_PAD, 0);
 
   src_pad_templ = gst_pad_template_new_with_gtype ("src", GST_PAD_SRC,
-      GST_PAD_ALWAYS, caps, GST_TYPE_AGGREGATOR_PAD);
+      GST_PAD_ALWAYS, src_caps, GST_TYPE_AGGREGATOR_PAD);
   gst_element_class_add_pad_template (element_class, src_pad_templ);
   gst_pad_template_set_documentation_caps (src_pad_templ,
       gst_caps_ref (doc_caps));
 
   gst_caps_unref (doc_caps);
-  gst_caps_unref (caps);
+  gst_caps_unref (sink_caps);
+  gst_caps_unref (src_caps);
 
   agg_class->sink_query = GST_DEBUG_FUNCPTR (gst_va_compositor_sink_query);
   agg_class->src_query = GST_DEBUG_FUNCPTR (gst_va_compositor_src_query);

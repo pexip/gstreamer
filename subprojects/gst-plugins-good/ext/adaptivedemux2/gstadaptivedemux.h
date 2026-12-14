@@ -93,7 +93,7 @@ typedef struct _GstAdaptiveDemuxPrivate GstAdaptiveDemuxPrivate;
 
 struct _GstAdaptiveDemuxTrack
 {
-  gint ref_count;
+  gatomicrefcount ref_count;
 
   /* Demux */
   GstAdaptiveDemux *demux;
@@ -206,7 +206,7 @@ struct _GstAdaptiveDemuxTrack
  * The opaque #GstAdaptiveDemuxPeriod data structure. */
 struct _GstAdaptiveDemuxPeriod
 {
-  gint ref_count;
+  gatomicrefcount ref_count;
 
   GstAdaptiveDemux *demux;
 
@@ -276,6 +276,9 @@ struct _GstAdaptiveDemux
   guint connection_speed; /* Available / bandwidth to use set by the application */
   guint min_bitrate; /* Minimum bitrate to choose */
   guint max_bitrate; /* Maximum bitrate to choose */
+  guint max_video_width; /* Maximum video width to choose */
+  guint max_video_height; /* Maximum video height to choose */
+  gint max_video_framerate_n, max_video_framerate_d; /* Maximum video framerate to choose */
 
   guint current_download_rate; /* Current estimate of download bitrate */
 
@@ -483,6 +486,7 @@ void gst_adaptive_demux2_manual_manifest_update (GstAdaptiveDemux * demux);
 GstAdaptiveDemuxLoop *gst_adaptive_demux_get_loop (GstAdaptiveDemux *demux);
 gint gst_adaptive_demux_max_retries (GstAdaptiveDemux *self);
 GstClockTime gst_adaptive_demux_retry_delay (GstAdaptiveDemux * self, gint retry, GstClockTime default_delay);
+guint gst_adaptive_demux_clamp_bitrate (GstAdaptiveDemux * self, guint bitrate);
 
 G_END_DECLS
 

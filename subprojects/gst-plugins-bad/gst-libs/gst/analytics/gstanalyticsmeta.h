@@ -107,6 +107,13 @@ struct _GstAnalyticsMtd
  * @mtd_meta_clear: A pointer to a function that will be called when the
  * containing meta is cleared to potetially do cleanup (ex. _unref or release)
  * resources it was using.
+ * @mtd_meta_update_ids: A pointer to a function that will be called after
+ * the containing meta is transformed, for every Mtd that was newly copied
+ * into the destination meta. @matches maps ids from the source meta
+ * (indices) to their corresponding ids in the destination meta (values),
+ * with %G_MAXUINT indicating a source Mtd that was not copied over. This is
+ * meant to allow a Mtd implementation that stores references to other Mtd
+ * ids to update those references accordingly. (Since: 1.30)
  *
  * This structure must be provided when registering a new type of Mtd. It must
  * have a static lifetime (never be freed).
@@ -118,14 +125,17 @@ typedef struct
 {
   const char *name;
 
-gboolean (*mtd_meta_transform) (GstBuffer * transbuf,
+  gboolean (*mtd_meta_transform) (GstBuffer * transbuf,
       GstAnalyticsMtd * transmtd, GstBuffer * buffer, GQuark type,
       gpointer data);
 
-  void (*mtd_meta_clear) (GstBuffer *buffer, GstAnalyticsMtd *mtd);
+  void (*mtd_meta_clear) (const GstAnalyticsMtd *mtd);
+
+  void (*mtd_meta_update_ids) (GstBuffer * transbuf,
+      GstAnalyticsMtd * transmtd, guint * matches, guint n_matches);
 
   /*< private >*/
-  gpointer _reserved[GST_PADDING_LARGE - 1];
+  gpointer _reserved[GST_PADDING_LARGE - 2];
 } GstAnalyticsMtdImpl;
 
 GST_ANALYTICS_META_API
@@ -293,6 +303,11 @@ gboolean
 gst_analytics_relation_meta_get_direct_related (GstAnalyticsRelationMeta *
     meta, guint an_meta_id, GstAnalyticsRelTypes relation_type,
     GstAnalyticsMtdType type, gpointer * state, GstAnalyticsMtd * rlt_mtd);
+
+GST_ANALYTICS_META_API
+gboolean
+gst_analytics_relation_meta_remove_mtd (GstAnalyticsRelationMeta * meta,
+    guint an_meta_id);
 
 G_END_DECLS
 #endif // __GST_ANALYTICS_META_H__

@@ -37,18 +37,12 @@
 
 #include "gstvaallocator.h"
 
-#ifndef G_OS_WIN32
-#include <sys/types.h>
-#include <unistd.h>
-#endif
-
+#include "gstvaallocator_priv.h"
+#include "gstvadisplay_priv.h"
 #include "gstvasurfacecopy.h"
 #include "gstvavideoformat.h"
+#include "vasurfacebuffer.h"
 #include "vasurfaceimage.h"
-
-#ifndef DRM_FORMAT_INVALID
-#define DRM_FORMAT_INVALID    0
-#endif
 
 #define GST_CAT_DEFAULT gst_va_memory_debug
 GST_DEBUG_CATEGORY (gst_va_memory_debug);
@@ -66,74 +60,14 @@ _init_debug_category (void)
 #endif
 }
 
-/*=========================== Quarks for GstMemory ===========================*/
-
-static GQuark
-gst_va_buffer_surface_quark (void)
-{
-  static gsize surface_quark = 0;
-
-  if (g_once_init_enter (&surface_quark)) {
-    GQuark quark = g_quark_from_string ("GstVaBufferSurface");
-    g_once_init_leave (&surface_quark, quark);
-  }
-
-  return surface_quark;
-}
-
-static GQuark
-gst_va_buffer_aux_surface_quark (void)
-{
-  static gsize surface_quark = 0;
-
-  if (g_once_init_enter (&surface_quark)) {
-    GQuark quark = g_quark_from_string ("GstVaBufferAuxSurface");
-    g_once_init_leave (&surface_quark, quark);
-  }
-
-  return surface_quark;
-}
-
-/*========================= GstVaBufferSurface ===============================*/
-
-typedef struct _GstVaBufferSurface GstVaBufferSurface;
-struct _GstVaBufferSurface
-{
-  GstVaDisplay *display;
-  VASurfaceID surface;
-  guint n_mems;
-  GstMemory *mems[GST_VIDEO_MAX_PLANES];
-  gint ref_count;
-  gint ref_mems_count;
-};
-
 static void
-gst_va_buffer_surface_unref (gpointer data)
+_free_pooled_memory (GstMemory * mem)
 {
-  GstVaBufferSurface *buf = data;
-
-  g_return_if_fail (buf && GST_IS_VA_DISPLAY (buf->display));
-
-  if (g_atomic_int_dec_and_test (&buf->ref_count)) {
-    GST_LOG_OBJECT (buf->display, "Destroying surface %#x", buf->surface);
-    va_destroy_surfaces (buf->display, &buf->surface, 1);
-    gst_clear_object (&buf->display);
-    g_free (buf);
-  }
-}
-
-static GstVaBufferSurface *
-gst_va_buffer_surface_new (VASurfaceID surface)
-{
-  GstVaBufferSurface *buf = g_new (GstVaBufferSurface, 1);
-
-  g_atomic_int_set (&buf->ref_count, 0);
-  g_atomic_int_set (&buf->ref_mems_count, 0);
-  buf->surface = surface;
-  buf->display = NULL;
-  buf->n_mems = 0;
-
-  return buf;
+  /* Pooled memories no longer hold the allocator reference released by
+   * memory finalization. */
+  gst_object_ref (mem->allocator);
+  GST_MINI_OBJECT_CAST (mem)->dispose = NULL;
+  gst_memory_unref (mem);
 }
 
 /*=========================== GstVaMemoryPool ================================*/
@@ -144,69 +78,36 @@ struct _GstVaMemoryPool
 {
   GstAtomicQueue *queue;
   gint surface_count;
-
-  GMutex lock;
 };
-
-#define GST_VA_MEMORY_POOL_CAST(obj) ((GstVaMemoryPool *)obj)
-#define GST_VA_MEMORY_POOL_LOCK(obj) g_mutex_lock (&GST_VA_MEMORY_POOL_CAST(obj)->lock)
-#define GST_VA_MEMORY_POOL_UNLOCK(obj) g_mutex_unlock (&GST_VA_MEMORY_POOL_CAST(obj)->lock)
 
 static void
 gst_va_memory_pool_init (GstVaMemoryPool * self)
 {
   self->queue = gst_atomic_queue_new (2);
-
-  g_mutex_init (&self->lock);
-
   self->surface_count = 0;
 }
 
 static void
 gst_va_memory_pool_finalize (GstVaMemoryPool * self)
 {
-  g_mutex_clear (&self->lock);
-
   gst_atomic_queue_unref (self->queue);
 }
 
-static void
-gst_va_memory_pool_flush_unlocked (GstVaMemoryPool * self,
-    GstVaDisplay * display)
+static inline gboolean
+gst_va_memory_pool_surface_dec (GstVaMemoryPool * self)
 {
-  GstMemory *mem;
-  GstVaBufferSurface *buf;
-
-  while ((mem = gst_atomic_queue_pop (self->queue))) {
-    /* destroy the surface */
-    buf = gst_mini_object_get_qdata (GST_MINI_OBJECT (mem),
-        gst_va_buffer_surface_quark ());
-    if (buf) {
-      if (g_atomic_int_dec_and_test (&buf->ref_count)) {
-        GST_LOG ("Destroying surface %#x", buf->surface);
-        va_destroy_surfaces (display, &buf->surface, 1);
-        self->surface_count -= 1;       /* GstVaDmabufAllocator */
-        g_free (buf);
-      }
-    } else {
-      self->surface_count -= 1; /* GstVaAllocator */
-    }
-
-    GST_MINI_OBJECT_CAST (mem)->dispose = NULL;
-    /* when mem are pushed available queue its allocator is unref,
-     * then now it is required to ref the allocator here because
-     * memory's finalize will unref it again */
-    gst_object_ref (mem->allocator);
-    gst_memory_unref (mem);
-  }
+  return g_atomic_int_dec_and_test (&self->surface_count);
 }
 
 static void
 gst_va_memory_pool_flush (GstVaMemoryPool * self, GstVaDisplay * display)
 {
-  GST_VA_MEMORY_POOL_LOCK (self);
-  gst_va_memory_pool_flush_unlocked (self, display);
-  GST_VA_MEMORY_POOL_UNLOCK (self);
+  GstMemory *mem;
+
+  while ((mem = gst_atomic_queue_pop (self->queue))) {
+    _free_pooled_memory (mem);
+    gst_va_memory_pool_surface_dec (self);
+  }
 }
 
 static inline void
@@ -221,12 +122,6 @@ gst_va_memory_pool_pop (GstVaMemoryPool * self)
   return gst_atomic_queue_pop (self->queue);
 }
 
-static inline GstMemory *
-gst_va_memory_pool_peek (GstVaMemoryPool * self)
-{
-  return gst_atomic_queue_peek (self->queue);
-}
-
 static inline guint
 gst_va_memory_pool_surface_count (GstVaMemoryPool * self)
 {
@@ -237,6 +132,146 @@ static inline void
 gst_va_memory_pool_surface_inc (GstVaMemoryPool * self)
 {
   g_atomic_int_inc (&self->surface_count);
+}
+
+/*========================= GstVaDMAMemoryPool ===============================*/
+
+typedef struct _GstVaDMAMemoryPool GstVaDMAMemoryPool;
+struct _GstVaDMAMemoryPool
+{
+  GQueue queue;
+  gint surface_count;
+  GMutex lock;
+};
+
+#define GST_VA_DMA_MEMORY_POOL_CAST(obj) ((GstVaDMAMemoryPool *)obj)
+#define GST_VA_DMA_MEMORY_POOL_LOCK(obj) g_mutex_lock (&GST_VA_DMA_MEMORY_POOL_CAST(obj)->lock)
+#define GST_VA_DMA_MEMORY_POOL_UNLOCK(obj) g_mutex_unlock (&GST_VA_DMA_MEMORY_POOL_CAST(obj)->lock)
+
+static void
+gst_va_dma_memory_pool_init (GstVaDMAMemoryPool * self)
+{
+  g_queue_init (&self->queue);
+  g_mutex_init (&self->lock);
+  self->surface_count = 0;
+}
+
+static void
+gst_va_dma_memory_pool_finalize (GstVaDMAMemoryPool * self)
+{
+  g_mutex_clear (&self->lock);
+  g_queue_clear (&self->queue);
+}
+
+static inline guint
+gst_va_dma_memory_pool_surface_count (GstVaDMAMemoryPool * self)
+{
+  return g_atomic_int_get (&self->surface_count);
+}
+
+static inline void
+gst_va_dma_memory_pool_surface_inc (GstVaDMAMemoryPool * self)
+{
+  g_atomic_int_inc (&self->surface_count);
+}
+
+static inline gboolean
+gst_va_dma_memory_pool_surface_dec (GstVaDMAMemoryPool * self)
+{
+  return g_atomic_int_dec_and_test (&self->surface_count);
+}
+
+/* Remove the first complete surface from the pool into @buf with a reference.
+ * Incomplete surfaces are left untouched. */
+static gboolean
+gst_va_dma_memory_pool_pop_surface (GstVaDMAMemoryPool * self,
+    GstVaDisplay * display, GstVaBufferSurface ** buf)
+{
+  GQueue *queue = &self->queue;
+  GList *entry;
+  GList *links[GST_VIDEO_MAX_PLANES];
+  GstVaBufferSurface *surface;
+  guint i;
+
+  GST_VA_DMA_MEMORY_POOL_LOCK (self);
+
+  for (entry = g_queue_peek_head_link (queue); entry;
+      entry = g_list_next (entry)) {
+    surface = gst_va_display_peek_buffer_surface (display, entry->data);
+    if (!surface || surface->surface == VA_INVALID_ID) {
+      GST_ERROR ("Invalid buffer surface for memory %p", entry->data);
+      continue;
+    }
+
+    for (i = 0; i < surface->n_mems; i++) {
+      links[i] = g_queue_find (queue, surface->mems[i]);
+      if (!links[i])
+        break;
+    }
+    if (i != surface->n_mems)
+      continue;
+
+    for (i = 0; i < surface->n_mems; i++) {
+      g_queue_delete_link (queue, links[i]);
+    }
+
+    gst_va_buffer_surface_ref (surface);
+    *buf = surface;
+
+    GST_VA_DMA_MEMORY_POOL_UNLOCK (self);
+    return TRUE;
+  }
+
+  GST_VA_DMA_MEMORY_POOL_UNLOCK (self);
+  return FALSE;
+}
+
+static void
+gst_va_dma_memory_pool_flush (GstVaDMAMemoryPool * self, GstVaDisplay * display)
+{
+  GstVaBufferSurface *buf;
+  guint i;
+
+  while (gst_va_dma_memory_pool_pop_surface (self, display, &buf)) {
+    gst_va_dma_memory_pool_surface_dec (self);
+
+    for (i = 0; i < buf->n_mems; i++)
+      _free_pooled_memory (buf->mems[i]);
+
+    gst_va_buffer_surface_unref (buf);
+  }
+}
+
+static inline void
+gst_va_dma_memory_pool_push (GstVaDMAMemoryPool * self, GstMemory * mem)
+{
+  GST_VA_DMA_MEMORY_POOL_LOCK (self);
+  g_queue_push_tail (&self->queue, gst_memory_ref (mem));
+  GST_VA_DMA_MEMORY_POOL_UNLOCK (self);
+}
+
+static inline GstMemory *
+gst_va_dma_memory_pool_pop (GstVaDMAMemoryPool * self)
+{
+  GstMemory *mem;
+
+  GST_VA_DMA_MEMORY_POOL_LOCK (self);
+  mem = g_queue_pop_head (&self->queue);
+  GST_VA_DMA_MEMORY_POOL_UNLOCK (self);
+
+  return mem;
+}
+
+static inline guint
+gst_va_dma_memory_pool_get_length (GstVaDMAMemoryPool * self)
+{
+  guint ret;
+
+  GST_VA_DMA_MEMORY_POOL_LOCK (self);
+  ret = g_queue_get_length (&self->queue);
+  GST_VA_DMA_MEMORY_POOL_UNLOCK (self);
+
+  return ret;
 }
 
 /*=========================== GstVaDmabufAllocator ===========================*/
@@ -271,7 +306,7 @@ struct _GstVaDmabufAllocator
 
   GstVaSurfaceCopy *copy;
 
-  GstVaMemoryPool pool;
+  GstVaDMAMemoryPool pool;
 };
 
 struct _GstVaDmabufAllocatorClass
@@ -316,8 +351,7 @@ gst_va_dmabuf_mem_copy (GstMemory * gmem, gssize offset, gssize size)
   GstVaBufferSurface *buf;
   gsize mem_size;
 
-  buf = gst_mini_object_get_qdata (GST_MINI_OBJECT (gmem),
-      gst_va_buffer_surface_quark ());
+  buf = gst_va_display_peek_buffer_surface (self->display, gmem);
 
   if (buf->n_mems > 1 && self->info.drm_modifier != DRM_FORMAT_MOD_LINEAR) {
     GST_ERROR_OBJECT (self, "Failed to copy multi-dmabuf because non-linear "
@@ -337,19 +371,12 @@ gst_va_dmabuf_mem_copy (GstMemory * gmem, gssize offset, gssize size)
     GstMemory *copy;
     GstVaSurfaceCopy *copy_func;
 
-    GST_VA_MEMORY_POOL_LOCK (&self->pool);
-    copy = gst_va_memory_pool_pop (&self->pool);
-    GST_VA_MEMORY_POOL_UNLOCK (&self->pool);
+    copy = gst_va_dma_memory_pool_pop (&self->pool);
 
     if (copy) {
       gst_object_ref (copy->allocator);
 
-      buf_copy = gst_mini_object_get_qdata (GST_MINI_OBJECT (copy),
-          gst_va_buffer_surface_quark ());
-
-      g_assert (g_atomic_int_get (&buf_copy->ref_mems_count) == 0);
-
-      g_atomic_int_add (&buf_copy->ref_mems_count, 1);
+      buf_copy = gst_va_display_peek_buffer_surface (self->display, copy);
     } else {
       GstBuffer *buffer = gst_buffer_new ();
 
@@ -361,8 +388,7 @@ gst_va_dmabuf_mem_copy (GstMemory * gmem, gssize offset, gssize size)
       copy = gst_buffer_get_memory (buffer, 0);
       gst_buffer_unref (buffer);
 
-      buf_copy = gst_mini_object_get_qdata (GST_MINI_OBJECT (copy),
-          gst_va_buffer_surface_quark ());
+      buf_copy = gst_va_display_peek_buffer_surface (self->display, copy);
     }
 
     g_assert (buf_copy->n_mems == 1);
@@ -393,7 +419,7 @@ static gpointer
 gst_va_dmabuf_mem_map (GstMemory * gmem, gsize maxsize, GstMapFlags flags)
 {
   GstVaDmabufAllocator *self = GST_VA_DMABUF_ALLOCATOR (gmem->allocator);
-  VASurfaceID surface = gst_va_memory_get_surface (gmem);
+  VASurfaceID surface = gst_va_display_get_memory_surface (self->display, gmem);
 
   if (flags & GST_MAP_READWRITE) {
     if (self->info.drm_modifier != DRM_FORMAT_MOD_LINEAR) {
@@ -416,7 +442,7 @@ gst_va_dmabuf_allocator_finalize (GObject * object)
   GstVaDmabufAllocator *self = GST_VA_DMABUF_ALLOCATOR (object);
 
   g_clear_pointer (&self->copy, gst_va_surface_copy_free);
-  gst_va_memory_pool_finalize (&self->pool);
+  gst_va_dma_memory_pool_finalize (&self->pool);
   gst_clear_object (&self->display);
 
   G_OBJECT_CLASS (dmabuf_parent_class)->finalize (object);
@@ -426,11 +452,18 @@ static void
 gst_va_dmabuf_allocator_dispose (GObject * object)
 {
   GstVaDmabufAllocator *self = GST_VA_DMABUF_ALLOCATOR (object);
+  guint value;
 
-  gst_va_memory_pool_flush_unlocked (&self->pool, self->display);
-  if (gst_va_memory_pool_surface_count (&self->pool) != 0) {
-    GST_WARNING_OBJECT (self, "Surfaces leaked: %d",
-        gst_va_memory_pool_surface_count (&self->pool));
+  gst_va_dma_memory_pool_flush (&self->pool, self->display);
+
+  value = gst_va_dma_memory_pool_get_length (&self->pool);
+  if (value > 0) {
+    GST_WARNING_OBJECT (self, "%u GstMemory leaks in pool.", value);
+  }
+
+  value = gst_va_dma_memory_pool_surface_count (&self->pool);
+  if (value > 0) {
+    GST_WARNING_OBJECT (self, "Surfaces leaked: %u", value);
   }
 
   G_OBJECT_CLASS (dmabuf_parent_class)->dispose (object);
@@ -457,7 +490,7 @@ gst_va_dmabuf_allocator_init (GstVaDmabufAllocator * self)
 
   gst_video_info_dma_drm_init (&self->info);
 
-  gst_va_memory_pool_init (&self->pool);
+  gst_va_dma_memory_pool_init (&self->pool);
 }
 
 /**
@@ -485,48 +518,24 @@ gst_va_dmabuf_allocator_new (GstVaDisplay * display)
   return GST_ALLOCATOR (self);
 }
 
-static inline goffset
-_get_fd_size (gint fd)
-{
-#ifndef G_OS_WIN32
-  return lseek (fd, 0, SEEK_END);
-#else
-  return 0;
-#endif
-}
-
 static gboolean
 gst_va_dmabuf_memory_release (GstMiniObject * mini_object)
 {
   GstMemory *mem = GST_MEMORY_CAST (mini_object);
   GstVaBufferSurface *buf;
   GstVaDmabufAllocator *self = GST_VA_DMABUF_ALLOCATOR (mem->allocator);
-  guint i;
 
-  buf = gst_mini_object_get_qdata (GST_MINI_OBJECT (mem),
-      gst_va_buffer_surface_quark ());
+  buf = gst_va_display_peek_buffer_surface (self->display, mem);
   if (!buf)
     return TRUE;                /* free this unknown buffer */
 
-  /* if this is the last reference to the GstVaBufferSurface, iterates
-   * its array of memories to push them into the queue with thread
-   * safetly. */
-  GST_VA_MEMORY_POOL_LOCK (&self->pool);
-  if (g_atomic_int_dec_and_test (&buf->ref_mems_count)) {
-    for (i = 0; i < buf->n_mems; i++) {
-      GST_LOG_OBJECT (self, "releasing %p: dmabuf %d, va surface %#x",
-          buf->mems[i], gst_dmabuf_memory_get_fd (buf->mems[i]), buf->surface);
-      gst_va_memory_pool_push (&self->pool, buf->mems[i]);
-    }
-  }
-  GST_VA_MEMORY_POOL_UNLOCK (&self->pool);
+  GST_LOG_OBJECT (self, "releasing %p: dmabuf %d, va surface %#x",
+      mem, gst_dmabuf_memory_get_fd (mem), buf->surface);
 
-  /* note: if ref_mem_count doesn't reach zero, that memory will
-   * "float" until it's pushed back into the pool by the last va
-   * buffer surface ref */
+  gst_va_dma_memory_pool_push (&self->pool, mem);
 
   /* Keep last in case we are holding on the last allocator ref */
-  gst_object_unref (mem->allocator);
+  gst_object_unref (self);
 
   /* don't call mini_object's free */
   return FALSE;
@@ -562,13 +571,14 @@ static gboolean
 _va_create_surface_and_export_to_dmabuf (GstVaDisplay * display,
     guint usage_hint, guint64 * modifiers, guint num_modifiers,
     GstVideoInfo * info, VASurfaceID * ret_surface,
-    VADRMPRIMESurfaceDescriptor * ret_desc)
+    VADRMPRIMESurfaceDescriptor * ret_desc, gboolean probing)
 {
   VADRMPRIMESurfaceDescriptor desc = { 0, };
   guint32 i, fourcc, rt_format, export_flags;
   GstVideoFormat format;
   VASurfaceID surface;
   guint64 prev_modifier = DRM_FORMAT_MOD_INVALID;
+  GstDebugLevel log_level = probing ? GST_LEVEL_INFO : GST_LEVEL_ERROR;
 
   _init_debug_category ();
 
@@ -613,7 +623,8 @@ _va_create_surface_and_export_to_dmabuf (GstVaDisplay * display,
   }
 
   if (desc.num_objects == 0) {
-    GST_ERROR ("Failed to export surface to dmabuf");
+    GST_CAT_LEVEL_LOG (GST_CAT_DEFAULT, log_level, NULL,
+        "Failed to export surface to dmabuf");
     goto failed;
   }
 
@@ -621,14 +632,16 @@ _va_create_surface_and_export_to_dmabuf (GstVaDisplay * display,
     guint64 modifier = desc.objects[i].drm_format_modifier;
 
     if (!_modifier_found (modifier, modifiers, num_modifiers)) {
-      GST_ERROR ("driver set a modifier different from allowed list: "
+      GST_CAT_LEVEL_LOG (GST_CAT_DEFAULT, log_level, NULL,
+          "driver set a modifier different from allowed list: "
           "0x%016" G_GINT64_MODIFIER "x", modifier);
       goto failed;
     }
     /* XXX: all dmabufs in buffer have to have the same modifier, otherwise the
      * drm-format field in caps is ill-designed */
     if (i > 0 && modifier != prev_modifier) {
-      GST_ERROR ("Different objects have different modifier");
+      GST_CAT_LEVEL_LOG (GST_CAT_DEFAULT, log_level, NULL,
+          "Different objects have different modifier");
       goto failed;
     }
 
@@ -674,7 +687,7 @@ gst_va_dmabuf_get_modifier_for_format (GstVaDisplay * display,
   gst_video_info_set_format (&info, format, 64, 64);
 
   if (!_va_create_surface_and_export_to_dmabuf (display, usage_hint,
-          NULL, 0, &info, &surface, &desc))
+          NULL, 0, &info, &surface, &desc, FALSE))
     return DRM_FORMAT_MOD_INVALID;
 
   /* Close the fds we won't be using */
@@ -706,11 +719,20 @@ gst_va_dmabuf_try_modifier_for_format (GstVaDisplay * display,
   VASurfaceID surface;
   GstVideoInfo info;
 
+  /* Probing fails on Intel, but we know that's supported.
+   * See https://github.com/intel/media-driver/issues/2068. */
+  if (usage_hint & (VA_SURFACE_ATTRIB_USAGE_HINT_ENCODER |
+          VA_SURFACE_ATTRIB_USAGE_HINT_VPP_READ)
+      && GST_VA_DISPLAY_IS_IMPLEMENTATION (display, INTEL_IHD) &&
+      modifier == DRM_FORMAT_MOD_LINEAR) {
+    return TRUE;
+  }
+
   gst_video_info_init (&info);
   gst_video_info_set_format (&info, format, 64, 64);
 
   if (!_va_create_surface_and_export_to_dmabuf (display, usage_hint,
-          &modifier, 1, &info, &surface, &desc))
+          &modifier, 1, &info, &surface, &desc, TRUE))
     return FALSE;
 
   /* Close the fds we won't be using */
@@ -720,31 +742,31 @@ gst_va_dmabuf_try_modifier_for_format (GstVaDisplay * display,
   return TRUE;
 }
 
-/* Creates an exported VASurfaceID and adds it as @buffer's memories
- * qdata
+/* Creates an exported VASurfaceID and associates it with @buffer's
+ * memories in the display
  *
  * If @info is not NULL, a dummy (non-pooled) buffer is created to
  * update offsets and strides, and it has to be unrefed immediately.
  */
 static gboolean
 gst_va_dmabuf_allocator_setup_buffer_full (GstAllocator * allocator,
-    GstBuffer * buffer, GstVideoInfoDmaDrm * info)
+    GstBuffer * buffer, GstVideoInfoDmaDrm * info, gboolean probing)
 {
   GstVaBufferSurface *buf;
   GstVaDmabufAllocator *self = GST_VA_DMABUF_ALLOCATOR (allocator);
   VADRMPRIMESurfaceDescriptor desc = { 0, };
   VASurfaceID surface;
   guint32 i;
-  GDestroyNotify buffer_destroy = NULL;
   gsize object_offset[4];
 
   g_return_val_if_fail (GST_IS_VA_DMABUF_ALLOCATOR (allocator), FALSE);
 
   if (!_va_create_surface_and_export_to_dmabuf (self->display, self->usage_hint,
-          &self->info.drm_modifier, 1, &self->info.vinfo, &surface, &desc))
+          &self->info.drm_modifier, 1, &self->info.vinfo, &surface, &desc,
+          probing))
     return FALSE;
 
-  buf = gst_va_buffer_surface_new (surface);
+  buf = gst_va_buffer_surface_new (self->display, surface);
   if (G_UNLIKELY (info))
     *info = self->info;
 
@@ -754,7 +776,7 @@ gst_va_dmabuf_allocator_setup_buffer_full (GstAllocator * allocator,
     gint fd = desc.objects[i].fd;
     /* prime descriptor reports the total size of the object, including regions
      * which aren't part surface's space. Let's just grab the surface's size: */
-    gsize size = _get_fd_size (fd);
+    gsize size = gst_va_get_fd_size (fd);
     GstMemory *mem = gst_dmabuf_allocator_alloc_with_flags (allocator, fd,
         size, GST_FD_MEMORY_FLAG_KEEP_MAPPED);
 
@@ -768,21 +790,11 @@ gst_va_dmabuf_allocator_setup_buffer_full (GstAllocator * allocator,
     gst_buffer_append_memory (buffer, mem);
     buf->mems[i] = mem;
 
+    /* if @info, surface will be destroyed as soon as buffer is
+     * destroyed (e.g. gst_va_dmabuf_allocator_try()) */
     if (G_LIKELY (!info)) {
       GST_MINI_OBJECT (mem)->dispose = gst_va_dmabuf_memory_release;
-      g_atomic_int_add (&buf->ref_mems_count, 1);
     } else {
-      /* if no @info, surface will be destroyed as soon as buffer is
-       * destroyed (e.g. gst_va_dmabuf_allocator_try()) */
-      buf->display = gst_object_ref (self->display);
-      buffer_destroy = gst_va_buffer_surface_unref;
-    }
-
-    g_atomic_int_add (&buf->ref_count, 1);
-    gst_mini_object_set_qdata (GST_MINI_OBJECT (mem),
-        gst_va_buffer_surface_quark (), buf, buffer_destroy);
-
-    if (G_UNLIKELY (info)) {
       GST_VIDEO_INFO_PLANE_OFFSET (&info->vinfo, i) =
           GST_VIDEO_INFO_SIZE (&info->vinfo);
     }
@@ -793,6 +805,9 @@ gst_va_dmabuf_allocator_setup_buffer_full (GstAllocator * allocator,
         GST_VIDEO_INFO_HEIGHT (&self->info.vinfo), size,
         self->info.drm_modifier);
   }
+
+  gst_va_display_set_buffer_surface (self->display, buf);
+  gst_va_buffer_surface_unref (buf);
 
   if (G_UNLIKELY (info)) {
     if (desc.num_objects > 0) {
@@ -812,7 +827,7 @@ gst_va_dmabuf_allocator_setup_buffer_full (GstAllocator * allocator,
       GST_VIDEO_INFO_PLANE_STRIDE (&info->vinfo, i) = desc.layers[i].pitch[0];
     }
   } else {
-    gst_va_memory_pool_surface_inc (&self->pool);
+    gst_va_dma_memory_pool_surface_inc (&self->pool);
   }
 
   return TRUE;
@@ -834,89 +849,39 @@ gboolean
 gst_va_dmabuf_allocator_setup_buffer (GstAllocator * allocator,
     GstBuffer * buffer)
 {
-  return gst_va_dmabuf_allocator_setup_buffer_full (allocator, buffer, NULL);
+  return gst_va_dmabuf_allocator_setup_buffer_full (allocator, buffer, NULL,
+      FALSE);
 }
 
 static VASurfaceID
-gst_va_dmabuf_allocator_prepare_buffer_unlocked (GstVaDmabufAllocator * self,
+_va_dmabuf_allocator_prepare_buffer (GstVaDmabufAllocator * self,
     GstBuffer * buffer)
 {
-  GstMemory *mems[GST_VIDEO_MAX_PLANES] = { 0, };
   GstVaBufferSurface *buf;
-  gint i, j, idx;
+  VASurfaceID surface;
+  guint i;
 
-  mems[0] = gst_va_memory_pool_pop (&self->pool);
-  if (!mems[0])
-    return VA_INVALID_ID;
-
-  buf = gst_mini_object_get_qdata (GST_MINI_OBJECT (mems[0]),
-      gst_va_buffer_surface_quark ());
-  if (!buf)
-    return VA_INVALID_ID;
-
-  if (buf->surface == VA_INVALID_ID)
-    return VA_INVALID_ID;
-
-  for (idx = 1; idx < buf->n_mems; idx++) {
-    /* grab next memory from queue */
-    {
-      GstMemory *mem;
-      GstVaBufferSurface *pbuf;
-
-      mem = gst_va_memory_pool_peek (&self->pool);
-      if (!mem)
-        return VA_INVALID_ID;
-
-      pbuf = gst_mini_object_get_qdata (GST_MINI_OBJECT (mem),
-          gst_va_buffer_surface_quark ());
-      if (!pbuf)
-        return VA_INVALID_ID;
-
-      if (pbuf->surface != buf->surface) {
-        GST_WARNING_OBJECT (self,
-            "expecting memory with surface %#x but got %#x: "
-            "possible memory interweaving", buf->surface, pbuf->surface);
-        return VA_INVALID_ID;
-      }
+  if (!gst_va_dma_memory_pool_pop_surface (&self->pool, self->display, &buf)) {
+    if (gst_va_dma_memory_pool_get_length (&self->pool) > 0) {
+      GST_DEBUG ("Surface in pool is not complete.");
     }
 
-    mems[idx] = gst_va_memory_pool_pop (&self->pool);
-  };
+    return VA_INVALID_ID;
+  }
 
   /* append memories */
   for (i = 0; i < buf->n_mems; i++) {
-    gboolean found = FALSE;
-
-    /* find next memory to append */
-    for (j = 0; j < idx; j++) {
-      if (buf->mems[i] == mems[j]) {
-        found = TRUE;
-        break;
-      }
-    }
-
-    /* if not found, free all the popped memories and bail */
-    if (!found) {
-      if (!buf->display)
-        buf->display = gst_object_ref (self->display);
-      for (j = 0; j < idx; j++) {
-        gst_object_ref (buf->mems[j]->allocator);
-        GST_MINI_OBJECT (mems[j])->dispose = NULL;
-        gst_memory_unref (mems[j]);
-      }
-      return VA_INVALID_ID;
-    }
-
-    g_atomic_int_add (&buf->ref_mems_count, 1);
     gst_object_ref (buf->mems[i]->allocator);
     gst_buffer_append_memory (buffer, buf->mems[i]);
 
     GST_LOG ("bufer %p: memory %p - dmabuf %d / surface %#x", buffer,
-        buf->mems[i], gst_dmabuf_memory_get_fd (buf->mems[i]),
-        gst_va_memory_get_surface (buf->mems[i]));
+        buf->mems[i], gst_dmabuf_memory_get_fd (buf->mems[i]), buf->surface);
   }
 
-  return buf->surface;
+  surface = buf->surface;
+  gst_va_buffer_surface_unref (buf);
+
+  return surface;
 }
 
 /**
@@ -943,9 +908,7 @@ gst_va_dmabuf_allocator_prepare_buffer (GstAllocator * allocator,
 
   self = GST_VA_DMABUF_ALLOCATOR (allocator);
 
-  GST_VA_MEMORY_POOL_LOCK (&self->pool);
-  surface = gst_va_dmabuf_allocator_prepare_buffer_unlocked (self, buffer);
-  GST_VA_MEMORY_POOL_UNLOCK (&self->pool);
+  surface = _va_dmabuf_allocator_prepare_buffer (self, buffer);
 
   return (surface != VA_INVALID_ID);
 }
@@ -967,7 +930,7 @@ gst_va_dmabuf_allocator_flush (GstAllocator * allocator)
 
   self = GST_VA_DMABUF_ALLOCATOR (allocator);
 
-  gst_va_memory_pool_flush (&self->pool, self->display);
+  gst_va_dma_memory_pool_flush (&self->pool, self->display);
 }
 
 /**
@@ -995,7 +958,9 @@ gst_va_dmabuf_allocator_try (GstAllocator * allocator)
   info = self->info;
 
   buffer = gst_buffer_new ();
-  ret = gst_va_dmabuf_allocator_setup_buffer_full (allocator, buffer, &info);
+  ret =
+      gst_va_dmabuf_allocator_setup_buffer_full (allocator, buffer, &info,
+      TRUE);
   gst_buffer_unref (buffer);
 
   if (ret)
@@ -1035,7 +1000,7 @@ gst_va_dmabuf_allocator_set_format (GstAllocator * allocator,
 
   self = GST_VA_DMABUF_ALLOCATOR (allocator);
 
-  if (gst_va_memory_pool_surface_count (&self->pool) != 0) {
+  if (gst_va_dma_memory_pool_surface_count (&self->pool) != 0) {
     if (info->drm_modifier == self->info.drm_modifier
         && GST_VIDEO_INFO_FORMAT (&info->vinfo)
         == GST_VIDEO_INFO_FORMAT (&self->info.vinfo)
@@ -1093,26 +1058,6 @@ gst_va_dmabuf_allocator_get_format (GstAllocator * allocator,
   return TRUE;
 }
 
-static gboolean
-_is_fd_repeated (uintptr_t fds[GST_VIDEO_MAX_PLANES], guint cur, guint * prev)
-{
-  guint i;
-
-  g_assert (cur <= GST_VIDEO_MAX_PLANES);
-
-  if (cur == 0)
-    return FALSE;
-
-  for (i = 0; i < cur; i++) {
-    if (fds[i] == fds[cur]) {
-      if (prev)
-        *prev = i;
-      return TRUE;
-    }
-  }
-  return FALSE;
-}
-
 /**
  * gst_va_dmabuf_memories_setup:
  * @display: a #GstVaDisplay
@@ -1132,102 +1077,17 @@ _is_fd_repeated (uintptr_t fds[GST_VIDEO_MAX_PLANES], guint cur, guint * prev)
  * %FALSE otherwise.
  *
  * Since: 1.22
+ *
+ * Deprecated: 1.30: Use gst_va_display_import_buffer() instead.
  */
-/* XXX: use a surface pool to control the created surfaces */
 gboolean
 gst_va_dmabuf_memories_setup (GstVaDisplay * display,
     GstVideoInfoDmaDrm * drm_info, GstMemory * mem[GST_VIDEO_MAX_PLANES],
     uintptr_t fds[GST_VIDEO_MAX_PLANES], gsize offset[GST_VIDEO_MAX_PLANES],
     guint usage_hint)
 {
-  GstVideoFormat format;
-  GstVaBufferSurface *buf;
-  GstVideoInfo *info = &drm_info->vinfo;
-  /* *INDENT-OFF* */
-  VADRMPRIMESurfaceDescriptor desc = {
-    .width = GST_VIDEO_INFO_WIDTH (info),
-    .height = GST_VIDEO_INFO_HEIGHT (info),
-    /* GStreamer can only describe one PRIME layer */
-    .num_layers = 1,
-  };
-  /* *INDENT-ON* */
-  VASurfaceID surface;
-  guint32 fourcc, rt_format, drm_fourcc;
-  guint64 drm_modifier;
-  guint i, j, prev, n_planes;
-  gboolean ret;
-
-  g_return_val_if_fail (GST_IS_VA_DISPLAY (display), FALSE);
-
-  n_planes = GST_VIDEO_INFO_N_PLANES (info);
-
-  format = (drm_info->drm_fourcc == DRM_FORMAT_INVALID) ?
-      GST_VIDEO_INFO_FORMAT (info) :
-      gst_va_video_format_from_drm_fourcc (drm_info->drm_fourcc);
-  if (format == GST_VIDEO_FORMAT_UNKNOWN)
-    return FALSE;
-
-  drm_fourcc = (drm_info->drm_fourcc == DRM_FORMAT_INVALID) ?
-      gst_va_drm_fourcc_from_video_format (format) : drm_info->drm_fourcc;
-  if (drm_fourcc == 0)
-    return FALSE;
-
-  rt_format = gst_va_chroma_from_video_format (format);
-  if (rt_format == 0)
-    return FALSE;
-
-  fourcc = gst_va_fourcc_from_video_format (format);
-  if (fourcc == 0)
-    return FALSE;
-
-  drm_modifier = (drm_info->drm_modifier == DRM_FORMAT_MOD_INVALID) ?
-      DRM_FORMAT_MOD_LINEAR : drm_info->drm_modifier;
-
-  desc.fourcc = fourcc;
-  desc.layers[0].num_planes = n_planes;
-  desc.layers[0].drm_format = drm_fourcc;
-
-  for (i = j = 0; i < n_planes; i++) {
-    desc.layers[0].pitch[i] = GST_VIDEO_INFO_PLANE_STRIDE (info, i);
-    desc.layers[0].offset[i] = offset[i];
-
-    if (_is_fd_repeated (fds, i, &prev)) {
-      desc.layers[0].object_index[i] = prev;
-      continue;
-    }
-
-    desc.objects[j].fd = fds[i];
-    desc.objects[j].size = _get_fd_size (fds[i]);
-    desc.objects[j].drm_format_modifier = drm_modifier;
-
-    desc.layers[0].object_index[i] = j;
-    j++;
-  }
-
-  desc.num_objects = j;
-
-  ret = va_create_surfaces (display, rt_format, fourcc, desc.width, desc.height,
-      usage_hint, NULL, 0, &desc, &surface, 1);
-  if (!ret)
-    return FALSE;
-
-  GST_LOG_OBJECT (display, "Created surface %#x [%dx%d]", surface, desc.width,
-      desc.height);
-
-  buf = gst_va_buffer_surface_new (surface);
-  buf->display = gst_object_ref (display);
-  buf->n_mems = n_planes;
-  memcpy (buf->mems, mem, sizeof (buf->mems));
-
-  for (i = 0; i < n_planes; i++) {
-    g_atomic_int_add (&buf->ref_count, 1);
-    gst_mini_object_set_qdata (GST_MINI_OBJECT (mem[i]),
-        gst_va_buffer_surface_quark (), buf, gst_va_buffer_surface_unref);
-    GST_INFO_OBJECT (display, "setting surface %#x to dmabuf fd %d",
-        buf->surface, gst_dmabuf_memory_get_fd (mem[i]));
-  }
-
-  return TRUE;
+  return gst_va_display_setup_dmabuf_memories (display, drm_info, mem, fds,
+      offset, usage_hint);
 }
 
 /*===================== GstVaAllocator / GstVaMemory =========================*/
@@ -1316,7 +1176,7 @@ gst_va_allocator_dispose (GObject * object)
 {
   GstVaAllocator *self = GST_VA_ALLOCATOR (object);
 
-  gst_va_memory_pool_flush_unlocked (&self->pool, self->display);
+  gst_va_memory_pool_flush (&self->pool, self->display);
   if (gst_va_memory_pool_surface_count (&self->pool) != 0) {
     GST_WARNING_OBJECT (self, "Surfaces leaked: %d",
         gst_va_memory_pool_surface_count (&self->pool));
@@ -1650,9 +1510,7 @@ _va_copy (GstMemory * mem, gssize offset, gssize size)
       size);
 
   {
-    GST_VA_MEMORY_POOL_LOCK (&va_allocator->pool);
     copy = gst_va_memory_pool_pop (&va_allocator->pool);
-    GST_VA_MEMORY_POOL_UNLOCK (&va_allocator->pool);
 
     if (!copy) {
       copy = gst_va_allocator_alloc (mem->allocator);
@@ -1683,13 +1541,14 @@ _va_copy (GstMemory * mem, gssize offset, gssize size)
 
   if (!gst_memory_map (mem, &sinfo, GST_MAP_READ)) {
     GST_WARNING ("failed to map memory to copy");
+    gst_memory_unref (copy);
     return NULL;
   }
 
   if (!gst_memory_map (copy, &dinfo, GST_MAP_WRITE)) {
     GST_WARNING ("could not write map memory %p", copy);
-    gst_allocator_free (mem->allocator, copy);
     gst_memory_unmap (mem, &sinfo);
+    gst_memory_unref (copy);
     return NULL;
   }
 
@@ -1722,12 +1581,12 @@ gst_va_memory_release (GstMiniObject * mini_object)
   GstMemory *mem = GST_MEMORY_CAST (mini_object);
   GstVaAllocator *self = GST_VA_ALLOCATOR (mem->allocator);
 
-  GST_LOG ("releasing %p: surface %#x", mem, gst_va_memory_get_surface (mem));
+  GST_LOG ("releasing %p: surface %#x", mem, ((GstVaMemory *) mem)->surface);
 
   gst_va_memory_pool_push (&self->pool, mem);
 
   /* Keep last in case we are holding on the last allocator ref */
-  gst_object_unref (mem->allocator);
+  gst_object_unref (self);
 
   /* don't call mini_object's free */
   return FALSE;
@@ -1831,8 +1690,7 @@ gst_va_allocator_setup_buffer (GstAllocator * allocator, GstBuffer * buffer)
 }
 
 static VASurfaceID
-gst_va_allocator_prepare_buffer_unlocked (GstVaAllocator * self,
-    GstBuffer * buffer)
+_gst_va_allocator_prepare_buffer (GstVaAllocator * self, GstBuffer * buffer)
 {
   GstMemory *mem;
   VASurfaceID surface;
@@ -1842,7 +1700,7 @@ gst_va_allocator_prepare_buffer_unlocked (GstVaAllocator * self,
     return VA_INVALID_ID;
 
   gst_object_ref (mem->allocator);
-  surface = gst_va_memory_get_surface (mem);
+  surface = ((GstVaMemory *) mem)->surface;
   gst_buffer_append_memory (buffer, mem);
 
   GST_LOG ("buffer %p: memory %p - surface %#x", buffer, mem, surface);
@@ -1873,9 +1731,7 @@ gst_va_allocator_prepare_buffer (GstAllocator * allocator, GstBuffer * buffer)
 
   self = GST_VA_ALLOCATOR (allocator);
 
-  GST_VA_MEMORY_POOL_LOCK (&self->pool);
-  surface = gst_va_allocator_prepare_buffer_unlocked (self, buffer);
-  GST_VA_MEMORY_POOL_UNLOCK (&self->pool);
+  surface = _gst_va_allocator_prepare_buffer (self, buffer);
 
   return (surface != VA_INVALID_ID);
 }
@@ -2100,7 +1956,39 @@ gst_va_allocator_peek_display (GstAllocator * allocator)
   return NULL;
 }
 
+VASurfaceID
+gst_va_allocator_get_memory_surface (GstMemory * mem)
+{
+  g_return_val_if_fail (GST_IS_MINI_OBJECT_TYPE (mem, GST_TYPE_MEMORY),
+      VA_INVALID_SURFACE);
+  g_return_val_if_fail (GST_IS_VA_ALLOCATOR (mem->allocator),
+      VA_INVALID_SURFACE);
+
+  return ((GstVaMemory *) mem)->surface;
+}
+
 /*============ Utilities =====================================================*/
+
+static GstVaDisplay *
+_memory_peek_display (GstMemory * mem)
+{
+  /* no allocator, not VA kind memory. */
+  if (!mem || !mem->allocator)
+    return NULL;
+
+  return gst_va_allocator_peek_display (mem->allocator);
+}
+
+static VASurfaceID
+_memory_get_surface (GstMemory * mem)
+{
+  GstVaDisplay *display = _memory_peek_display (mem);
+
+  if (!display)
+    return VA_INVALID_ID;
+
+  return gst_va_display_get_memory_surface (display, mem);
+}
 
 /**
  * gst_va_memory_get_surface: (skip)
@@ -2109,28 +1997,18 @@ gst_va_allocator_peek_display (GstAllocator * allocator)
  * Returns: (type guint): the VASurfaceID in @mem.
  *
  * Since: 1.22
+ *
+ * Deprecated: 1.30: Use gst_va_display_get_memory_surface() instead to check
+ * whether @mem has a VASurfaceID in a given #GstVaDisplay. This function only
+ * works with memories allocated by a VA allocator.
  */
 VASurfaceID
 gst_va_memory_get_surface (GstMemory * mem)
 {
-  VASurfaceID surface = VA_INVALID_ID;
+  g_return_val_if_fail (GST_IS_MINI_OBJECT_TYPE (mem, GST_TYPE_MEMORY),
+      VA_INVALID_ID);
 
-  if (!mem->allocator)
-    return VA_INVALID_ID;
-
-  if (GST_IS_DMABUF_ALLOCATOR (mem->allocator)) {
-    GstVaBufferSurface *buf;
-
-    buf = gst_mini_object_get_qdata (GST_MINI_OBJECT (mem),
-        gst_va_buffer_surface_quark ());
-    if (buf)
-      surface = buf->surface;
-  } else if (GST_IS_VA_ALLOCATOR (mem->allocator)) {
-    GstVaMemory *va_mem = (GstVaMemory *) mem;
-    surface = va_mem->surface;
-  }
-
-  return surface;
+  return _memory_get_surface (mem);
 }
 
 /**
@@ -2141,21 +2019,15 @@ gst_va_memory_get_surface (GstMemory * mem)
  *     this @mem belongs to. The reference of the display is unchanged.
  *
  * Since: 1.22
+ *
+ * Deprecated: 1.30: Use gst_va_display_get_memory_surface() to check
+ * whether @mem has a VASurfaceID in a given display. This function only
+ * works with memories allocated by a VA allocator.
  */
 GstVaDisplay *
 gst_va_memory_peek_display (GstMemory * mem)
 {
-  GstAllocator *allocator;
-
-  if (!mem)
-    return NULL;
-
-  allocator = GST_MEMORY_CAST (mem)->allocator;
-  /* no allocator, not VA kind memory. */
-  if (!allocator)
-    return NULL;
-
-  return gst_va_allocator_peek_display (allocator);
+  return _memory_peek_display (mem);
 }
 
 /**
@@ -2165,136 +2037,23 @@ gst_va_memory_peek_display (GstMemory * mem)
  * Returns: (type guint): the VASurfaceID in @buffer.
  *
  * Since: 1.22
+ *
+ * Deprecated: 1.30: Use gst_va_display_get_buffer_surface() to check whether
+ * @buffer has a VASurfaceID in a given #GstVaDisplay. This function only works
+ * with memories allocated by a VA allocator.
  */
 VASurfaceID
 gst_va_buffer_get_surface (GstBuffer * buffer)
 {
   GstMemory *mem;
 
-  mem = gst_buffer_peek_memory (buffer, 0);
-  if (!mem)
-    return VA_INVALID_ID;
-
-  return gst_va_memory_get_surface (mem);
-}
-
-/**
- * gst_va_buffer_create_aux_surface:
- * @buffer: a #GstBuffer
- *
- * Creates a new VASurfaceID with @buffer's allocator and attached it
- * to it.
- *
- * *This method is used only by plugin's internal VA decoder.*
- *
- * Returns: %TRUE if the new VASurfaceID is attached to @buffer
- *     correctly; %FALSE, otherwise.
- *
- * Since: 1.22
- */
-gboolean
-gst_va_buffer_create_aux_surface (GstBuffer * buffer)
-{
-  GstMemory *mem;
-  VASurfaceID surface = VA_INVALID_ID;
-  GstVaDisplay *display = NULL;
-  GstVideoFormat format;
-  GstVaBufferSurface *surface_buffer;
-
-  mem = gst_buffer_peek_memory (buffer, 0);
-  if (!mem)
-    return FALSE;
-
-  /* Already created. */
-  surface_buffer = gst_mini_object_get_qdata (GST_MINI_OBJECT (mem),
-      gst_va_buffer_aux_surface_quark ());
-  if (surface_buffer)
-    return TRUE;
-
-  if (!mem->allocator)
-    return FALSE;
-
-  if (GST_IS_VA_DMABUF_ALLOCATOR (mem->allocator)) {
-    GstVaDmabufAllocator *self = GST_VA_DMABUF_ALLOCATOR (mem->allocator);
-    guint32 fourcc, rt_format;
-
-    format = GST_VIDEO_INFO_FORMAT (&self->info.vinfo);
-    fourcc = gst_va_fourcc_from_video_format (format);
-    rt_format = gst_va_chroma_from_video_format (format);
-    if (fourcc == 0 || rt_format == 0) {
-      GST_ERROR_OBJECT (self, "Unsupported format: %s",
-          gst_video_format_to_string (format));
-      return FALSE;
-    }
-
-    display = self->display;
-    if (!va_create_surfaces (self->display, rt_format, fourcc,
-            GST_VIDEO_INFO_WIDTH (&self->info.vinfo),
-            GST_VIDEO_INFO_HEIGHT (&self->info.vinfo), self->usage_hint, NULL,
-            0, NULL, &surface, 1))
-      return FALSE;
-  } else if (GST_IS_VA_ALLOCATOR (mem->allocator)) {
-    GstVaAllocator *self = GST_VA_ALLOCATOR (mem->allocator);
-
-    if (self->rt_format == 0) {
-      GST_ERROR_OBJECT (self, "Unknown fourcc or chroma format");
-      return FALSE;
-    }
-
-    display = self->display;
-    format = GST_VIDEO_INFO_FORMAT (&self->info);
-    if (!va_create_surfaces (self->display, self->rt_format, self->fourcc,
-            GST_VIDEO_INFO_WIDTH (&self->info),
-            GST_VIDEO_INFO_HEIGHT (&self->info), self->usage_hint, NULL, 0,
-            NULL, &surface, 1))
-      return FALSE;
-  } else {
-    g_assert_not_reached ();
-  }
-
-  if (!display || surface == VA_INVALID_ID)
-    return FALSE;
-
-  surface_buffer = gst_va_buffer_surface_new (surface);
-  surface_buffer->display = gst_object_ref (display);
-  g_atomic_int_add (&surface_buffer->ref_count, 1);
-
-  gst_mini_object_set_qdata (GST_MINI_OBJECT (mem),
-      gst_va_buffer_aux_surface_quark (), surface_buffer,
-      gst_va_buffer_surface_unref);
-
-  return TRUE;
-}
-
-/**
- * gst_va_buffer_get_aux_surface: (skip)
- * @buffer: a #GstBuffer
- *
- * Returns: (type guint): the VASurfaceID attached to
- *     @buffer.
- *
- * Since: 1.22
- */
-VASurfaceID
-gst_va_buffer_get_aux_surface (GstBuffer * buffer)
-{
-  GstVaBufferSurface *surface_buffer;
-  GstMemory *mem;
+  g_return_val_if_fail (GST_IS_BUFFER (buffer), VA_INVALID_ID);
 
   mem = gst_buffer_peek_memory (buffer, 0);
   if (!mem)
     return VA_INVALID_ID;
 
-  surface_buffer = gst_mini_object_get_qdata (GST_MINI_OBJECT (mem),
-      gst_va_buffer_aux_surface_quark ());
-  if (!surface_buffer)
-    return VA_INVALID_ID;
-
-  /* No one increments it, and its lifetime is the same with the
-     gstmemory itself */
-  g_assert (g_atomic_int_get (&surface_buffer->ref_count) == 1);
-
-  return surface_buffer->surface;
+  return _memory_get_surface (mem);
 }
 
 /**
@@ -2305,6 +2064,10 @@ gst_va_buffer_get_aux_surface (GstBuffer * buffer)
  *     @buffer belongs to. The reference of the display is unchanged.
  *
  * Since: 1.22
+ *
+ * Deprecated: 1.30: Use gst_va_display_get_buffer_surface() to check
+ * whether @buffer has a VASurfaceID in a given display. This function
+ * only works with memories allocated by a VA allocator.
  */
 GstVaDisplay *
 gst_va_buffer_peek_display (GstBuffer * buffer)
@@ -2319,5 +2082,5 @@ gst_va_buffer_peek_display (GstBuffer * buffer)
   if (!mem)
     return NULL;
 
-  return gst_va_memory_peek_display (mem);
+  return _memory_peek_display (mem);
 }

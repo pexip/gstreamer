@@ -107,6 +107,13 @@ that surface.</doc>
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.h"/>
       <type name="gint" c:type="gint"/>
     </constant>
+    <function-macro name="VA_DEPRECATED_FOR" c:identifier="GST_VA_DEPRECATED_FOR" introspectable="0">
+      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/va-prelude.h"/>
+      <parameters>
+        <parameter name="f">
+        </parameter>
+      </parameters>
+    </function-macro>
     <function-macro name="VA_DISPLAY" c:identifier="GST_VA_DISPLAY" introspectable="0">
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.h"/>
       <parameters>
@@ -416,6 +423,24 @@ VADisplay.</doc>
           </parameter>
         </parameters>
       </method>
+      <method name="get_buffer_surface" c:identifier="gst_va_display_get_buffer_surface" version="1.30" introspectable="0">
+        <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.h"/>
+        <return-value>
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.c">the VASurfaceID in @buffer, or VA_INVALID_ID
+    if @buffer has no surface associated with @self.</doc>
+          <type name="guint" c:type="VASurfaceID"/>
+        </return-value>
+        <parameters>
+          <instance-parameter name="self" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.c">a #GstVaDisplay</doc>
+            <type name="VaDisplay" c:type="GstVaDisplay*"/>
+          </instance-parameter>
+          <parameter name="buffer" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.c">a #GstBuffer</doc>
+            <type name="Gst.Buffer" c:type="GstBuffer*"/>
+          </parameter>
+        </parameters>
+      </method>
       <method name="get_implementation" c:identifier="gst_va_display_get_implementation" version="1.20">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.c">Get the the #GstVaImplementation type of @self.</doc>
         <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.h"/>
@@ -430,6 +455,24 @@ VADisplay.</doc>
           </instance-parameter>
         </parameters>
       </method>
+      <method name="get_memory_surface" c:identifier="gst_va_display_get_memory_surface" version="1.30" introspectable="0">
+        <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.h"/>
+        <return-value>
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.c">the VASurfaceID in @mem, or VA_INVALID_ID if
+    @mem has no surface associated with @self.</doc>
+          <type name="guint" c:type="VASurfaceID"/>
+        </return-value>
+        <parameters>
+          <instance-parameter name="self" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.c">a #GstVaDisplay</doc>
+            <type name="VaDisplay" c:type="GstVaDisplay*"/>
+          </instance-parameter>
+          <parameter name="mem" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.c">a #GstMemory</doc>
+            <type name="Gst.Memory" c:type="GstMemory*"/>
+          </parameter>
+        </parameters>
+      </method>
       <method name="get_va_dpy" c:identifier="gst_va_display_get_va_dpy" version="1.20">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.c">Get the VA display handle of the @self.</doc>
         <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.h"/>
@@ -442,6 +485,38 @@ VADisplay.</doc>
             <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.c">a #GstVaDisplay type display.</doc>
             <type name="VaDisplay" c:type="GstVaDisplay*"/>
           </instance-parameter>
+        </parameters>
+      </method>
+      <method name="import_buffer" c:identifier="gst_va_display_import_buffer" version="1.30" introspectable="0">
+        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.c">Returns the VASurfaceID of @buffer in @self. If @buffer is made of
+DMABuf memories not yet imported in @self, they are imported into a
+new VASurfaceID.
+
+It is safe to call this function concurrently with the same @buffer:
+only one VASurfaceID is created in @self.</doc>
+        <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.h"/>
+        <return-value>
+          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.c">the VASurfaceID of @buffer, or VA_INVALID_ID
+    if @buffer cannot be imported.</doc>
+          <type name="guint" c:type="VASurfaceID"/>
+        </return-value>
+        <parameters>
+          <instance-parameter name="self" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.c">a #GstVaDisplay</doc>
+            <type name="VaDisplay" c:type="GstVaDisplay*"/>
+          </instance-parameter>
+          <parameter name="buffer" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.c">a #GstBuffer</doc>
+            <type name="Gst.Buffer" c:type="GstBuffer*"/>
+          </parameter>
+          <parameter name="drm_info" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.c">a #GstVideoInfoDmaDrm describing @buffer</doc>
+            <type name="GstVideo.VideoInfoDmaDrm" c:type="const GstVideoInfoDmaDrm*"/>
+          </parameter>
+          <parameter name="usage_hint" transfer-ownership="none">
+            <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvadisplay.c">VA usage hint.</doc>
+            <type name="guint" c:type="guint"/>
+          </parameter>
         </parameters>
       </method>
       <method name="initialize" c:identifier="gst_va_display_initialize" version="1.20">
@@ -877,39 +952,10 @@ configuration, out of the typical video aligment.</doc>
         </parameter>
       </parameters>
     </function>
-    <function name="va_buffer_create_aux_surface" c:identifier="gst_va_buffer_create_aux_surface" version="1.22">
-      <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.c">Creates a new VASurfaceID with @buffer's allocator and attached it
-to it.
-
-*This method is used only by plugin's internal VA decoder.*</doc>
-      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.h"/>
-      <return-value transfer-ownership="none">
-        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.c">%TRUE if the new VASurfaceID is attached to @buffer
-    correctly; %FALSE, otherwise.</doc>
-        <type name="gboolean" c:type="gboolean"/>
-      </return-value>
-      <parameters>
-        <parameter name="buffer" transfer-ownership="none">
-          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.c">a #GstBuffer</doc>
-          <type name="Gst.Buffer" c:type="GstBuffer*"/>
-        </parameter>
-      </parameters>
-    </function>
-    <function name="va_buffer_get_aux_surface" c:identifier="gst_va_buffer_get_aux_surface" version="1.22" introspectable="0">
-      <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.h"/>
-      <return-value>
-        <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.c">the VASurfaceID attached to
-    @buffer.</doc>
-        <type name="guint" c:type="VASurfaceID"/>
-      </return-value>
-      <parameters>
-        <parameter name="buffer" transfer-ownership="none">
-          <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.c">a #GstBuffer</doc>
-          <type name="Gst.Buffer" c:type="GstBuffer*"/>
-        </parameter>
-      </parameters>
-    </function>
-    <function name="va_buffer_get_surface" c:identifier="gst_va_buffer_get_surface" version="1.22" introspectable="0">
+    <function name="va_buffer_get_surface" c:identifier="gst_va_buffer_get_surface" version="1.22" introspectable="0" deprecated="1" deprecated-version="1.30">
+      <doc-deprecated xml:space="preserve">Use gst_va_display_get_buffer_surface() to check whether
+@buffer has a VASurfaceID in a given #GstVaDisplay. This function only works
+with memories allocated by a VA allocator.</doc-deprecated>
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.h"/>
       <return-value>
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.c">the VASurfaceID in @buffer.</doc>
@@ -922,7 +968,10 @@ to it.
         </parameter>
       </parameters>
     </function>
-    <function name="va_buffer_peek_display" c:identifier="gst_va_buffer_peek_display" version="1.22">
+    <function name="va_buffer_peek_display" c:identifier="gst_va_buffer_peek_display" version="1.22" deprecated="1" deprecated-version="1.30">
+      <doc-deprecated xml:space="preserve">Use gst_va_display_get_buffer_surface() to check
+whether @buffer has a VASurfaceID in a given display. This function
+only works with memories allocated by a VA allocator.</doc-deprecated>
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.h"/>
       <return-value transfer-ownership="none">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.c">the display which this
@@ -975,9 +1024,10 @@ to it.
         </parameter>
       </parameters>
     </function>
-    <function name="va_dmabuf_memories_setup" c:identifier="gst_va_dmabuf_memories_setup" version="1.22">
+    <function name="va_dmabuf_memories_setup" c:identifier="gst_va_dmabuf_memories_setup" version="1.22" deprecated="1" deprecated-version="1.30">
       <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.c">It imports the array of @mem, representing a single frame, into a
 VASurfaceID and it's attached into every @mem.</doc>
+      <doc-deprecated xml:space="preserve">Use gst_va_display_import_buffer() instead.</doc-deprecated>
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.h"/>
       <return-value transfer-ownership="none">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.c">%TRUE if frame is imported correctly into a VASurfaceID;
@@ -1137,7 +1187,10 @@ valid #GstVaDisplay in the @context</doc>
         </parameter>
       </parameters>
     </function>
-    <function name="va_memory_get_surface" c:identifier="gst_va_memory_get_surface" version="1.22" introspectable="0">
+    <function name="va_memory_get_surface" c:identifier="gst_va_memory_get_surface" version="1.22" introspectable="0" deprecated="1" deprecated-version="1.30">
+      <doc-deprecated xml:space="preserve">Use gst_va_display_get_memory_surface() instead to check
+whether @mem has a VASurfaceID in a given #GstVaDisplay. This function only
+works with memories allocated by a VA allocator.</doc-deprecated>
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.h"/>
       <return-value>
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.c">the VASurfaceID in @mem.</doc>
@@ -1150,7 +1203,10 @@ valid #GstVaDisplay in the @context</doc>
         </parameter>
       </parameters>
     </function>
-    <function name="va_memory_peek_display" c:identifier="gst_va_memory_peek_display" version="1.22">
+    <function name="va_memory_peek_display" c:identifier="gst_va_memory_peek_display" version="1.22" deprecated="1" deprecated-version="1.30">
+      <doc-deprecated xml:space="preserve">Use gst_va_display_get_memory_surface() to check
+whether @mem has a VASurfaceID in a given display. This function only
+works with memories allocated by a VA allocator.</doc-deprecated>
       <source-position filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.h"/>
       <return-value transfer-ownership="none">
         <doc xml:space="preserve" filename="../subprojects/gst-plugins-bad/gst-libs/gst/va/gstvaallocator.c">the display which

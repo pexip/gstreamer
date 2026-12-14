@@ -25,14 +25,25 @@ endif
 
 downloader = find_program('download-binary.py')
 message(f'Downloading and extracting MoltenVK binaries for @host_system@...')
-ret = run_command(downloader, meson.project_version(), host_system, sha256, check: true)
+# console: true (meson >= 1.11) streams the downloader output to the terminal
+# so the user sees download progress live during meson configure. On older
+# meson the output is still captured into meson-log.txt after the run.
+if meson.version().version_compare('>=1.11')
+  run_command(downloader, meson.project_version(), host_system, sha256,
+    check: true, console: true)
+else
+  run_command(downloader, meson.project_version(), host_system, sha256,
+    check: true)
+endif
 
 cc = meson.get_compiler('c')
+abs_libdir = meson.current_source_dir() / libdir
 vulkan_dep = declare_dependency(
   include_directories: include_directories(sdk_dir / 'include'),
   dependencies: [
-    cc.find_library('MoltenVK', dirs: meson.current_source_dir() / libdir),
-  ]
+    cc.find_library('MoltenVK', dirs: abs_libdir),
+  ],
+  variables: {'libdir': abs_libdir},
 )
 if subsystem == 'macos'
   install_data(libdir / 'libMoltenVK.dylib', install_dir: get_option('libdir'), install_tag: 'runtime')

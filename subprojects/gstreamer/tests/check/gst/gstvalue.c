@@ -239,11 +239,12 @@ GST_START_TEST (test_deserialize_gstfraction)
     fail_unless (gst_value_deserialize (&value, strings[i]),
         "could not deserialize %s (%d)", strings[i], i);
     fail_unless (gst_value_get_fraction_numerator (&value) == result_numers[i],
-        "resulting numerator value is %d, not %d"
+        "resulting numerator value is %d, not %" G_GINT64_FORMAT
         ", for string %s (%d)", gst_value_get_fraction_numerator (&value),
         result_numers[i], strings[i], i);
     fail_unless (gst_value_get_fraction_denominator (&value) ==
-        result_denoms[i], "resulting denominator value is %d, not %d"
+        result_denoms[i],
+        "resulting denominator value is %d, not %" G_GINT64_FORMAT
         ", for string %s (%d)", gst_value_get_fraction_denominator (&value),
         result_denoms[i], strings[i], i);
   }
@@ -326,6 +327,55 @@ GST_START_TEST (test_deserialize_gint_failures)
   for (i = 0; i < G_N_ELEMENTS (strings); ++i) {
     fail_if (gst_value_deserialize (&value, strings[i]),
         "deserialized %s (%d), while it should have failed", strings[i], i);
+  }
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_deserialize_unterminated_string_failures)
+{
+  GValue value = G_VALUE_INIT;
+  const char *strings[] = {
+    "\"unterminated",           /* quoted string without closing quote */
+    "\"unterminated\\",         /* trailing escape eats the terminator */
+    "{ \"unterminated }",       /* unterminated string as a list element */
+  };
+  int i;
+
+  /* On failure the destination keeps the type it was initialized to and
+   * holds no value, so a storage-allocating type must have released what
+   * its init allocated. */
+  g_value_init (&value, GST_TYPE_LIST);
+
+  for (i = 0; i < G_N_ELEMENTS (strings); ++i) {
+    fail_if (gst_value_deserialize (&value, strings[i]),
+        "deserialized %s (%d), while it should have failed", strings[i], i);
+    fail_unless_equals_int (G_VALUE_TYPE (&value), GST_TYPE_LIST);
+    fail_unless (G_VALUE_HOLDS (&value, GST_TYPE_LIST));
+    fail_unless_equals_int (gst_value_list_get_size (&value), 0);
+  }
+
+  g_value_unset (&value);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_deserialize_list_element_failures)
+{
+  const char *strings[] = {
+    "f/x,f={(list)",            /* element cast to a list at end of input */
+    "f/x,f={ (string) \"unterminated }",        /* unterminated string element */
+    "f/x,f={ (int) 1, \"unterminated }",        /* bad element after a good one */
+  };
+  int i;
+
+  /* Structure fields are parsed into a not-yet-initialized GValue: on
+   * failure it must be left unset again, with no element storage leaked
+   * by the failed element parse. */
+  for (i = 0; i < G_N_ELEMENTS (strings); ++i) {
+    GstStructure *s = gst_structure_from_string (strings[i], NULL);
+    fail_if (s != NULL, "parsed %s (%d), while it should have failed",
+        strings[i], i);
   }
 }
 
@@ -3866,19 +3916,16 @@ GST_START_TEST (test_deserialize_int_range)
   str =
       g_strdup_printf ("foo/bar, range=[ 1, %" G_GINT64_FORMAT " ];",
       (gint64) G_MAXINT + 1);
-  s = NULL;
-  ASSERT_CRITICAL (s = gst_structure_from_string (str, &end));
+  s = gst_structure_from_string (str, &end);
+  fail_unless (s == NULL);
   g_free (str);
-  if (s)
-    gst_structure_free (s);
   str =
       g_strdup_printf ("foo/bar, range=[ %" G_GINT64_FORMAT ", %"
       G_GINT64_FORMAT " ];", (gint64) G_MAXINT, (gint64) G_MAXINT + 1);
-  ASSERT_CRITICAL (s = gst_structure_from_string (str, NULL));
+  s = gst_structure_from_string (str, NULL);
+  fail_unless (s == NULL);
   end = NULL;
   g_free (str);
-  if (s)
-    gst_structure_free (s);
 
   /* check a valid int64_range deserialization. Those ranges need to
    * be explicit about their storage type. */
@@ -3900,23 +3947,18 @@ GST_START_TEST (test_deserialize_int_range)
   str =
       g_strdup_printf ("foo/bar, range=(gint64)[ 1, %" G_GUINT64_FORMAT " ];",
       (guint64) G_MAXINT64 + 1);
-  s = NULL;
-  ASSERT_CRITICAL (s = gst_structure_from_string (str, &end));
-  if (s) {
-    fail_unless (*end == '\0');
-    gst_structure_free (s);
-    end = NULL;
-  }
+  s = gst_structure_from_string (str, &end);
+  fail_unless (s == NULL);
+  end = NULL;
   g_free (str);
 
   /* check invalid int64_range deserialization into a int64_range */
   str =
       g_strdup_printf ("foo/bar, range=(gint64)[ %" G_GINT64_FORMAT ", %"
       G_GUINT64_FORMAT " ];", (gint64) G_MAXINT, (guint64) G_MAXINT64 + 1);
-  ASSERT_CRITICAL (s = gst_structure_from_string (str, NULL));
+  s = gst_structure_from_string (str, NULL);
+  fail_unless (s == NULL);
   g_free (str);
-  if (s)
-    gst_structure_free (s);
 
   /* check invalid int64_range deserialization into a int_range */
   str =
@@ -3994,9 +4036,8 @@ GST_START_TEST (test_stepped_int_range_parsing)
   /* check we cannot parse bad ranges */
   for (n = 0; n < G_N_ELEMENTS (bad_ranges); ++n) {
     str = g_strdup_printf ("foo/bar, range=%s", bad_ranges[n]);
-    ASSERT_CRITICAL (s = gst_structure_from_string (str, &end));
-    if (s)
-      gst_structure_free (s);
+    s = gst_structure_from_string (str, &end);
+    fail_unless (s == NULL);
     g_free (str);
   }
 }
@@ -4706,6 +4747,33 @@ GST_START_TEST (test_compare_list_with_fraction_range)
 
 GST_END_TEST;
 
+/* A (caps) or (structure) cast inside a list hands the rest of the element to
+ * the caps/structure parser, which must reject an invalid structure name as a
+ * deserialize error instead of tripping a precondition. */
+GST_START_TEST (test_deserialize_invalid_structure_name)
+{
+  static const gchar *const invalid[] = {
+    "{(caps)/*e}",              /* oss-fuzz 4579240960655360 */
+    "{(structure) 62++LT2++LT&\x9a" "E}",       /* oss-fuzz 5250994917933056 */
+    "{(caps)0/T}",              /* name starts with a digit */
+    "{(structure)\"\"}",        /* quoted empty name */
+  };
+  gint i;
+
+  for (i = 0; i < G_N_ELEMENTS (invalid); i++) {
+    GValue value = G_VALUE_INIT;
+    gchar *str = g_strdup (invalid[i]);
+
+    g_value_init (&value, GST_TYPE_LIST);
+    fail_if (gst_value_deserialize (&value, str),
+        "deserialized %s, while it should have failed", invalid[i]);
+    g_value_unset (&value);
+    g_free (str);
+  }
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_deserialize_caps_in_set_in_caps)
 {
   GstCaps *caps = gst_caps_from_string ("video/x-raw,"
@@ -4986,6 +5054,31 @@ GST_START_TEST (test_deserialize_serialize_nested_structures)
     gst_structure_free (structure2);
     g_free (structure_str);
   }
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_deserialize_deeply_nested_brackets)
+{
+  /* Trying both a structure and a caps parse for every nested untyped
+   * bracketed value made parsing of a failing value exponential in the
+   * nesting depth: with 28 nested brackets this takes several minutes
+   * without the skip in _priv_gst_value_parse_range_struct_caps (). */
+  GValue value = G_VALUE_INIT;
+  GString *str = g_string_new ("{");
+  guint i;
+
+  for (i = 0; i < 28; i++)
+    g_string_append (str, "[s, f=");
+  g_string_append (str, "$");
+  for (i = 0; i < 28; i++)
+    g_string_append (str, "]");
+  g_string_append (str, "}");
+
+  g_value_init (&value, GST_TYPE_LIST);
+  fail_if (gst_value_deserialize (&value, str->str));
+  g_value_unset (&value);
+  g_string_free (str, TRUE);
 }
 
 GST_END_TEST;
@@ -5593,6 +5686,8 @@ gst_value_suite (void)
   tcase_add_test (tc_chain, test_serialize_buffer);
   tcase_add_test (tc_chain, test_deserialize_gint);
   tcase_add_test (tc_chain, test_deserialize_gint_failures);
+  tcase_add_test (tc_chain, test_deserialize_unterminated_string_failures);
+  tcase_add_test (tc_chain, test_deserialize_list_element_failures);
   tcase_add_test (tc_chain, test_deserialize_guint);
   tcase_add_test (tc_chain, test_deserialize_guint_failures);
   tcase_add_test (tc_chain, test_deserialize_gint64);
@@ -5606,6 +5701,7 @@ gst_value_suite (void)
   tcase_add_test (tc_chain, test_deserialize_set);
   tcase_add_test (tc_chain, test_deserialize_mixed_type_list_failures);
   tcase_add_test (tc_chain, test_deserialize_caps_mixed_type_list);
+  tcase_add_test (tc_chain, test_deserialize_invalid_structure_name);
   tcase_add_test (tc_chain, test_deserialize_homogeneous_list_ok);
   tcase_add_test (tc_chain, test_compare_list_with_fraction_range);
   tcase_add_test (tc_chain, test_deserialize_caps_in_set_in_caps);
@@ -5656,6 +5752,7 @@ gst_value_suite (void)
   tcase_add_test (tc_chain, test_transform_list_to_string);
   tcase_add_test (tc_chain, test_deserialize_with_pspec);
   tcase_add_test (tc_chain, test_deserialize_serialize_nested_structures);
+  tcase_add_test (tc_chain, test_deserialize_deeply_nested_brackets);
   tcase_add_test (tc_chain, test_serialize_deserialize_segment);
   tcase_add_test (tc_chain, test_serialize_deserialize_caps_features);
   tcase_add_test (tc_chain, test_serialize_deserialize_tag_list);

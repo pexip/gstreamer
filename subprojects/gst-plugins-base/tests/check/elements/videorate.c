@@ -208,6 +208,7 @@ GST_START_TEST (test_more)
   GList *l;
   GstCaps *caps;
   GRand *rand;
+  guint i;
 
   videorate = setup_videorate ();
   fail_unless (gst_element_set_state (videorate,
@@ -306,6 +307,16 @@ GST_START_TEST (test_more)
   fail_unless_equals_uint64 (GST_BUFFER_OFFSET (l->data), 3);
   fail_unless_equals_uint64 (GST_BUFFER_OFFSET_END (l->data), 4);
 
+  /* third frame from 4/25 to 6/25 */
+  for (i = 4; i <= 6; i++) {
+    l = g_list_next (l);
+    fail_unless_equals_uint64 (GST_BUFFER_TIMESTAMP (l->data),
+        GST_SECOND * i / 25);
+    fail_unless_equals_int (buffer_get_byte (l->data, 0), 3);
+    fail_unless_equals_uint64 (GST_BUFFER_OFFSET (l->data), i);
+    fail_unless_equals_uint64 (GST_BUFFER_OFFSET_END (l->data), i + 1);
+  }
+
   fail_unless_equals_int (g_list_length (buffers), 7);
   /* one held by us, three held by each output frame taken from the second */
   ASSERT_BUFFER_REFCOUNT (second, "second", 1);
@@ -313,15 +324,233 @@ GST_START_TEST (test_more)
   /* now send EOS */
   fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
 
-  /* submitting eos flush out one more frame for the next tick */
-  assert_videorate_stats (videorate, "eos", 3, 8, 0, 4);
-  fail_unless_equals_int (g_list_length (buffers), 8);
+  /* 6/25 was already output, nothing left to push */
+  assert_videorate_stats (videorate, "eos", 3, 7, 0, 4);
+  fail_unless_equals_int (g_list_length (buffers), 7);
 
   /* cleanup */
   g_rand_free (rand);
   gst_buffer_unref (first);
   gst_buffer_unref (second);
   gst_buffer_unref (third);
+  cleanup_videorate (videorate);
+}
+
+GST_END_TEST;
+
+/* EOS without segment stop fills up to the end of the last buffer */
+GST_START_TEST (test_eos_fill_last_buffer_duration)
+{
+  GstElement *videorate;
+  GstBuffer *buf;
+  GstCaps *caps;
+  GList *l;
+  guint i;
+
+  videorate = setup_videorate ();
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS,
+      "could not set to playing");
+
+  caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+
+  /* frames at 0, 40 and 80ms, the last one lasting 120ms */
+  for (i = 0; i < 3; i++) {
+    buf = gst_buffer_new_and_alloc (4);
+    gst_buffer_memset (buf, 0, i, 4);
+    GST_BUFFER_PTS (buf) = i * 40 * GST_MSECOND;
+    GST_BUFFER_DURATION (buf) = i < 2 ? 40 * GST_MSECOND : 120 * GST_MSECOND;
+    fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+  }
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+
+  /* the last frame fills 80, 120 and 160ms */
+  fail_unless_equals_int (g_list_length (buffers), 5);
+  for (l = buffers, i = 0; l; l = l->next, i++) {
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (l->data), i * 40 * GST_MSECOND);
+    fail_unless_equals_int (buffer_get_byte (l->data, 0), MIN (i, 2));
+    fail_unless_equals_int (GST_BUFFER_FLAG_IS_SET (l->data,
+            GST_BUFFER_FLAG_GAP), i > 2);
+  }
+  assert_videorate_stats (videorate, "eos", 3, 5, 0, 2);
+
+  cleanup_videorate (videorate);
+}
+
+GST_END_TEST;
+
+/* single frame that could fill 1s with a 120ms duplication limit */
+GST_START_TEST (test_max_closing_segment_duplication_duration)
+{
+  GstElement *videorate;
+  GstBuffer *buf;
+  GstCaps *caps;
+  GstSegment segment;
+  GList *l;
+  guint i;
+
+  /* EOS fills 0, 40 and 80ms */
+  videorate = setup_videorate ();
+  g_object_set (videorate, "max-closing-segment-duplication-duration",
+      120 * GST_MSECOND, NULL);
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS,
+      "could not set to playing");
+
+  caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.stop = GST_SECOND;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+
+  buf = gst_buffer_new_and_alloc (4);
+  GST_BUFFER_PTS (buf) = 0;
+  fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+
+  fail_unless_equals_int (g_list_length (buffers), 3);
+  for (l = buffers, i = 0; l; l = l->next, i++) {
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (l->data), i * 40 * GST_MSECOND);
+    fail_unless_equals_int (GST_BUFFER_FLAG_IS_SET (l->data,
+            GST_BUFFER_FLAG_GAP), i > 0);
+  }
+  assert_videorate_stats (videorate, "eos", 1, 3, 0, 2);
+
+  cleanup_videorate (videorate);
+
+  /* new segment fills 0, 40 and 80ms */
+  videorate = setup_videorate ();
+  g_object_set (videorate, "max-closing-segment-duplication-duration",
+      120 * GST_MSECOND, NULL);
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS,
+      "could not set to playing");
+
+  caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.stop = GST_SECOND;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+
+  buf = gst_buffer_new_and_alloc (4);
+  GST_BUFFER_PTS (buf) = 0;
+  fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+
+  segment.start = 2 * GST_SECOND;
+  segment.stop = 3 * GST_SECOND;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+
+  fail_unless_equals_int (g_list_length (buffers), 3);
+  for (l = buffers, i = 0; l; l = l->next, i++) {
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (l->data), i * 40 * GST_MSECOND);
+    fail_unless_equals_int (GST_BUFFER_FLAG_IS_SET (l->data,
+            GST_BUFFER_FLAG_GAP), i > 0);
+  }
+  assert_videorate_stats (videorate, "segment", 1, 3, 0, 2);
+
+  cleanup_videorate (videorate);
+
+  /* reverse EOS fills 960, 920 and 880ms */
+  videorate = setup_videorate ();
+  g_object_set (videorate, "max-closing-segment-duplication-duration",
+      120 * GST_MSECOND, NULL);
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS,
+      "could not set to playing");
+
+  caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.rate = -1.0;
+  segment.stop = GST_SECOND;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+
+  buf = gst_buffer_new_and_alloc (4);
+  GST_BUFFER_PTS (buf) = 960 * GST_MSECOND;
+  GST_BUFFER_DURATION (buf) = 40 * GST_MSECOND;
+  fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+
+  fail_unless_equals_int (g_list_length (buffers), 3);
+  for (l = buffers, i = 0; l; l = l->next, i++) {
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (l->data),
+        (24 - i) * 40 * GST_MSECOND);
+    fail_unless_equals_int (GST_BUFFER_FLAG_IS_SET (l->data,
+            GST_BUFFER_FLAG_GAP), i > 0);
+  }
+  assert_videorate_stats (videorate, "reverse eos", 1, 3, 0, 2);
+
+  cleanup_videorate (videorate);
+
+  /* reverse EOS with 10fps input and 25fps output fills 960, 920 and 880ms */
+  videorate = setup_videorate_full (&srctemplate, &downstreamsinktemplate);
+  g_object_set (videorate, "max-closing-segment-duplication-duration",
+      120 * GST_MSECOND, NULL);
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS,
+      "could not set to playing");
+
+  caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  gst_caps_set_simple (caps, "framerate", GST_TYPE_FRACTION, 10, 1, NULL);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.rate = -1.0;
+  segment.stop = GST_SECOND;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+
+  buf = gst_buffer_new_and_alloc (4);
+  GST_BUFFER_PTS (buf) = 900 * GST_MSECOND;
+  GST_BUFFER_DURATION (buf) = 100 * GST_MSECOND;
+  fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+
+  fail_unless_equals_int (g_list_length (buffers), 3);
+  for (l = buffers, i = 0; l; l = l->next, i++) {
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (l->data),
+        (24 - i) * 40 * GST_MSECOND);
+    fail_unless_equals_int (GST_BUFFER_FLAG_IS_SET (l->data,
+            GST_BUFFER_FLAG_GAP), i > 0);
+  }
+  assert_videorate_stats (videorate, "reverse long eos", 1, 3, 0, 2);
+
+  cleanup_videorate (videorate);
+
+  /* EOS without segment stop fills 0, 40 and 80ms of a 1s frame */
+  videorate = setup_videorate ();
+  g_object_set (videorate, "max-closing-segment-duplication-duration",
+      120 * GST_MSECOND, NULL);
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS,
+      "could not set to playing");
+
+  caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+
+  buf = gst_buffer_new_and_alloc (4);
+  GST_BUFFER_PTS (buf) = 0;
+  GST_BUFFER_DURATION (buf) = GST_SECOND;
+  fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+
+  fail_unless_equals_int (g_list_length (buffers), 3);
+  for (l = buffers, i = 0; l; l = l->next, i++) {
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (l->data), i * 40 * GST_MSECOND);
+    fail_unless_equals_int (GST_BUFFER_FLAG_IS_SET (l->data,
+            GST_BUFFER_FLAG_GAP), i > 0);
+  }
+  assert_videorate_stats (videorate, "open eos", 1, 3, 0, 2);
+
   cleanup_videorate (videorate);
 }
 
@@ -415,6 +644,8 @@ GST_START_TEST (test_max_duplication_time)
   GstElement *videorate;
   GstBuffer *first, *second, *third, *fourth, *fifth, *outbuffer;
   GstCaps *caps;
+  GList *l;
+  guint i;
 
   videorate = setup_videorate ();
   g_object_set (videorate, "max-duplication-time", 2 * GST_SECOND, NULL);
@@ -514,30 +745,37 @@ GST_START_TEST (test_max_duplication_time)
   /* pushing gives away my reference ... */
   fail_unless (gst_pad_push (mysrcpad, fifth) == GST_FLOW_OK);
   /* ... and a copy is now stuck inside videorate */
-  ASSERT_BUFFER_REFCOUNT (third, "fifth", 1);
-
-  /* submitting a frame with 6 seconds triggers output of 23 more frames */
-  fail_unless_equals_int (g_list_length (buffers), 76);
-  ASSERT_BUFFER_REFCOUNT (first, "first", 1);
-  ASSERT_BUFFER_REFCOUNT (second, "second", 1);
-  ASSERT_BUFFER_REFCOUNT (third, "third", 1);
-  ASSERT_BUFFER_REFCOUNT (fourth, "fourth", 1);
   ASSERT_BUFFER_REFCOUNT (fifth, "fifth", 1);
-  /* five frames submitted; two of them output as is, 76 */
-  assert_videorate_stats (videorate, "fifth", 5, 76, 0, 71);
 
-  /* push EOS to drain */
-  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
-
-  /* we should now have gotten one output for the last frame */
+  /* submitting a frame with 6 seconds triggers output of 25 more frames
+   * between 5s and 6s */
+  l = g_list_nth (buffers, 52);
+  for (i = 1; i <= 25; i++) {
+    fail_unless (l != NULL);
+    fail_unless_equals_uint64 (GST_BUFFER_TIMESTAMP (l->data),
+        5 * GST_SECOND + i * GST_SECOND / 25);
+    l = g_list_next (l);
+  }
+  fail_unless (l == NULL);
   fail_unless_equals_int (g_list_length (buffers), 77);
   ASSERT_BUFFER_REFCOUNT (first, "first", 1);
   ASSERT_BUFFER_REFCOUNT (second, "second", 1);
   ASSERT_BUFFER_REFCOUNT (third, "third", 1);
   ASSERT_BUFFER_REFCOUNT (fourth, "fourth", 1);
   ASSERT_BUFFER_REFCOUNT (fifth, "fifth", 1);
-  /* five frames submitted; two of them output as is, 77 */
-  assert_videorate_stats (videorate, "fifth", 5, 77, 0, 71);
+  assert_videorate_stats (videorate, "fifth", 5, 77, 0, 72);
+
+  /* push EOS */
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+
+  /* 6s was already output, nothing left to push */
+  fail_unless_equals_int (g_list_length (buffers), 77);
+  ASSERT_BUFFER_REFCOUNT (first, "first", 1);
+  ASSERT_BUFFER_REFCOUNT (second, "second", 1);
+  ASSERT_BUFFER_REFCOUNT (third, "third", 1);
+  ASSERT_BUFFER_REFCOUNT (fourth, "fourth", 1);
+  ASSERT_BUFFER_REFCOUNT (fifth, "fifth", 1);
+  assert_videorate_stats (videorate, "fifth", 5, 77, 0, 72);
 
   /* cleanup */
   gst_buffer_unref (first);
@@ -545,6 +783,72 @@ GST_START_TEST (test_max_duplication_time)
   gst_buffer_unref (third);
   gst_buffer_unref (fourth);
   gst_buffer_unref (fifth);
+  cleanup_videorate (videorate);
+}
+
+GST_END_TEST;
+
+/* reverse frames at 10.2s, 10s, 200ms and 0, max-duplication-time=2sec */
+GST_START_TEST (test_max_duplication_time_reverse)
+{
+  const GstClockTime frame_duration = 40 * GST_MSECOND;
+  const GstClockTime timestamps[] = {
+    10 * GST_SECOND + 5 * frame_duration, 10 * GST_SECOND,
+    5 * frame_duration, 0,
+  };
+  GstElement *videorate;
+  GstBuffer *buf;
+  GstCaps *caps;
+  GstSegment segment;
+  GList *l;
+  guint i;
+
+  videorate = setup_videorate ();
+  g_object_set (videorate, "max-duplication-time", 2 * GST_SECOND, NULL);
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS,
+      "could not set to playing");
+
+  caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.rate = -1.0;
+  segment.start = 0;
+  segment.stop = 10 * GST_SECOND + 6 * frame_duration;
+  segment.position = segment.stop;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+
+  for (i = 0; i < G_N_ELEMENTS (timestamps); i++) {
+    buf = gst_buffer_new_and_alloc (4);
+    gst_buffer_memset (buf, 0, i, 4);
+    GST_BUFFER_PTS (buf) = timestamps[i];
+    GST_BUFFER_DURATION (buf) = frame_duration;
+    fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+  }
+
+  fail_unless_equals_int (g_list_length (buffers), 12);
+
+  /* 10.2s -> 10s is filled with duplicates */
+  for (l = buffers, i = 0; i < 6; l = l->next, i++) {
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (l->data),
+        10 * GST_SECOND + (5 - i) * frame_duration);
+    fail_unless_equals_int (buffer_get_byte (l->data, 0), i / 3);
+    fail_unless_equals_int (GST_BUFFER_FLAG_IS_SET (l->data,
+            GST_BUFFER_FLAG_GAP), i % 3 != 0);
+  }
+
+  /* 10s -> 200ms is not filled, 200ms -> 0 is filled with duplicates */
+  fail_unless (GST_BUFFER_FLAG_IS_SET (l->data, GST_BUFFER_FLAG_DISCONT));
+  for (i = 0; i < 6; l = l->next, i++) {
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (l->data),
+        (5 - i) * frame_duration);
+    fail_unless_equals_int (buffer_get_byte (l->data, 0), 2 + i / 3);
+    fail_unless_equals_int (GST_BUFFER_FLAG_IS_SET (l->data,
+            GST_BUFFER_FLAG_GAP), i % 3 != 0);
+  }
+
   cleanup_videorate (videorate);
 }
 
@@ -1724,7 +2028,7 @@ GST_START_TEST (test_segment_update_start_advance)
   gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
   gst_caps_unref (caps);
 
-  /* Send first closed segment [0, -1] */
+  /* Send first segment [0, -1] */
   gst_segment_init (&segment, GST_FORMAT_TIME);
   segment.start = 0 * GST_SECOND;
   segment.time = 0 * GST_SECOND;
@@ -1774,9 +2078,9 @@ GST_START_TEST (test_segment_update_start_advance)
   ASSERT_BUFFER_REFCOUNT (buf, "third", 1);
   gst_buffer_unref (buf);
   fail_unless_equals_int (g_list_length (buffers), 3);
-  assert_videorate_stats (videorate, "second", 3, 3, 0, 0);
+  assert_videorate_stats (videorate, "third", 3, 3, 0, 0);
 
-  /* should have the first 2 buffers here */
+  /* should have the first 3 buffers here */
   for (l = buffers; l; l = l->next) {
     buf = l->data;
     fail_unless_equals_uint64 (GST_BUFFER_PTS (buf), next_ts);
@@ -1789,13 +2093,15 @@ GST_START_TEST (test_segment_update_start_advance)
   gst_check_drop_buffers ();
   fail_unless_equals_int (g_list_length (buffers), 0);
 
-  /* Send a new segment [30, -1] that does intersect with the first */
+  /* Send a new segment [30, -1] with base 0, running time restarts */
   gst_segment_init (&segment, GST_FORMAT_TIME);
   segment.start = 30 * GST_SECOND;
   segment.time = 30 * GST_SECOND;
   segment.position = 30 * GST_SECOND;
   segment.stop = GST_CLOCK_TIME_NONE;
   fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+  /* third buffer was already output, nothing left to push */
+  fail_unless_equals_int (g_list_length (buffers), 0);
 
   /* fourth buffer */
   buf = gst_buffer_new_and_alloc (4);
@@ -1808,21 +2114,8 @@ GST_START_TEST (test_segment_update_start_advance)
   fail_unless (gst_pad_push (mysrcpad, buf) == GST_FLOW_OK);
   ASSERT_BUFFER_REFCOUNT (buf, "fourth", 1);
   gst_buffer_unref (buf);
-  fail_unless_equals_int (g_list_length (buffers), 1);
-  assert_videorate_stats (videorate, "fourth", 4, 4, 0, 0);
-
-  /* Should have the last buffer of the previous segment here */
-  for (l = buffers; l; l = l->next) {
-    buf = l->data;
-    fail_unless_equals_uint64 (GST_BUFFER_PTS (buf), next_ts);
-    fail_unless_equals_uint64 (GST_BUFFER_DURATION (buf), 40 * GST_MSECOND);
-    fail_unless_equals_int (buffer_get_byte (buf, 0), 3);
-
-    next_ts += GST_SECOND / 25;
-    n += 1;
-  }
-  gst_check_drop_buffers ();
   fail_unless_equals_int (g_list_length (buffers), 0);
+  assert_videorate_stats (videorate, "fourth", 4, 3, 0, 0);
 
   /* fifth buffer */
   buf = gst_buffer_new_and_alloc (4);
@@ -1836,22 +2129,16 @@ GST_START_TEST (test_segment_update_start_advance)
   ASSERT_BUFFER_REFCOUNT (buf, "fifth", 1);
   gst_buffer_unref (buf);
   fail_unless_equals_int (g_list_length (buffers), 3);
-  assert_videorate_stats (videorate, "fifth", 5, 7, 0, 1);
+  assert_videorate_stats (videorate, "fifth", 5, 6, 0, 1);
 
-  /* push EOS to drain out all buffers */
-  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
-  fail_unless_equals_int (g_list_length (buffers), 4);
-
-  assert_videorate_stats (videorate, "fifth", 5, 8, 0, 1);
-
-  /* Should start with the new buffers of the new segment now */
+  /* Output restarts at segment start and buffer 4 fills gap before its PTS */
   next_ts = 30 * GST_SECOND;
   for (l = buffers; l; l = l->next) {
     buf = l->data;
     fail_unless_equals_uint64 (GST_BUFFER_PTS (buf), next_ts);
     fail_unless_equals_uint64 (GST_BUFFER_DURATION (buf), 40 * GST_MSECOND);
 
-    if (n < 7) {
+    if (n < 6) {
       fail_unless_equals_int (buffer_get_byte (buf, 0), 4);
     } else {
       fail_unless_equals_int (buffer_get_byte (buf, 0), 5);
@@ -1860,9 +2147,103 @@ GST_START_TEST (test_segment_update_start_advance)
     next_ts += GST_SECOND / 25;
     n += 1;
   }
-  fail_unless_equals_int (n, 9);
+  fail_unless_equals_int (n, 7);
   gst_check_drop_buffers ();
   fail_unless_equals_int (g_list_length (buffers), 0);
+
+  /* Send a new segment [60, -1] with base 80ms, running time continues */
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.start = 60 * GST_SECOND;
+  segment.time = 60 * GST_SECOND;
+  segment.position = 60 * GST_SECOND;
+  segment.base = 80 * GST_MSECOND;
+  segment.stop = GST_CLOCK_TIME_NONE;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+  fail_unless_equals_int (g_list_length (buffers), 0);
+
+  /* buffers 6 and 7 */
+  for (n = 6; n <= 7; n++) {
+    buf = gst_buffer_new_and_alloc (4);
+    GST_BUFFER_TIMESTAMP (buf) = 60 * GST_SECOND + (n - 5) * 40 * GST_MSECOND;
+    gst_buffer_memset (buf, 0, n, 4);
+    fail_unless (gst_pad_push (mysrcpad, buf) == GST_FLOW_OK);
+  }
+  fail_unless_equals_int (g_list_length (buffers), 2);
+  assert_videorate_stats (videorate, "seventh", 7, 8, 0, 1);
+
+  next_ts = 60 * GST_SECOND + 40 * GST_MSECOND;
+  for (l = buffers, n = 6; l; l = l->next, n++) {
+    buf = l->data;
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (buf), next_ts);
+    fail_unless_equals_int (buffer_get_byte (buf, 0), n);
+
+    next_ts += GST_SECOND / 25;
+  }
+  gst_check_drop_buffers ();
+
+  /* Send a new segment [10, -1] with base 160ms, running time continues */
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.start = 10 * GST_SECOND;
+  segment.time = 10 * GST_SECOND;
+  segment.position = 10 * GST_SECOND;
+  segment.base = 160 * GST_MSECOND;
+  segment.stop = GST_CLOCK_TIME_NONE;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+  fail_unless_equals_int (g_list_length (buffers), 0);
+
+  /* buffers 8 and 9 */
+  for (n = 8; n <= 9; n++) {
+    buf = gst_buffer_new_and_alloc (4);
+    GST_BUFFER_TIMESTAMP (buf) = 10 * GST_SECOND + (n - 7) * 40 * GST_MSECOND;
+    gst_buffer_memset (buf, 0, n, 4);
+    fail_unless (gst_pad_push (mysrcpad, buf) == GST_FLOW_OK);
+  }
+  fail_unless_equals_int (g_list_length (buffers), 2);
+  assert_videorate_stats (videorate, "ninth", 9, 10, 0, 1);
+
+  next_ts = 10 * GST_SECOND + 40 * GST_MSECOND;
+  for (l = buffers, n = 8; l; l = l->next, n++) {
+    buf = l->data;
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (buf), next_ts);
+    fail_unless_equals_int (buffer_get_byte (buf, 0), n);
+
+    next_ts += GST_SECOND / 25;
+  }
+  gst_check_drop_buffers ();
+
+  /* Send a new segment [5, -1] with base 0, running time goes back */
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.start = 5 * GST_SECOND;
+  segment.time = 5 * GST_SECOND;
+  segment.position = 5 * GST_SECOND;
+  segment.stop = GST_CLOCK_TIME_NONE;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+  fail_unless_equals_int (g_list_length (buffers), 0);
+
+  /* buffers 10 and 11 */
+  for (n = 10; n <= 11; n++) {
+    buf = gst_buffer_new_and_alloc (4);
+    GST_BUFFER_TIMESTAMP (buf) = 5 * GST_SECOND + (n - 9) * 40 * GST_MSECOND;
+    gst_buffer_memset (buf, 0, n, 4);
+    fail_unless (gst_pad_push (mysrcpad, buf) == GST_FLOW_OK);
+  }
+  fail_unless_equals_int (g_list_length (buffers), 3);
+  assert_videorate_stats (videorate, "eleventh", 11, 13, 0, 2);
+
+  /* buffer 11 was already output, nothing left to push */
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+  fail_unless_equals_int (g_list_length (buffers), 3);
+
+  /* Output restarts at segment start and buffer 10 fills gap before its PTS */
+  next_ts = 5 * GST_SECOND;
+  for (l = buffers, n = 0; l; l = l->next, n++) {
+    buf = l->data;
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (buf), next_ts);
+    fail_unless_equals_int (buffer_get_byte (buf, 0), n < 2 ? 10 : 11);
+
+    next_ts += GST_SECOND / 25;
+  }
+  gst_check_drop_buffers ();
 
   /* cleanup */
   cleanup_videorate (videorate);
@@ -2016,11 +2397,11 @@ GST_START_TEST (test_segment_update_same)
   gst_buffer_unref (buf);
   fail_unless_equals_int (g_list_length (buffers), 1);
 
-  /* push EOS to drain out all buffers */
+  /* fifth buffer was already output, nothing left to push */
   fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
-  fail_unless_equals_int (g_list_length (buffers), 2);
+  fail_unless_equals_int (g_list_length (buffers), 1);
 
-  assert_videorate_stats (videorate, "fourth", 5, 129, 0, 123);
+  assert_videorate_stats (videorate, "fourth", 5, 128, 0, 123);
 
   for (l = buffers; l; l = l->next) {
     buf = l->data;
@@ -2085,12 +2466,13 @@ GST_START_TEST (test_segment_update_vfr_no_duration)
   fail_unless_equals_uint64 (GST_BUFFER_PTS (buf), 0);
   fail_unless_equals_uint64 (GST_BUFFER_DURATION (buf), 40 * GST_MSECOND);
 
-  /* new segment closes the current one; the held buffer must be pushed
-   * exactly once, with an invalid duration */
+  /* new segment with continuous running time closes the current one and
+   * pushes the held buffer exactly once with an invalid duration */
   gst_segment_init (&segment, GST_FORMAT_TIME);
   segment.start = 10 * GST_SECOND;
   segment.time = 10 * GST_SECOND;
   segment.position = 10 * GST_SECOND;
+  segment.base = 80 * GST_MSECOND;
   fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
   fail_unless_equals_int (g_list_length (buffers), 2);
   buf = g_list_nth_data (buffers, 1);
@@ -2259,6 +2641,244 @@ GST_START_TEST (test_segment_update)
 
 GST_END_TEST;
 
+/* running time goes back while the end of the last buffer maps past the new
+ * segment stop */
+GST_START_TEST (test_segment_update_backwards_rt_past_stop)
+{
+  GstElement *videorate;
+  GstBuffer *buf;
+  GstCaps *caps;
+  GstSegment segment;
+  GList *l;
+  guint n;
+
+  videorate = setup_videorate_full (&srctemplate, &downstreamsinktemplate);
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS,
+      "could not set to playing");
+
+  caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  gst_caps_set_simple (caps, "framerate", GST_TYPE_FRACTION, 10, 1, NULL);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+
+  /* buffers 1 and 2 */
+  for (n = 1; n <= 2; n++) {
+    buf = gst_buffer_new_and_alloc (4);
+    GST_BUFFER_PTS (buf) = (n - 1) * 100 * GST_MSECOND;
+    GST_BUFFER_DURATION (buf) = 100 * GST_MSECOND;
+    gst_buffer_memset (buf, 0, n, 4);
+    fail_unless (gst_pad_push (mysrcpad, buf) == GST_FLOW_OK);
+  }
+  gst_check_drop_buffers ();
+
+  /* Send a new segment [0, 160ms] with base 0, running time goes back */
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.stop = 160 * GST_MSECOND;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+  fail_unless_equals_int (g_list_length (buffers), 0);
+
+  /* buffers 3 and 4 */
+  for (n = 3; n <= 4; n++) {
+    buf = gst_buffer_new_and_alloc (4);
+    GST_BUFFER_PTS (buf) = (n - 3) * 100 * GST_MSECOND;
+    GST_BUFFER_DURATION (buf) = 100 * GST_MSECOND;
+    gst_buffer_memset (buf, 0, n, 4);
+    fail_unless (gst_pad_push (mysrcpad, buf) == GST_FLOW_OK);
+  }
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+
+  /* Output restarts at segment start */
+  fail_unless_equals_int (g_list_length (buffers), 4);
+  for (l = buffers, n = 0; l; l = l->next, n++) {
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (l->data), n * 40 * GST_MSECOND);
+    fail_unless_equals_int (buffer_get_byte (l->data, 0), n < 2 ? 3 : 4);
+  }
+
+  cleanup_videorate (videorate);
+}
+
+GST_END_TEST;
+
+/* segment update in reverse playback with running time going back */
+GST_START_TEST (test_segment_update_reverse_backwards_rt)
+{
+  GstElement *videorate;
+  GstBuffer *buf;
+  GstCaps *caps;
+  GstSegment segment;
+  GList *l;
+  guint n;
+
+  videorate = setup_videorate_full (&srctemplate, &downstreamsinktemplate);
+  /* closing the old segment doesn't fill it down to its start */
+  g_object_set (videorate, "max-closing-segment-duplication-duration",
+      (guint64) 0, NULL);
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS,
+      "could not set to playing");
+
+  caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.rate = -1.0;
+  segment.stop = GST_SECOND;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+
+  /* buffers 1 and 2 */
+  for (n = 1; n <= 2; n++) {
+    buf = gst_buffer_new_and_alloc (4);
+    GST_BUFFER_PTS (buf) = GST_SECOND - n * 40 * GST_MSECOND;
+    GST_BUFFER_DURATION (buf) = 40 * GST_MSECOND;
+    gst_buffer_memset (buf, 0, n, 4);
+    fail_unless (gst_pad_push (mysrcpad, buf) == GST_FLOW_OK);
+  }
+  gst_check_drop_buffers ();
+
+  /* Send a new segment [0, 2] with base 0, running time goes back */
+  segment.stop = 2 * GST_SECOND;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+  fail_unless_equals_int (g_list_length (buffers), 0);
+
+  /* buffers 3 to 5 */
+  for (n = 3; n <= 5; n++) {
+    buf = gst_buffer_new_and_alloc (4);
+    GST_BUFFER_PTS (buf) = 2 * GST_SECOND - (n - 2) * 40 * GST_MSECOND;
+    GST_BUFFER_DURATION (buf) = 40 * GST_MSECOND;
+    gst_buffer_memset (buf, 0, n, 4);
+    fail_unless (gst_pad_push (mysrcpad, buf) == GST_FLOW_OK);
+  }
+
+  /* Output restarts at segment stop */
+  fail_unless_equals_int (g_list_length (buffers), 3);
+  for (l = buffers, n = 3; l; l = l->next, n++) {
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (l->data),
+        2 * GST_SECOND - (n - 2) * 40 * GST_MSECOND);
+    fail_unless_equals_int (buffer_get_byte (l->data, 0), n);
+  }
+
+  cleanup_videorate (videorate);
+}
+
+GST_END_TEST;
+
+/* segment updates switching playback direction with continuous running time */
+GST_START_TEST (test_segment_update_direction_continuous_rt)
+{
+  GstElement *videorate;
+  GstBuffer *buf;
+  GstCaps *caps;
+  GstSegment segment;
+  GList *l;
+  guint n;
+
+  videorate = setup_videorate_full (&srctemplate, &downstreamsinktemplate);
+  /* closing the old segment doesn't fill it down to its start */
+  g_object_set (videorate, "max-closing-segment-duplication-duration",
+      (guint64) 0, NULL);
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS,
+      "could not set to playing");
+
+  caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.rate = -1.0;
+  segment.stop = GST_SECOND;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+
+  /* buffers 1 and 2 */
+  for (n = 1; n <= 2; n++) {
+    buf = gst_buffer_new_and_alloc (4);
+    GST_BUFFER_PTS (buf) = GST_SECOND - n * 40 * GST_MSECOND;
+    GST_BUFFER_DURATION (buf) = 40 * GST_MSECOND;
+    gst_buffer_memset (buf, 0, n, 4);
+    fail_unless (gst_pad_push (mysrcpad, buf) == GST_FLOW_OK);
+  }
+  gst_check_drop_buffers ();
+
+  /* Send a forward segment [0, -1] with base 80ms, running time continues */
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.base = 80 * GST_MSECOND;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+  fail_unless_equals_int (g_list_length (buffers), 0);
+
+  /* buffers 3 to 5 */
+  for (n = 3; n <= 5; n++) {
+    buf = gst_buffer_new_and_alloc (4);
+    GST_BUFFER_PTS (buf) = (n - 3) * 40 * GST_MSECOND;
+    GST_BUFFER_DURATION (buf) = 40 * GST_MSECOND;
+    gst_buffer_memset (buf, 0, n, 4);
+    fail_unless (gst_pad_push (mysrcpad, buf) == GST_FLOW_OK);
+  }
+
+  /* Output continues at segment start with one frame per buffer */
+  fail_unless_equals_int (g_list_length (buffers), 3);
+  for (l = buffers, n = 3; l; l = l->next, n++) {
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (l->data),
+        (n - 3) * 40 * GST_MSECOND);
+    fail_unless_equals_int (buffer_get_byte (l->data, 0), n);
+  }
+  gst_check_drop_buffers ();
+
+  /* Send a reverse segment [0, 2] with base 200ms, running time continues */
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.rate = -1.0;
+  segment.stop = 2 * GST_SECOND;
+  segment.base = 200 * GST_MSECOND;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+  fail_unless_equals_int (g_list_length (buffers), 0);
+
+  /* buffers 6 to 8 */
+  for (n = 6; n <= 8; n++) {
+    buf = gst_buffer_new_and_alloc (4);
+    GST_BUFFER_PTS (buf) = 2 * GST_SECOND - (n - 5) * 40 * GST_MSECOND;
+    GST_BUFFER_DURATION (buf) = 40 * GST_MSECOND;
+    gst_buffer_memset (buf, 0, n, 4);
+    fail_unless (gst_pad_push (mysrcpad, buf) == GST_FLOW_OK);
+  }
+
+  /* Output continues at segment stop with one frame per buffer */
+  fail_unless_equals_int (g_list_length (buffers), 3);
+  for (l = buffers, n = 6; l; l = l->next, n++) {
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (l->data),
+        2 * GST_SECOND - (n - 5) * 40 * GST_MSECOND);
+    fail_unless_equals_int (buffer_get_byte (l->data, 0), n);
+  }
+  gst_check_drop_buffers ();
+
+  /* Send a reverse segment [0, 3] with base 320ms, running time continues */
+  segment.stop = 3 * GST_SECOND;
+  segment.base = 320 * GST_MSECOND;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+  fail_unless_equals_int (g_list_length (buffers), 0);
+
+  /* buffers 9 to 11 */
+  for (n = 9; n <= 11; n++) {
+    buf = gst_buffer_new_and_alloc (4);
+    GST_BUFFER_PTS (buf) = 3 * GST_SECOND - (n - 8) * 40 * GST_MSECOND;
+    GST_BUFFER_DURATION (buf) = 40 * GST_MSECOND;
+    gst_buffer_memset (buf, 0, n, 4);
+    fail_unless (gst_pad_push (mysrcpad, buf) == GST_FLOW_OK);
+  }
+
+  /* Output continues at segment stop with one frame per buffer */
+  fail_unless_equals_int (g_list_length (buffers), 3);
+  for (l = buffers, n = 9; l; l = l->next, n++) {
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (l->data),
+        3 * GST_SECOND - (n - 8) * 40 * GST_MSECOND);
+    fail_unless_equals_int (buffer_get_byte (l->data, 0), n);
+  }
+
+  cleanup_videorate (videorate);
+}
+
+GST_END_TEST;
+
 static GstFlowReturn
 gst_check_drop_only_ref_chain_func (GstPad * pad, GstObject * parent,
     GstBuffer * buffer)
@@ -2313,8 +2933,57 @@ GST_START_TEST (test_drop_only_ref_count)
 
 GST_END_TEST;
 
+/* checks drop-only output of 50fps input with the given new-pref */
+static void
+check_drop_only (gdouble new_pref)
+{
+  GstElement *videorate;
+  GstBuffer *buf;
+  GstCaps *caps;
+  GList *l;
+  gint i;
+
+  videorate = setup_videorate_full (&srctemplate, &downstreamsinktemplate);
+  g_object_set (videorate, "drop-only", TRUE, "new-pref", new_pref, NULL);
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS,
+      "could not set to playing");
+
+  caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  gst_caps_set_simple (caps, "framerate", GST_TYPE_FRACTION, 50, 1, NULL);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+
+  for (i = 0; i < 8; i++) {
+    buf = gst_buffer_new_and_alloc (4);
+    gst_buffer_memset (buf, 0, i, 4);
+    GST_BUFFER_PTS (buf) = i * GST_SECOND / 50;
+    GST_BUFFER_DURATION (buf) = GST_SECOND / 50;
+    fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+  }
+
+  /* every second frame of the 50fps input goes out at 25fps */
+  fail_unless_equals_int (g_list_length (buffers), 4);
+  for (l = buffers, i = 0; l; l = l->next, i += 2) {
+    fail_unless_equals_int (buffer_get_byte (l->data, 0), i);
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (l->data), i * GST_SECOND / 50);
+  }
+
+  cleanup_videorate (videorate);
+}
+
+/* drop-only gives the same output with any new-pref */
+GST_START_TEST (test_drop_only_vs_new_pref)
+{
+  check_drop_only (0.0);
+  check_drop_only (0.5);
+  check_drop_only (1.0);
+}
+
+GST_END_TEST;
+
 static GstPadProbeReturn
-backward_pts_with_caps_change_probe (GstPad * pad, GstPadProbeInfo * info,
+check_buffer_size_probe (GstPad * pad, GstPadProbeInfo * info,
     gint * expected_buffer_size)
 {
   if (GST_IS_EVENT (GST_PAD_PROBE_INFO_DATA (info))) {
@@ -2375,7 +3044,7 @@ GST_START_TEST (test_backward_pts_with_caps_change)
 
   /* Add probe to validate caps and buffer sequence */
   gst_pad_add_probe (srcpad, GST_PAD_PROBE_TYPE_DATA_DOWNSTREAM,
-      (GstPadProbeCallback) backward_pts_with_caps_change_probe,
+      (GstPadProbeCallback) check_buffer_size_probe,
       &expected_buffer_size, NULL);
 
   state_ret = gst_element_set_state (bin, GST_STATE_PLAYING);
@@ -2443,6 +3112,498 @@ GST_START_TEST (test_backward_pts_with_caps_change)
 
 GST_END_TEST;
 
+/* All framerates apart from 25fps can expose rounding errors, e.g. causing a
+ * frame to be pushed in the wrong slot */
+static const struct
+{
+  guint numerator, denominator, frames;
+} framerates[] = {
+  {25, 1, 25},
+  {30, 1, 30},
+  {60, 1, 60},
+  {30000, 1001, 30},
+};
+
+/* With equal input and output rates, preserve each inside picture once in
+ * reverse order, including the picture at segment.start. Discard inputs at or
+ * beyond segment.stop, and check output content, timing, flags and counters.
+ *
+ * Run twice per framerates entry: __i__ / 2 selects the framerate and
+ * __i__ % 2 selects drop-out-of-segment (false, then true). Each run covers all
+ * duration modes and outside-input prefixes below. */
+GST_START_TEST (test_reverse_frames)
+{
+  enum
+  {
+    /* All input durations are unknown; infer them for accepted pictures. */
+    DURATION_INFERRED,
+    /* All inputs carry their known, positive frame duration. */
+    DURATION_KNOWN,
+    /* Outside inputs have zero duration; inside durations are known. */
+    DURATION_ZERO_OUTSIDE,
+  };
+  const guint fps_index = __i__ / 2;
+  const gboolean drop_out_of_segment = __i__ % 2;
+  const guint fps_n = framerates[fps_index].numerator;
+  const guint fps_d = framerates[fps_index].denominator;
+  const guint frames = framerates[fps_index].frames;
+  const guint64 time_scale = GST_SECOND * fps_d;
+  const GstClockTime stop = gst_util_uint64_scale (frames, time_scale, fps_n);
+
+  /* 0: start inside; 1: start at stop; 2: start beyond stop, then reach stop.
+   * Two outside inputs also check that consecutive drops leave the next inside
+   * input's duration inference intact. More outside inputs would repeat these
+   * boundary cases. */
+  for (guint outside_frames = 0; outside_frames < 3; outside_frames++) {
+    for (guint duration_mode = DURATION_INFERRED;
+        duration_mode <= DURATION_ZERO_OUTSIDE; duration_mode++) {
+      GstElement *videorate = setup_videorate ();
+      GstCaps *caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+      GstSegment segment;
+      guint n = 0;
+      guint64 in_count, out_count, drop_count, dup_count;
+
+      g_object_set (videorate, "drop-out-of-segment", drop_out_of_segment,
+          "silent", FALSE, NULL);
+      fail_unless (gst_element_set_state (videorate,
+              GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS,
+          "could not set to playing");
+      gst_caps_set_simple (caps, "framerate", GST_TYPE_FRACTION, fps_n, fps_d,
+          NULL);
+      gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+      gst_caps_unref (caps);
+
+      gst_segment_init (&segment, GST_FORMAT_TIME);
+      segment.rate = -1.0;
+      segment.stop = stop;
+      segment.position = stop;
+      fail_unless (gst_pad_push_event (mysrcpad,
+              gst_event_new_segment (&segment)));
+
+      for (gint i = frames - 1 + outside_frames; i >= 0; i--) {
+        GstBuffer *buf = gst_buffer_new_and_alloc (4);
+        GstClockTime pts = gst_util_uint64_scale (i, time_scale, fps_n);
+        GstClockTime end = gst_util_uint64_scale (i + 1, time_scale, fps_n);
+
+        gst_buffer_memset (buf, 0, i, 4);
+        GST_BUFFER_PTS (buf) = pts;
+        GST_BUFFER_DURATION (buf) = duration_mode != DURATION_INFERRED ?
+            end - pts : GST_CLOCK_TIME_NONE;
+        if (duration_mode == DURATION_ZERO_OUTSIDE && (guint) i >= frames)
+          GST_BUFFER_DURATION (buf) = 0;
+        fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+
+        /* Inputs at or beyond stop are discarded. Hold the first
+         * usable input until another one arrives. */
+        guint expected = (guint) i >= frames ? 0 : frames - i;
+
+        if (i == frames - 1)
+          expected = 0;
+        fail_unless_equals_int (g_list_length (buffers), expected);
+      }
+      fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+      fail_unless_equals_int (g_list_length (buffers), frames);
+
+      /* output slots count back from the segment stop */
+      for (GList * l = buffers; l; l = l->next, n++) {
+        GstBuffer *buf = l->data;
+        GstClockTime offset = gst_util_uint64_scale (n + 1, time_scale, fps_n);
+        GstClockTime previous = gst_util_uint64_scale (n, time_scale, fps_n);
+
+        fail_unless_equals_int (buffer_get_byte (buf, 0), frames - 1 - n);
+        fail_unless_equals_uint64 (GST_BUFFER_PTS (buf), stop - offset);
+        fail_unless_equals_uint64 (GST_BUFFER_DURATION (buf),
+            offset - previous);
+        fail_if (GST_BUFFER_FLAG_IS_SET (buf, GST_BUFFER_FLAG_GAP));
+      }
+      g_object_get (videorate, "in", &in_count, "out", &out_count,
+          "drop", &drop_count, "duplicate", &dup_count, NULL);
+      fail_unless_equals_uint64 (in_count, frames + outside_frames);
+      fail_unless_equals_uint64 (out_count, frames);
+      fail_unless_equals_uint64 (drop_count, outside_frames);
+      fail_unless_equals_uint64 (dup_count, 0);
+      cleanup_videorate (videorate);
+    }
+  }
+}
+
+GST_END_TEST;
+
+/* An input at or beyond the reverse segment stop must remain unused when
+ * EOS follows. With no inside input, EOS must produce nothing. If an inside
+ * input follows, output only that picture and infer its 40 ms duration without
+ * using the discarded input's timestamp.
+ *
+ * Run at stop, stop + 1 ns and stop + 40 ms. For each offset, four independent
+ * boolean flags give 16 subcases. Each subcase sends one outside input, then
+ * either EOS immediately or one inside input followed by EOS. */
+GST_START_TEST (test_reverse_empty_boundary_eos)
+{
+  const GstClockTime offsets[] = { 0, 1, 40 * GST_MSECOND };
+
+  /* Bits 0 through 3 enumerate all combinations of the flags below. */
+  for (guint mode = 0; mode < 16; mode++) {
+    GstElement *videorate = setup_videorate ();
+    GstCaps *caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+    GstSegment segment;
+    GstBuffer *buffer;
+    guint64 in_count, out_count, drop_count, dup_count;
+    /* Bit 0: supply zero duration if true, unknown duration otherwise. */
+    gboolean explicit_zero = (mode & 1) != 0;
+    /* Bit 1: enable drop-only, which forbids picture duplication. */
+    gboolean drop_only = (mode & 2) != 0;
+    /* Bit 2: enable filtering of output buffers outside the segment. */
+    gboolean drop_out_of_segment = (mode & 4) != 0;
+    /* Bit 3: send an inside input before EOS instead of EOS immediately. */
+    gboolean following = (mode & 8) != 0;
+
+    g_object_set (videorate, "drop-only", drop_only,
+        "drop-out-of-segment", drop_out_of_segment, "silent", FALSE,
+        /* In normal mode, limit EOS tail filling to one 40 ms frame. */
+        "max-closing-segment-duplication-duration",
+        (guint64) (40 * GST_MSECOND), NULL);
+    fail_unless (gst_element_set_state (videorate,
+            GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS);
+    gst_caps_set_simple (caps, "framerate", GST_TYPE_FRACTION, 25, 1, NULL);
+    gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+    gst_caps_unref (caps);
+    gst_segment_init (&segment, GST_FORMAT_TIME);
+    segment.rate = -1.0;
+    segment.stop = GST_SECOND;
+    segment.position = segment.stop;
+    fail_unless (gst_pad_push_event (mysrcpad,
+            gst_event_new_segment (&segment)));
+    buffer = gst_buffer_new_and_alloc (4);
+    /* Distinct byte markers let us verify that any output uses the inside
+     * picture (24), never this outside picture (25). */
+    gst_buffer_memset (buffer, 0, 25, 4);
+    GST_BUFFER_PTS (buffer) = GST_SECOND + offsets[__i__];
+    /* Neither zero nor unknown duration may make this outside input usable. */
+    GST_BUFFER_DURATION (buffer) = explicit_zero ? 0 : GST_CLOCK_TIME_NONE;
+    fail_unless_equals_int (gst_pad_push (mysrcpad, buffer), GST_FLOW_OK);
+    fail_unless_equals_int (g_list_length (buffers), 0);
+    if (following) {
+      /* This is the only usable input: PTS 960 ms, inferred duration 40 ms. */
+      buffer = gst_buffer_new_and_alloc (4);
+      gst_buffer_memset (buffer, 0, 24, 4);
+      GST_BUFFER_PTS (buffer) = GST_SECOND - 40 * GST_MSECOND;
+      GST_BUFFER_DURATION (buffer) = GST_CLOCK_TIME_NONE;
+      fail_unless_equals_int (gst_pad_push (mysrcpad, buffer), GST_FLOW_OK);
+    }
+    /* EOS flushes the held inside input in normal mode. In drop-only mode
+     * it was already output; EOS must not add anything. */
+    fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+    fail_unless_equals_int (g_list_length (buffers), following ? 1 : 0);
+    if (following) {
+      buffer = buffers->data;
+      fail_unless_equals_int (buffer_get_byte (buffer, 0), 24);
+      fail_unless_equals_uint64 (GST_BUFFER_PTS (buffer),
+          GST_SECOND - 40 * GST_MSECOND);
+      fail_unless_equals_uint64 (GST_BUFFER_DURATION (buffer),
+          40 * GST_MSECOND);
+    }
+    g_object_get (videorate, "in", &in_count, "out", &out_count,
+        "drop", &drop_count, "duplicate", &dup_count, NULL);
+    fail_unless_equals_uint64 (in_count, following ? 2 : 1);
+    fail_unless_equals_uint64 (out_count, following ? 1 : 0);
+    fail_unless_equals_uint64 (drop_count, 1);
+    fail_unless_equals_uint64 (dup_count, 0);
+    cleanup_videorate (videorate);
+  }
+}
+
+GST_END_TEST;
+
+/* Missing input pictures are filled from the first inside picture,
+ * independently of the outside picture's known positive duration. */
+GST_START_TEST (test_reverse_boundary_gap)
+{
+  GstElement *videorate = setup_videorate ();
+  GstCaps *caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  GstSegment segment;
+  /* At 25 fps, each picture ID also determines its PTS in 40 ms steps. */
+  const guint input_ids[] = {
+    25,                         /* PTS 1000 ms, at segment.stop: discard. */
+    22,                         /* PTS 880 ms: first inside picture; inputs at
+                                 * 960 and 920 ms are missing. */
+    21,                         /* PTS 840 ms: next inside picture. */
+  };
+  /* Use picture 22 at output PTS 960, 920 and 880 ms, then picture 21 at
+   * 840 ms. The outside picture must not fill the missing input pictures. */
+  const guint output_ids[] = { 22, 22, 22, 21 };
+  guint n = 0;
+  guint64 in_count, out_count, drop_count, dup_count;
+
+  g_object_set (videorate, "drop-out-of-segment", (gboolean) __i__, NULL);
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.rate = -1.0;
+  segment.stop = GST_SECOND;
+  segment.position = segment.stop;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+
+  for (guint i = 0; i < G_N_ELEMENTS (input_ids); i++) {
+    GstBuffer *buf = gst_buffer_new_and_alloc (4);
+
+    /* Tag each picture so reading one output byte checks that its content
+     * remains paired with the expected timestamp. */
+    gst_buffer_memset (buf, 0, input_ids[i], 4);
+    GST_BUFFER_PTS (buf) = input_ids[i] * 40 * GST_MSECOND;
+    GST_BUFFER_DURATION (buf) = 40 * GST_MSECOND;
+    fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+  }
+
+  fail_unless_equals_int (g_list_length (buffers), G_N_ELEMENTS (output_ids));
+  for (GList * l = buffers; l; l = l->next, n++) {
+    GstBuffer *buf = l->data;
+
+    fail_unless_equals_int (buffer_get_byte (buf, 0), output_ids[n]);
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (buf),
+        GST_SECOND - (n + 1) * 40 * GST_MSECOND);
+    fail_unless_equals_uint64 (GST_BUFFER_DURATION (buf), 40 * GST_MSECOND);
+  }
+  /* Three inputs: discard picture 25, output picture 22 three times and
+   * picture 21 once. The two extra uses of picture 22 are duplicates. */
+  g_object_get (videorate, "in", &in_count, "out", &out_count,
+      "drop", &drop_count, "duplicate", &dup_count, NULL);
+  fail_unless_equals_uint64 (in_count, 3);
+  fail_unless_equals_uint64 (out_count, 4);
+  fail_unless_equals_uint64 (drop_count, 1);
+  fail_unless_equals_uint64 (dup_count, 2);
+  cleanup_videorate (videorate);
+}
+
+GST_END_TEST;
+
+/* Drop-only also infers durations from the last accepted reverse timestamp. */
+GST_START_TEST (test_reverse_drop_only_timestamp_order)
+{
+  GstElement *videorate = setup_videorate ();
+  GstCaps *caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  GstSegment segment;
+  const guint input_ms[] = {
+    0,                          /* Known duration: output this picture. */
+    0,                          /* Duplicate PTS with unknown duration: drop. */
+    40,                         /* PTS increases during reverse playback: drop. */
+    0,                          /* Still a duplicate: the rejected 40 ms input
+                                 * must not change the duration-inference anchor. */
+  };
+  const guint input_ids[] = { 0, 99, 98, 97 };
+  guint64 in_count, out_count, drop_count, dup_count;
+
+  g_object_set (videorate, "drop-only", TRUE, "silent", FALSE, NULL);
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.rate = -1.0;
+  segment.stop = GST_SECOND;
+  segment.position = segment.stop;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+
+  /* After the picture at segment.start, duplicate and increasing reverse
+   * timestamps must not cause more output or underflow duration inference. */
+  for (guint i = 0; i < G_N_ELEMENTS (input_ms); i++) {
+    GstBuffer *buf = gst_buffer_new_and_alloc (4);
+
+    /* Tag each picture so reading one output byte checks that its content
+     * remains paired with the expected timestamp. */
+    gst_buffer_memset (buf, 0, input_ids[i], 4);
+    GST_BUFFER_PTS (buf) = input_ms[i] * GST_MSECOND;
+    GST_BUFFER_DURATION (buf) = i == 0 ? 40 * GST_MSECOND : GST_CLOCK_TIME_NONE;
+    fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+  }
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+  fail_unless_equals_int (g_list_length (buffers), 1);
+  fail_unless_equals_int (buffer_get_byte (buffers->data, 0), 0);
+  fail_unless_equals_uint64 (GST_BUFFER_PTS ((GstBuffer *) buffers->data), 0);
+  fail_unless_equals_uint64 (GST_BUFFER_DURATION ((GstBuffer *) buffers->data),
+      40 * GST_MSECOND);
+  g_object_get (videorate, "in", &in_count, "out", &out_count,
+      "drop", &drop_count, "duplicate", &dup_count, NULL);
+  fail_unless_equals_uint64 (in_count, 4);
+  fail_unless_equals_uint64 (out_count, 1);
+  fail_unless_equals_uint64 (drop_count, 3);
+  fail_unless_equals_uint64 (dup_count, 0);
+  cleanup_videorate (videorate);
+}
+
+GST_END_TEST;
+
+/* with new-pref=1.0 a buffer held for variable output keeps its own caps */
+GST_START_TEST (test_new_pref_1_caps_rollback_variable_framerate)
+{
+  GstElement *videorate;
+  GstBuffer *buf;
+  GstCaps *caps;
+  GList *l;
+  gint expected_buffer_size = 0;
+  gint i;
+
+  videorate =
+      setup_videorate_full (&srctemplate, &force_variable_rate_template);
+  g_object_set (videorate, "new-pref", 1.0, NULL);
+  /* fails if a buffer goes out with caps that don't match its size */
+  gst_pad_add_probe (mysinkpad, GST_PAD_PROBE_TYPE_DATA_DOWNSTREAM,
+      (GstPadProbeCallback) check_buffer_size_probe,
+      &expected_buffer_size, NULL);
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS,
+      "could not set to playing");
+
+  caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  gst_caps_set_simple (caps, "expected-size", G_TYPE_INT, 4, NULL);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+
+  for (i = 0; i < 2; i++) {
+    buf = gst_buffer_new_and_alloc (4);
+    gst_buffer_memset (buf, 0, i, 4);
+    GST_BUFFER_PTS (buf) = i * GST_SECOND / 25;
+    GST_BUFFER_DURATION (buf) = GST_SECOND / 25;
+    fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+  }
+
+  caps = gst_caps_from_string (VIDEO_CAPS_NEWSIZE_STRING);
+  gst_caps_set_simple (caps, "expected-size", G_TYPE_INT, 8, NULL);
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_caps (caps)));
+  gst_caps_unref (caps);
+
+  for (i = 2; i < 4; i++) {
+    buf = gst_buffer_new_and_alloc (8);
+    gst_buffer_memset (buf, 0, i, 8);
+    GST_BUFFER_PTS (buf) = i * GST_SECOND / 25;
+    GST_BUFFER_DURATION (buf) = GST_SECOND / 25;
+    fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+  }
+
+  /* EOS drains the held last buffer */
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+
+  fail_unless_equals_int (g_list_length (buffers), 4);
+  for (l = buffers, i = 0; l; l = l->next, i++) {
+    fail_unless_equals_int (buffer_get_byte (l->data, 0), i);
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (l->data), i * GST_SECOND / 25);
+  }
+
+  cleanup_videorate (videorate);
+}
+
+GST_END_TEST;
+
+/* with equal rates and new-pref 0.0 or 1.0 every frame goes out in its slot */
+GST_START_TEST (test_frames_new_pref)
+{
+  const guint fps_index = __i__ / 2;
+  const gdouble new_pref = __i__ % 2;
+  const guint fps_n = framerates[fps_index].numerator;
+  const guint fps_d = framerates[fps_index].denominator;
+  const guint frames = framerates[fps_index].frames;
+  const guint64 time_scale = GST_SECOND * fps_d;
+  GstElement *videorate = setup_videorate ();
+  GstCaps *caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  guint n = 0;
+
+  g_object_set (videorate, "new-pref", new_pref, NULL);
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS);
+  gst_caps_set_simple (caps, "framerate", GST_TYPE_FRACTION, fps_n, fps_d,
+      NULL);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+
+  for (guint i = 0; i < frames; i++) {
+    GstBuffer *buf = gst_buffer_new_and_alloc (4);
+    GstClockTime pts = gst_util_uint64_scale (i, time_scale, fps_n);
+    GstClockTime end = gst_util_uint64_scale (i + 1, time_scale, fps_n);
+
+    gst_buffer_memset (buf, 0, i, 4);
+    GST_BUFFER_PTS (buf) = pts;
+    GST_BUFFER_DURATION (buf) = end - pts;
+    fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+  }
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+  fail_unless_equals_int (g_list_length (buffers), frames);
+
+  for (GList * l = buffers; l; l = l->next, n++) {
+    GstBuffer *buf = l->data;
+    GstClockTime pts = gst_util_uint64_scale (n, time_scale, fps_n);
+    GstClockTime end = gst_util_uint64_scale (n + 1, time_scale, fps_n);
+
+    fail_unless_equals_int (buffer_get_byte (buf, 0), n);
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (buf), pts);
+    fail_unless_equals_uint64 (GST_BUFFER_DURATION (buf), end - pts);
+    fail_if (GST_BUFFER_FLAG_IS_SET (buf, GST_BUFFER_FLAG_GAP));
+  }
+  cleanup_videorate (videorate);
+}
+
+GST_END_TEST;
+
+/* With equal input/output rates, new-pref 0.0 and 1.0 must preserve the reverse
+ * picture sequence, including when the first input starts at segment.stop. */
+GST_START_TEST (test_reverse_frames_new_pref)
+{
+  const guint fps_index = __i__ / 4;
+  const gdouble new_pref = (__i__ / 2) % 2;
+  const gboolean include_stop_frame = __i__ % 2;
+  const guint fps_n = framerates[fps_index].numerator;
+  const guint fps_d = framerates[fps_index].denominator;
+  const guint frames = framerates[fps_index].frames;
+  const guint64 time_scale = GST_SECOND * fps_d;
+  const GstClockTime stop = gst_util_uint64_scale (frames, time_scale, fps_n);
+  GstElement *videorate = setup_videorate ();
+  GstCaps *caps = gst_caps_from_string (VIDEO_CAPS_STRING);
+  GstSegment segment;
+  guint n = 0;
+
+  g_object_set (videorate, "new-pref", new_pref, NULL);
+  fail_unless (gst_element_set_state (videorate,
+          GST_STATE_PLAYING) == GST_STATE_CHANGE_SUCCESS);
+  gst_caps_set_simple (caps, "framerate", GST_TYPE_FRACTION, fps_n, fps_d,
+      NULL);
+  gst_check_setup_events (mysrcpad, videorate, caps, GST_FORMAT_TIME);
+  gst_caps_unref (caps);
+
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.rate = -1.0;
+  segment.stop = stop;
+  segment.position = stop;
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_segment (&segment)));
+
+  for (gint i = frames - 1 + include_stop_frame; i >= 0; i--) {
+    GstBuffer *buf = gst_buffer_new_and_alloc (4);
+    GstClockTime pts = gst_util_uint64_scale (i, time_scale, fps_n);
+    GstClockTime end = gst_util_uint64_scale (i + 1, time_scale, fps_n);
+
+    gst_buffer_memset (buf, 0, i, 4);
+    GST_BUFFER_PTS (buf) = pts;
+    /* All durations are positive, independently of duration inference. */
+    GST_BUFFER_DURATION (buf) = end - pts;
+    fail_unless_equals_int (gst_pad_push (mysrcpad, buf), GST_FLOW_OK);
+  }
+  fail_unless (gst_pad_push_event (mysrcpad, gst_event_new_eos ()));
+  fail_unless_equals_int (g_list_length (buffers), frames);
+
+  for (GList * l = buffers; l; l = l->next, n++) {
+    GstBuffer *buf = l->data;
+    GstClockTime offset = gst_util_uint64_scale (n + 1, time_scale, fps_n);
+    GstClockTime previous = gst_util_uint64_scale (n, time_scale, fps_n);
+
+    fail_unless_equals_int (buffer_get_byte (buf, 0), frames - 1 - n);
+    fail_unless_equals_uint64 (GST_BUFFER_PTS (buf), stop - offset);
+    fail_unless_equals_uint64 (GST_BUFFER_DURATION (buf), offset - previous);
+    fail_if (GST_BUFFER_FLAG_IS_SET (buf, GST_BUFFER_FLAG_GAP));
+  }
+  cleanup_videorate (videorate);
+}
+
+GST_END_TEST;
+
 static Suite *
 videorate_suite (void)
 {
@@ -2452,6 +3613,8 @@ videorate_suite (void)
   suite_add_tcase (s, tc_chain);
   tcase_add_test (tc_chain, test_one);
   tcase_add_test (tc_chain, test_more);
+  tcase_add_test (tc_chain, test_eos_fill_last_buffer_duration);
+  tcase_add_test (tc_chain, test_max_closing_segment_duplication_duration);
   tcase_add_test (tc_chain, test_wrong_order_from_zero);
   tcase_add_test (tc_chain, test_wrong_order);
   tcase_add_test (tc_chain, test_no_framerate);
@@ -2466,6 +3629,7 @@ videorate_suite (void)
   tcase_add_loop_test (tc_chain, test_rate, 0, G_N_ELEMENTS (rate_tests));
   tcase_add_test (tc_chain, test_query_duration);
   tcase_add_test (tc_chain, test_max_duplication_time);
+  tcase_add_test (tc_chain, test_max_duplication_time_reverse);
   tcase_add_loop_test (tc_chain, test_query_position, 0,
       G_N_ELEMENTS (position_tests));
   tcase_add_test (tc_chain, test_nopts_in_middle);
@@ -2475,8 +3639,23 @@ videorate_suite (void)
   tcase_add_test (tc_chain, test_segment_update_vfr_no_duration);
   tcase_add_test (tc_chain, test_segment_update_average_period);
   tcase_add_test (tc_chain, test_segment_update);
+  tcase_add_test (tc_chain, test_segment_update_backwards_rt_past_stop);
+  tcase_add_test (tc_chain, test_segment_update_reverse_backwards_rt);
+  tcase_add_test (tc_chain, test_segment_update_direction_continuous_rt);
   tcase_add_test (tc_chain, test_drop_only_ref_count);
+  tcase_add_test (tc_chain, test_drop_only_vs_new_pref);
   tcase_add_test (tc_chain, test_backward_pts_with_caps_change);
+  tcase_add_loop_test (tc_chain, test_reverse_frames, 0,
+      2 * G_N_ELEMENTS (framerates));
+
+  tcase_add_loop_test (tc_chain, test_reverse_empty_boundary_eos, 0, 3);
+  tcase_add_loop_test (tc_chain, test_reverse_boundary_gap, 0, 2);
+  tcase_add_test (tc_chain, test_reverse_drop_only_timestamp_order);
+  tcase_add_test (tc_chain, test_new_pref_1_caps_rollback_variable_framerate);
+  tcase_add_loop_test (tc_chain, test_frames_new_pref, 0,
+      2 * G_N_ELEMENTS (framerates));
+  tcase_add_loop_test (tc_chain, test_reverse_frames_new_pref, 0,
+      4 * G_N_ELEMENTS (framerates));
 
   return s;
 }

@@ -89,6 +89,8 @@ gst_vulkan_video_filter_class_init (GstVulkanVideoFilterClass * klass)
 
   gobject_class->finalize = gst_vulkan_video_filter_finalize;
 
+  klass->queue_flags = VK_QUEUE_GRAPHICS_BIT;
+
   gstelement_class->set_context = gst_vulkan_video_filter_set_context;
   gstbasetransform_class->start =
       GST_DEBUG_FUNCPTR (gst_vulkan_video_filter_start);
@@ -264,6 +266,7 @@ static gboolean
 gst_vulkan_video_filter_start (GstBaseTransform * bt)
 {
   GstVulkanVideoFilter *render = GST_VULKAN_VIDEO_FILTER (bt);
+  VkQueueFlags flags = GST_VULKAN_VIDEO_FILTER_GET_CLASS (render)->queue_flags;
 
   if (!gst_vulkan_ensure_element_data (GST_ELEMENT (bt), NULL,
           &render->instance)) {
@@ -277,11 +280,19 @@ gst_vulkan_video_filter_start (GstBaseTransform * bt)
     return FALSE;
   }
 
-  if (!gst_vulkan_queue_run_context_query (GST_ELEMENT (render),
-          &render->queue)) {
-    GST_DEBUG_OBJECT (render, "No queue retrieved from peer elements");
-    render->queue =
-        gst_vulkan_device_select_queue (render->device, VK_QUEUE_GRAPHICS_BIT);
+  if (gst_vulkan_queue_run_context_query (GST_ELEMENT (render), &render->queue)) {
+    GstVulkanPhysicalDevice *gpu = render->device->physical_device;
+    guint32 family = render->queue->family;
+
+    if ((gpu->queue_family_props[family].queueFlags & flags) != flags) {
+      GST_DEBUG_OBJECT (render,
+          "Queue from peer elements does not support the required flags");
+      gst_clear_object (&render->queue);
+    }
+  }
+
+  if (!render->queue) {
+    render->queue = gst_vulkan_device_select_queue (render->device, flags);
   }
   if (!render->queue)
     return FALSE;

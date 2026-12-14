@@ -1031,6 +1031,120 @@ GST_START_TEST (test_push_linked_flushing)
 
 GST_END_TEST;
 
+typedef struct
+{
+  GMutex lock;
+  GCond cond;
+  gboolean entered;
+  gboolean release;
+  GstPad *pad;
+  GstBuffer *buffer;
+  gboolean buffer_list;
+} PushFlushingData;
+
+static GstPadProbeReturn
+push_flushing_probe (GstPad * pad, GstPadProbeInfo * info, gpointer user_data)
+{
+  PushFlushingData *data = user_data;
+
+  g_mutex_lock (&data->lock);
+  data->entered = TRUE;
+  g_cond_broadcast (&data->cond);
+  while (!data->release)
+    g_cond_wait (&data->cond, &data->lock);
+  g_mutex_unlock (&data->lock);
+
+  /* Removing a probe must not bypass the flushing check. */
+  gst_pad_remove_probe (pad, GST_PAD_PROBE_INFO_ID (info));
+  return GST_PAD_PROBE_OK;
+}
+
+static gpointer
+push_flushing_thread (gpointer user_data)
+{
+  PushFlushingData *data = user_data;
+  GstFlowReturn ret;
+
+  if (data->buffer_list) {
+    GstBufferList *list = gst_buffer_list_new ();
+
+    gst_buffer_list_add (list, gst_buffer_ref (data->buffer));
+    ret = gst_pad_push_list (data->pad, list);
+  } else {
+    ret = gst_pad_push (data->pad, gst_buffer_ref (data->buffer));
+  }
+  return GINT_TO_POINTER (ret);
+}
+
+static void
+test_push_flushing_in_probe (gboolean blocking, gboolean buffer_list)
+{
+  GstPad *src = gst_pad_new ("src", GST_PAD_SRC);
+  GstPad *sink = gst_pad_new ("sink", GST_PAD_SINK);
+  GstBuffer *buffer = gst_buffer_new ();
+  GstPadProbeType type = buffer_list ? GST_PAD_PROBE_TYPE_BUFFER_LIST :
+      GST_PAD_PROBE_TYPE_BUFFER;
+  PushFlushingData data = {.pad = src,.buffer = buffer,
+    .buffer_list = buffer_list
+  };
+  GThread *thread;
+  GstFlowReturn ret;
+
+  g_mutex_init (&data.lock);
+  g_cond_init (&data.cond);
+  gst_pad_set_chain_function (sink, gst_check_chain_func);
+  fail_unless (gst_pad_set_active (src, TRUE));
+  fail_unless (gst_pad_set_active (sink, TRUE));
+  fail_unless_equals_int (gst_pad_link (src, sink), GST_PAD_LINK_OK);
+  fail_unless (gst_pad_push_event (src, gst_event_new_stream_start ("test")));
+  fail_unless (gst_pad_push_event (src,
+          gst_event_new_segment (&dummy_segment)));
+  gst_pad_add_probe (src, type | (blocking ? GST_PAD_PROBE_TYPE_BLOCK : 0),
+      push_flushing_probe, &data, NULL);
+  thread = g_thread_new ("push-flushing", push_flushing_thread, &data);
+
+  g_mutex_lock (&data.lock);
+  while (!data.entered)
+    g_cond_wait (&data.cond, &data.lock);
+  g_mutex_unlock (&data.lock);
+
+  /* Deactivate while the callback has released the pad's object lock. */
+  fail_unless (gst_pad_set_active (src, FALSE));
+  g_mutex_lock (&data.lock);
+  data.release = TRUE;
+  g_cond_broadcast (&data.cond);
+  g_mutex_unlock (&data.lock);
+  ret = GPOINTER_TO_INT (g_thread_join (thread));
+
+  fail_unless_equals_int (ret, GST_FLOW_FLUSHING);
+  fail_unless_equals_int (g_list_length (buffers), 0);
+  ASSERT_MINI_OBJECT_REFCOUNT (buffer, "buffer", 1);
+
+  gst_pad_unlink (src, sink);
+  gst_pad_set_active (sink, FALSE);
+  gst_object_unref (src);
+  gst_object_unref (sink);
+  gst_buffer_unref (buffer);
+  g_mutex_clear (&data.lock);
+  g_cond_clear (&data.cond);
+}
+
+GST_START_TEST (test_push_flushing_in_block_probe)
+{
+  test_push_flushing_in_probe (TRUE, FALSE);
+  test_push_flushing_in_probe (TRUE, TRUE);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_push_flushing_in_buffer_probe)
+{
+  test_push_flushing_in_probe (FALSE, FALSE);
+  test_push_flushing_in_probe (FALSE, TRUE);
+}
+
+GST_END_TEST;
+
 static GstBuffer *
 buffer_from_string (const gchar * str)
 {
@@ -3719,6 +3833,86 @@ GST_START_TEST (test_pad_chain_list_writable)
 
 GST_END_TEST;
 
+
+typedef struct
+{
+  guint32 cookie;
+  guint error_after;
+  guint frees;
+  GstPad *link;
+} InternalLinkErrorData;
+
+typedef struct
+{
+  GstIterator iterator;
+  InternalLinkErrorData *data;
+  guint position;
+} InternalLinkErrorIterator;
+
+static GstIteratorResult
+internal_link_error_next (GstIterator * iterator, GValue * value)
+{
+  InternalLinkErrorIterator *it = (InternalLinkErrorIterator *) iterator;
+
+  if (it->position++ < it->data->error_after) {
+    g_value_set_object (value, it->data->link);
+    return GST_ITERATOR_OK;
+  }
+  return GST_ITERATOR_ERROR;
+}
+
+static void
+internal_link_error_resync (GstIterator * iterator)
+{
+  ((InternalLinkErrorIterator *) iterator)->position = 0;
+}
+
+static void
+internal_link_error_free (GstIterator * iterator)
+{
+  ((InternalLinkErrorIterator *) iterator)->data->frees++;
+}
+
+static GstIterator *
+internal_link_error_iterate (GstPad * pad, GstObject * parent)
+{
+  InternalLinkErrorData *data = gst_pad_get_element_private (pad);
+  InternalLinkErrorIterator *it;
+
+  it = (InternalLinkErrorIterator *) gst_iterator_new (sizeof (*it),
+      GST_TYPE_PAD, NULL, &data->cookie, NULL, internal_link_error_next,
+      NULL, internal_link_error_resync, internal_link_error_free);
+  it->data = data;
+  return (GstIterator *) it;
+}
+
+GST_START_TEST (test_single_internal_link_iterator_error)
+{
+  GstElement *element = gst_bin_new (NULL);
+  GstPad *src = gst_pad_new ("src", GST_PAD_SRC);
+  GstPad *sink = gst_pad_new ("sink", GST_PAD_SINK);
+  InternalLinkErrorData data = { 0, 0, 0, sink };
+
+  fail_unless (gst_element_add_pad (element, src));
+  fail_unless (gst_element_add_pad (element, sink));
+  gst_pad_set_element_private (src, &data);
+  gst_pad_set_iterate_internal_links_function (src,
+      internal_link_error_iterate);
+
+  /* An immediate ERROR must free the iterator; an ERROR after one OK must
+   * also discard the duplicated candidate pad reference. */
+  for (data.error_after = 0; data.error_after <= 1; data.error_after++) {
+    data.frees = 0;
+    fail_unless (gst_pad_get_single_internal_link (src) == NULL);
+    fail_unless (data.frees == 1);
+    ASSERT_OBJECT_REFCOUNT (sink, "sink", 1);
+  }
+  gst_pad_set_element_private (src, NULL);
+  gst_object_unref (element);
+}
+
+GST_END_TEST;
+
 static Suite *
 gst_pad_suite (void)
 {
@@ -3743,6 +3937,8 @@ gst_pad_suite (void)
   tcase_add_test (tc_chain, test_push_unlinked);
   tcase_add_test (tc_chain, test_push_linked);
   tcase_add_test (tc_chain, test_push_linked_flushing);
+  tcase_add_test (tc_chain, test_push_flushing_in_block_probe);
+  tcase_add_test (tc_chain, test_push_flushing_in_buffer_probe);
   tcase_add_test (tc_chain, test_push_buffer_list_compat);
   tcase_add_test (tc_chain, test_flowreturn);
   tcase_add_test (tc_chain, test_push_negotiation);
@@ -3784,6 +3980,7 @@ gst_pad_suite (void)
   tcase_add_test (tc_chain, test_proxy_accept_caps_with_incompatible_proxy);
   tcase_add_test (tc_chain, test_pad_offset_src);
   tcase_add_test (tc_chain, test_pad_chain_list_writable);
+  tcase_add_test (tc_chain, test_single_internal_link_iterator_error);
 
   return s;
 }

@@ -2988,6 +2988,9 @@ gst_qt_mux_prepare_moov_recovery (GstQTMux * qtmux)
 
 fail:
   /* cleanup */
+  atom_ftyp_free (ftyp);
+  if (prefix)
+    gst_buffer_unref (prefix);
   fclose (qtmux->moov_recov_file);
   qtmux->moov_recov_file = NULL;
 }
@@ -4489,8 +4492,8 @@ gst_qt_mux_stop_file (GstQTMux * qtmux)
 
               if (i > 0) {
                 nsamples +=
-                    (entry->first_chunk - atom_array_index (&stbl->stsc.entries,
-                        i -
+                    (guint64) (entry->first_chunk -
+                    atom_array_index (&stbl->stsc.entries, i -
                         1).first_chunk) * atom_array_index (&stbl->stsc.entries,
                     i - 1).samples_per_chunk;
               }
@@ -4501,7 +4504,7 @@ gst_qt_mux_stop_file (GstQTMux * qtmux)
               STSCEntry *prev_entry =
                   &atom_array_index (&stbl->stsc.entries, i - 1);
               nsamples +=
-                  (chunk_index -
+                  (guint64) (chunk_index -
                   prev_entry->first_chunk) * prev_entry->samples_per_chunk;
               if (qpad->sample_offset - nsamples > 0) {
                 stbl->stsc.entries.len = i;
@@ -6052,7 +6055,7 @@ find_best_pad (GstQTMux * qtmux)
 
         if (tmp->chunk_offset != sample_entry->chunk_offset)
           break;
-        chunk_offset_offset += tmp->size * tmp->nsamples;
+        chunk_offset_offset += (guint64) tmp->size * tmp->nsamples;
         block_idx--;
       }
 

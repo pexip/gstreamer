@@ -17,6 +17,7 @@
  * Boston, MA 02110-1335, USA.
  */
 
+// clang-format off
 /**
  * SECTION:element-ajasrc
  *
@@ -28,27 +29,23 @@
  *
  * ```sh
  * gst-launch-1.0 ajasrc video-format=1080p-3000 ! ajasrcdemux name=d \
- *     d.video ! queue max-size-bytes=0 max-size-buffers=0
- * max-size-time=1000000000 ! videoconvert ! autovideosink \ d.audio ! queue
- * max-size-bytes=0 max-size-buffers=0 max-size-time=1000000000 ! audioconvert !
- * audioresample ! autoaudiosink
+ *     d.video ! queue max-size-bytes=0 max-size-buffers=0 max-size-time=1000000000 ! videoconvert ! autovideosink \
+ *     d.audio ! queue max-size-bytes=0 max-size-buffers=0 max-size-time=1000000000 ! audioconvert ! audioresample ! autoaudiosink
  * ```
  *
  * Capture 1080p30 audio/video and directly output it again on the same card
  *
  * ```sh
- * gst-launch-1.0 ajasrc video-format=1080p-3000 channel=1 input-source=sdi-1
- * audio-system=2 ! ajasrcdemux name=d \
- *     d.video ! queue max-size-bytes=0 max-size-buffers=0
- * max-size-time=1000000000 ! c.video \
- *     d.audio ! queue max-size-bytes=0 max-size-buffers=0
- * max-size-time=1000000000 ! c.audio \ ajasinkcombiner name=c ! ajasink
- * channel=0 reference-source=input-1
+ * gst-launch-1.0 ajasrc video-format=1080p-3000 channel=1 input-source=sdi-1 audio-system=2 ! ajasrcdemux name=d \
+ *     d.video ! queue max-size-bytes=0 max-size-buffers=0 max-size-time=1000000000 ! c.video \
+ *     d.audio ! queue max-size-bytes=0 max-size-buffers=0 max-size-time=1000000000 ! c.audio \
+ *     ajasinkcombiner name=c ! ajasink channel=0 reference-source=input-1
  * ```
  *
  * Since: 1.24
  *
  */
+// clang-format on
 
 #ifdef HAVE_CONFIG_H
 #include "config.h"
@@ -72,12 +69,17 @@
 GST_DEBUG_CATEGORY_STATIC(gst_aja_src_debug);
 #define GST_CAT_DEFAULT gst_aja_src_debug
 
+// The device audio clock in FRAME_STAMP::acAudioClockTimeStamp ticks at
+// 10 MHz, no matter what the current libajantv2 headers claim
+#define GST_AJA_DEVICE_AUDIO_CLOCK_HZ (10000000)
+
 #define DEFAULT_DEVICE_IDENTIFIER ("0")
 #define DEFAULT_CHANNEL (::NTV2_CHANNEL1)
 #define DEFAULT_VIDEO_FORMAT (GST_AJA_VIDEO_FORMAT_AUTO)
 #define DEFAULT_AUDIO_SYSTEM (GST_AJA_AUDIO_SYSTEM_AUTO)
 #define DEFAULT_INPUT_SOURCE (GST_AJA_INPUT_SOURCE_AUTO)
 #define DEFAULT_SDI_MODE (GST_AJA_SDI_MODE_SINGLE_LINK)
+#define DEFAULT_FRAME_BUFFER_FORMAT (GST_AJA_FRAME_BUFFER_FORMAT_10BIT_YUV)
 #define DEFAULT_AUDIO_SOURCE (GST_AJA_AUDIO_SOURCE_EMBEDDED)
 #define DEFAULT_EMBEDDED_AUDIO_INPUT (GST_AJA_EMBEDDED_AUDIO_INPUT_AUTO)
 #define DEFAULT_TIMECODE_INDEX (GST_AJA_TIMECODE_INDEX_VITC)
@@ -90,6 +92,7 @@ GST_DEBUG_CATEGORY_STATIC(gst_aja_src_debug);
 #define DEFAULT_END_FRAME (8)
 #define DEFAULT_CAPTURE_CPU_CORE (G_MAXUINT)
 #define DEFAULT_ATTACH_ANCILLARY_META (FALSE)
+#define DEFAULT_USE_AUDIO_CLOCK (FALSE)
 
 enum {
   PROP_0,
@@ -99,6 +102,7 @@ enum {
   PROP_AUDIO_SYSTEM,
   PROP_INPUT_SOURCE,
   PROP_SDI_MODE,
+  PROP_FRAME_BUFFER_FORMAT,
   PROP_AUDIO_SOURCE,
   PROP_EMBEDDED_AUDIO_INPUT,
   PROP_TIMECODE_INDEX,
@@ -113,6 +117,7 @@ enum {
 #endif
   PROP_SIGNAL,
   PROP_ATTACH_ANCILLARY_META,
+  PROP_USE_AUDIO_CLOCK,
 };
 
 // Make these plain C structs for usage in GstVecDeque
@@ -121,10 +126,36 @@ G_BEGIN_DECLS
 typedef enum {
   QUEUE_ITEM_TYPE_DUMMY,
   QUEUE_ITEM_TYPE_FRAME,
-  QUEUE_ITEM_TYPE_SIGNAL_CHANGE,
   QUEUE_ITEM_TYPE_ERROR,
   QUEUE_ITEM_TYPE_FRAMES_DROPPED,
 } QueueItemType;
+
+// Signal state as tracked by the capture thread. Unknown means the input was
+// never observed since start, so there is nothing to notify about it yet.
+typedef enum {
+  SIGNAL_STATE_UNKNOWN,
+  SIGNAL_STATE_PRESENT,
+  SIGNAL_STATE_ABSENT,
+} SignalState;
+
+// Why the input is unusable while there is no signal. A change of this while
+// the signal stays absent is notified again.
+typedef enum {
+  SIGNAL_LOSS_NONE,
+  SIGNAL_LOSS_NO_INPUT,
+  SIGNAL_LOSS_WRONG_FORMAT,
+  SIGNAL_LOSS_NOT_LOCKED,
+  SIGNAL_LOSS_NO_FRAMES,
+} SignalLossReason;
+
+typedef enum {
+  SIGNAL_TRANSITION_NONE,
+  SIGNAL_TRANSITION_PRESENT,
+  SIGNAL_TRANSITION_ABSENT,
+  // Still absent, but a different input was detected. Only the bus message
+  // changes, the signal property does not.
+  SIGNAL_TRANSITION_ABSENT_UPDATE,
+} SignalTransition;
 
 typedef struct {
   QueueItemType type;
@@ -137,23 +168,17 @@ typedef struct {
     // For FRAME
     struct {
       GstClockTime capture_time;
-      GstBuffer *video_buffer;
-      GstBuffer *audio_buffer;
+      GstBuffer* video_buffer;
+      GstBuffer* audio_buffer;
       GstBuffer *anc_buffer, *anc_buffer2;
       NTV2_RP188 tc;
 
       NTV2VideoFormat detected_format;
       guint32 vpid;
     } frame;
-    // For SIGNAL_CHANGE
-    struct {
-      gboolean have_signal;
-      NTV2VideoFormat detected_format;
-      guint32 vpid;
-    } signal_change;
     // For ERROR
     struct {
-      GstMessage *msg;
+      GstMessage* msg;
     } error;
     // For FRAMES_DROPPED
     struct {
@@ -165,7 +190,7 @@ typedef struct {
 
 G_END_DECLS
 
-static void queue_item_clear(QueueItem *item) {
+static void queue_item_clear(QueueItem* item) {
   switch (item->type) {
     case QUEUE_ITEM_TYPE_DUMMY:
       break;
@@ -175,8 +200,6 @@ static void queue_item_clear(QueueItem *item) {
       gst_clear_buffer(&item->frame.anc_buffer);
       gst_clear_buffer(&item->frame.anc_buffer2);
       item->frame.tc.~NTV2_RP188();
-      break;
-    case QUEUE_ITEM_TYPE_SIGNAL_CHANGE:
       break;
     case QUEUE_ITEM_TYPE_ERROR:
       gst_clear_message(&item->error.msg);
@@ -188,39 +211,39 @@ static void queue_item_clear(QueueItem *item) {
   item->type = QUEUE_ITEM_TYPE_DUMMY;
 }
 
-static void gst_aja_src_set_property(GObject *object, guint property_id,
-                                     const GValue *value, GParamSpec *pspec);
-static void gst_aja_src_get_property(GObject *object, guint property_id,
-                                     GValue *value, GParamSpec *pspec);
-static void gst_aja_src_constructed(GObject *object);
-static void gst_aja_src_finalize(GObject *object);
+static void gst_aja_src_set_property(GObject* object, guint property_id,
+                                     const GValue* value, GParamSpec* pspec);
+static void gst_aja_src_get_property(GObject* object, guint property_id,
+                                     GValue* value, GParamSpec* pspec);
+static void gst_aja_src_constructed(GObject* object);
+static void gst_aja_src_finalize(GObject* object);
 
-static GstCaps *gst_aja_src_get_caps(GstBaseSrc *bsrc, GstCaps *filter);
-static gboolean gst_aja_src_query(GstBaseSrc *bsrc, GstQuery *query);
-static gboolean gst_aja_src_unlock(GstBaseSrc *bsrc);
-static gboolean gst_aja_src_unlock_stop(GstBaseSrc *bsrc);
+static GstCaps* gst_aja_src_get_caps(GstBaseSrc* bsrc, GstCaps* filter);
+static gboolean gst_aja_src_query(GstBaseSrc* bsrc, GstQuery* query);
+static gboolean gst_aja_src_unlock(GstBaseSrc* bsrc);
+static gboolean gst_aja_src_unlock_stop(GstBaseSrc* bsrc);
 
-static GstFlowReturn gst_aja_src_create(GstPushSrc *psrc, GstBuffer **buffer);
+static GstFlowReturn gst_aja_src_create(GstPushSrc* psrc, GstBuffer** buffer);
 
-static gboolean gst_aja_src_open(GstAjaSrc *src);
-static gboolean gst_aja_src_close(GstAjaSrc *src);
-static gboolean gst_aja_src_stop(GstAjaSrc *src);
+static gboolean gst_aja_src_open(GstAjaSrc* src);
+static gboolean gst_aja_src_close(GstAjaSrc* src);
+static gboolean gst_aja_src_stop(GstAjaSrc* src);
 
-static GstStateChangeReturn gst_aja_src_change_state(GstElement *element,
+static GstStateChangeReturn gst_aja_src_change_state(GstElement* element,
                                                      GstStateChange transition);
-static GstClock *gst_aja_src_provide_clock(GstElement *element);
+static GstClock* gst_aja_src_provide_clock(GstElement* element);
 
-static void capture_thread_func(AJAThread *thread, void *data);
+static void capture_thread_func(AJAThread* thread, void* data);
 
 #define parent_class gst_aja_src_parent_class
 G_DEFINE_TYPE(GstAjaSrc, gst_aja_src, GST_TYPE_PUSH_SRC);
 
-static void gst_aja_src_class_init(GstAjaSrcClass *klass) {
-  GObjectClass *gobject_class = G_OBJECT_CLASS(klass);
-  GstElementClass *element_class = GST_ELEMENT_CLASS(klass);
-  GstBaseSrcClass *basesrc_class = GST_BASE_SRC_CLASS(klass);
-  GstPushSrcClass *pushsrc_class = GST_PUSH_SRC_CLASS(klass);
-  GstCaps *templ_caps;
+static void gst_aja_src_class_init(GstAjaSrcClass* klass) {
+  GObjectClass* gobject_class = G_OBJECT_CLASS(klass);
+  GstElementClass* element_class = GST_ELEMENT_CLASS(klass);
+  GstBaseSrcClass* basesrc_class = GST_BASE_SRC_CLASS(klass);
+  GstPushSrcClass* pushsrc_class = GST_PUSH_SRC_CLASS(klass);
+  GstCaps* templ_caps;
 
   gobject_class->set_property = gst_aja_src_set_property;
   gobject_class->get_property = gst_aja_src_get_property;
@@ -302,6 +325,25 @@ static void gst_aja_src_class_init(GstAjaSrcClass *klass) {
           GST_TYPE_AJA_SDI_MODE, DEFAULT_SDI_MODE,
           (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
                         G_PARAM_CONSTRUCT)));
+
+  /**
+   * GstAjaSrc:frame-buffer-format:
+   *
+   * Frame buffer format to capture in. The hardware does not convert
+   * between frame buffer formats, so the format of the caps must match the
+   * selected frame buffer format.
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property(
+      gobject_class, PROP_FRAME_BUFFER_FORMAT,
+      g_param_spec_enum(
+          "frame-buffer-format", "Frame Buffer Format",
+          "Frame buffer format to capture in, can only be changed up to the "
+          "READY state",
+          GST_TYPE_AJA_FRAME_BUFFER_FORMAT, DEFAULT_FRAME_BUFFER_FORMAT,
+          (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
+                        G_PARAM_CONSTRUCT | GST_PARAM_MUTABLE_READY)));
 
   g_object_class_install_property(
       gobject_class, PROP_AUDIO_SOURCE,
@@ -388,6 +430,33 @@ static void gst_aja_src_class_init(GstAjaSrcClass *klass) {
           (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
                         G_PARAM_CONSTRUCT)));
 
+  /**
+   * GstAjaSrc:use-audio-clock:
+   *
+   * If set to %TRUE base the timestamps on the device audio clock, which
+   * keeps running while no frames are captured and turns lost frames into
+   * gaps in the timestamps. The card reference this clock runs on can
+   * only be set for the whole card and not per input, so the inputs of a
+   * card usually do not run on it.
+   *
+   * If set to %FALSE advance the timestamps by the nominal frame duration
+   * of the input signal, and after a signal recovery jump to the capture
+   * time of the first kept frame so that the lost time appears in the
+   * timestamps. The first frames after a signal recovery are dropped
+   * because their capture times are unreliable.
+   *
+   * Since: 1.30
+   */
+  g_object_class_install_property(
+      gobject_class, PROP_USE_AUDIO_CLOCK,
+      g_param_spec_boolean(
+          "use-audio-clock", "Use Audio Clock",
+          "Base timestamps on the device audio clock instead of counting "
+          "captured frames",
+          DEFAULT_USE_AUDIO_CLOCK,
+          (GParamFlags)(G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
+                        G_PARAM_CONSTRUCT)));
+
   element_class->change_state = GST_DEBUG_FUNCPTR(gst_aja_src_change_state);
   element_class->provide_clock = GST_DEBUG_FUNCPTR(gst_aja_src_provide_clock);
 
@@ -399,7 +468,7 @@ static void gst_aja_src_class_init(GstAjaSrcClass *klass) {
 
   pushsrc_class->create = GST_DEBUG_FUNCPTR(gst_aja_src_create);
 
-  templ_caps = gst_ntv2_supported_caps(DEVICE_ID_INVALID);
+  templ_caps = gst_ntv2_supported_caps_any_fbf(DEVICE_ID_INVALID);
   gst_element_class_add_pad_template(
       element_class,
       gst_pad_template_new("src", GST_PAD_SRC, GST_PAD_ALWAYS, templ_caps));
@@ -413,7 +482,7 @@ static void gst_aja_src_class_init(GstAjaSrcClass *klass) {
   GST_DEBUG_CATEGORY_INIT(gst_aja_src_debug, "ajasrc", 0, "AJA src");
 }
 
-static void gst_aja_src_init(GstAjaSrc *self) {
+static void gst_aja_src_init(GstAjaSrc* self) {
   GST_OBJECT_FLAG_SET(
       self, GST_ELEMENT_FLAG_PROVIDE_CLOCK | GST_ELEMENT_FLAG_REQUIRE_CLOCK);
 
@@ -428,6 +497,7 @@ static void gst_aja_src_init(GstAjaSrc *self) {
   self->video_format_setting = DEFAULT_VIDEO_FORMAT;
   self->audio_system_setting = DEFAULT_AUDIO_SYSTEM;
   self->input_source = DEFAULT_INPUT_SOURCE;
+  self->frame_buffer_format = DEFAULT_FRAME_BUFFER_FORMAT;
   self->audio_source = DEFAULT_AUDIO_SOURCE;
   self->embedded_audio_input = DEFAULT_EMBEDDED_AUDIO_INPUT;
   self->timecode_index = DEFAULT_TIMECODE_INDEX;
@@ -437,6 +507,7 @@ static void gst_aja_src_init(GstAjaSrc *self) {
   self->capture_cpu_core = DEFAULT_CAPTURE_CPU_CORE;
 #endif
   self->attach_ancillary_meta = DEFAULT_ATTACH_ANCILLARY_META;
+  self->use_audio_clock = DEFAULT_USE_AUDIO_CLOCK;
 
   self->queue =
       gst_vec_deque_new_for_struct(sizeof(QueueItem), self->queue_size);
@@ -446,9 +517,9 @@ static void gst_aja_src_init(GstAjaSrc *self) {
   self->video_format = NTV2_FORMAT_UNKNOWN;
 }
 
-void gst_aja_src_set_property(GObject *object, guint property_id,
-                              const GValue *value, GParamSpec *pspec) {
-  GstAjaSrc *self = GST_AJA_SRC(object);
+void gst_aja_src_set_property(GObject* object, guint property_id,
+                              const GValue* value, GParamSpec* pspec) {
+  GstAjaSrc* self = GST_AJA_SRC(object);
 
   switch (property_id) {
     case PROP_DEVICE_IDENTIFIER:
@@ -479,6 +550,10 @@ void gst_aja_src_set_property(GObject *object, guint property_id,
     case PROP_SDI_MODE:
       self->sdi_mode = (GstAjaSdiMode)g_value_get_enum(value);
       break;
+    case PROP_FRAME_BUFFER_FORMAT:
+      self->frame_buffer_format =
+          (GstAjaFrameBufferFormat)g_value_get_enum(value);
+      break;
     case PROP_AUDIO_SOURCE:
       self->audio_source = (GstAjaAudioSource)g_value_get_enum(value);
       break;
@@ -507,15 +582,18 @@ void gst_aja_src_set_property(GObject *object, guint property_id,
     case PROP_ATTACH_ANCILLARY_META:
       self->attach_ancillary_meta = g_value_get_boolean(value);
       break;
+    case PROP_USE_AUDIO_CLOCK:
+      self->use_audio_clock = g_value_get_boolean(value);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID(object, property_id, pspec);
       break;
   }
 }
 
-void gst_aja_src_get_property(GObject *object, guint property_id, GValue *value,
-                              GParamSpec *pspec) {
-  GstAjaSrc *self = GST_AJA_SRC(object);
+void gst_aja_src_get_property(GObject* object, guint property_id, GValue* value,
+                              GParamSpec* pspec) {
+  GstAjaSrc* self = GST_AJA_SRC(object);
 
   switch (property_id) {
     case PROP_DEVICE_IDENTIFIER:
@@ -545,6 +623,9 @@ void gst_aja_src_get_property(GObject *object, guint property_id, GValue *value,
     case PROP_SDI_MODE:
       g_value_set_enum(value, self->sdi_mode);
       break;
+    case PROP_FRAME_BUFFER_FORMAT:
+      g_value_set_enum(value, self->frame_buffer_format);
+      break;
     case PROP_AUDIO_SOURCE:
       g_value_set_enum(value, self->audio_source);
       break;
@@ -568,11 +649,17 @@ void gst_aja_src_get_property(GObject *object, guint property_id, GValue *value,
       g_value_set_uint(value, self->capture_cpu_core);
       break;
 #endif
-    case PROP_SIGNAL:
+    case PROP_SIGNAL: {
+      g_mutex_lock(&self->queue_lock);
       g_value_set_boolean(value, self->signal);
+      g_mutex_unlock(&self->queue_lock);
       break;
+    }
     case PROP_ATTACH_ANCILLARY_META:
       g_value_set_boolean(value, self->attach_ancillary_meta);
+      break;
+    case PROP_USE_AUDIO_CLOCK:
+      g_value_set_boolean(value, self->use_audio_clock);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID(object, property_id, pspec);
@@ -580,18 +667,18 @@ void gst_aja_src_get_property(GObject *object, guint property_id, GValue *value,
   }
 }
 
-void gst_aja_src_constructed(GObject *object) {
-  GstAjaSrc *self = GST_AJA_SRC(object);
+void gst_aja_src_constructed(GObject* object) {
+  GstAjaSrc* self = GST_AJA_SRC(object);
 
   G_OBJECT_CLASS(parent_class)->constructed(object);
 
-  gchar *aja_clock_name = g_strdup_printf("ajaclock-%s", GST_OBJECT_NAME(self));
-  self->clock = gst_system_clock_new (aja_clock_name, GST_CLOCK_TYPE_MONOTONIC);
+  gchar* aja_clock_name = g_strdup_printf("ajaclock-%s", GST_OBJECT_NAME(self));
+  self->clock = gst_system_clock_new(aja_clock_name, GST_CLOCK_TYPE_MONOTONIC);
   g_free(aja_clock_name);
 }
 
-void gst_aja_src_finalize(GObject *object) {
-  GstAjaSrc *self = GST_AJA_SRC(object);
+void gst_aja_src_finalize(GObject* object) {
+  GstAjaSrc* self = GST_AJA_SRC(object);
 
   g_assert(self->device == NULL);
   g_assert(gst_vec_deque_get_length(self->queue) == 0);
@@ -606,7 +693,7 @@ void gst_aja_src_finalize(GObject *object) {
   G_OBJECT_CLASS(parent_class)->finalize(object);
 }
 
-static gboolean gst_aja_src_open(GstAjaSrc *self) {
+static gboolean gst_aja_src_open(GstAjaSrc* self) {
   GST_DEBUG_OBJECT(self, "Opening device");
 
   g_assert(self->device == NULL);
@@ -654,7 +741,7 @@ static gboolean gst_aja_src_open(GstAjaSrc *self) {
   return TRUE;
 }
 
-static gboolean gst_aja_src_close(GstAjaSrc *self) {
+static gboolean gst_aja_src_close(GstAjaSrc* self) {
   gst_clear_object(&self->allocator);
   g_clear_pointer(&self->device, gst_aja_ntv2_device_unref);
   self->device_id = DEVICE_ID_INVALID;
@@ -664,19 +751,277 @@ static gboolean gst_aja_src_close(GstAjaSrc *self) {
   return TRUE;
 }
 
+static gboolean gst_aja_src_needs_quad_mode(GstAjaSrc* self) {
+  return self->sdi_mode == GST_AJA_SDI_MODE_QUAD_LINK_SQD ||
+         self->sdi_mode == GST_AJA_SDI_MODE_QUAD_LINK_TSI ||
+         (self->input_source >= GST_AJA_INPUT_SOURCE_HDMI1 &&
+          self->input_source <= GST_AJA_INPUT_SOURCE_HDMI4);
+}
+
+static void gst_aja_src_get_input_config(
+    GstAjaSrc* self, NTV2InputSource* input_source,
+    NTV2OutputCrosspointID* input_source_id, NTV2VANCMode* vanc_mode) {
+  switch (self->input_source) {
+    case GST_AJA_INPUT_SOURCE_AUTO:
+      *input_source = ::NTV2ChannelToInputSource(self->channel);
+      *input_source_id =
+          ::GetSDIInputOutputXptFromChannel(self->channel, false);
+      *vanc_mode = ::NTV2DeviceCanDoCustomAnc(self->device_id)
+                       ? ::NTV2_VANCMODE_OFF
+                       : ::NTV2_VANCMODE_TALL;
+      break;
+    case GST_AJA_INPUT_SOURCE_ANALOG1:
+      *input_source = ::NTV2_INPUTSOURCE_ANALOG1;
+      *input_source_id = ::NTV2_XptAnalogIn;
+      *vanc_mode = ::NTV2_VANCMODE_TALL;
+      break;
+    case GST_AJA_INPUT_SOURCE_HDMI1:
+      *input_source = ::NTV2_INPUTSOURCE_HDMI1;
+      *input_source_id = ::NTV2_XptHDMIIn1;
+      *vanc_mode = ::NTV2_VANCMODE_OFF;
+      break;
+    case GST_AJA_INPUT_SOURCE_HDMI2:
+      *input_source = ::NTV2_INPUTSOURCE_HDMI2;
+      *input_source_id = ::NTV2_XptHDMIIn2;
+      *vanc_mode = ::NTV2_VANCMODE_OFF;
+      break;
+    case GST_AJA_INPUT_SOURCE_HDMI3:
+      *input_source = ::NTV2_INPUTSOURCE_HDMI3;
+      *input_source_id = ::NTV2_XptHDMIIn3;
+      *vanc_mode = ::NTV2_VANCMODE_OFF;
+      break;
+    case GST_AJA_INPUT_SOURCE_HDMI4:
+      *input_source = ::NTV2_INPUTSOURCE_HDMI4;
+      *input_source_id = ::NTV2_XptHDMIIn4;
+      *vanc_mode = ::NTV2_VANCMODE_OFF;
+      break;
+    case GST_AJA_INPUT_SOURCE_SDI1:
+      *input_source = ::NTV2_INPUTSOURCE_SDI1;
+      *input_source_id = ::NTV2_XptSDIIn1;
+      *vanc_mode = ::NTV2_VANCMODE_TALL;
+      break;
+    case GST_AJA_INPUT_SOURCE_SDI2:
+      *input_source = ::NTV2_INPUTSOURCE_SDI2;
+      *input_source_id = ::NTV2_XptSDIIn2;
+      *vanc_mode = ::NTV2_VANCMODE_TALL;
+      break;
+    case GST_AJA_INPUT_SOURCE_SDI3:
+      *input_source = ::NTV2_INPUTSOURCE_SDI3;
+      *input_source_id = ::NTV2_XptSDIIn3;
+      *vanc_mode = ::NTV2_VANCMODE_TALL;
+      break;
+    case GST_AJA_INPUT_SOURCE_SDI4:
+      *input_source = ::NTV2_INPUTSOURCE_SDI4;
+      *input_source_id = ::NTV2_XptSDIIn4;
+      *vanc_mode = ::NTV2_VANCMODE_TALL;
+      break;
+    case GST_AJA_INPUT_SOURCE_SDI5:
+      *input_source = ::NTV2_INPUTSOURCE_SDI5;
+      *input_source_id = ::NTV2_XptSDIIn5;
+      *vanc_mode = ::NTV2_VANCMODE_TALL;
+      break;
+    case GST_AJA_INPUT_SOURCE_SDI6:
+      *input_source = ::NTV2_INPUTSOURCE_SDI6;
+      *input_source_id = ::NTV2_XptSDIIn6;
+      *vanc_mode = ::NTV2_VANCMODE_TALL;
+      break;
+    case GST_AJA_INPUT_SOURCE_SDI7:
+      *input_source = ::NTV2_INPUTSOURCE_SDI7;
+      *input_source_id = ::NTV2_XptSDIIn7;
+      *vanc_mode = ::NTV2_VANCMODE_TALL;
+      break;
+    case GST_AJA_INPUT_SOURCE_SDI8:
+      *input_source = ::NTV2_INPUTSOURCE_SDI8;
+      *input_source_id = ::NTV2_XptSDIIn8;
+      *vanc_mode = ::NTV2_VANCMODE_TALL;
+      break;
+    default:
+      g_assert_not_reached();
+      break;
+  }
+}
+
+// Map the detected format to the configured one for the psf/i variants that
+// are reported as interlaced by the input sense.
+static NTV2VideoFormat gst_aja_src_map_detected_format(
+    NTV2VideoFormat configured_format, NTV2VideoFormat detected_format) {
+  switch (configured_format) {
+    case NTV2_FORMAT_1080psf_2500_2:
+      if (detected_format == NTV2_FORMAT_1080i_5000)
+        return NTV2_FORMAT_1080psf_2500_2;
+      break;
+    case NTV2_FORMAT_1080psf_2997_2:
+      if (detected_format == NTV2_FORMAT_1080i_5994)
+        return NTV2_FORMAT_1080psf_2997_2;
+      break;
+    case NTV2_FORMAT_1080psf_3000_2:
+      if (detected_format == NTV2_FORMAT_1080i_6000)
+        return NTV2_FORMAT_1080psf_3000_2;
+      break;
+    default:
+      break;
+  }
+  return detected_format;
+}
+
+static gboolean gst_aja_src_format_matches(GstAjaSrc* self,
+                                           NTV2VideoFormat detected_format,
+                                           gboolean quad_mode) {
+  if (detected_format == NTV2_FORMAT_UNKNOWN) return FALSE;
+
+  if (self->video_format_setting == GST_AJA_VIDEO_FORMAT_AUTO) return TRUE;
+
+  NTV2VideoFormat configured_format = gst_ntv2_video_format_from_aja_format(
+      self->video_format_setting, quad_mode);
+  if (configured_format == NTV2_FORMAT_UNKNOWN) return FALSE;
+
+  detected_format =
+      gst_aja_src_map_detected_format(configured_format, detected_format);
+
+  NTV2VideoFormat effective_format =
+      quad_mode ? ::GetQuarterSizedVideoFormat(configured_format)
+                : configured_format;
+  return detected_format == effective_format ||
+         detected_format == configured_format;
+}
+
+// The lock bit is only meaningful for SDI inputs and only when the device
+// supports the SDI error checks. Otherwise the format sense is the only
+// available signal.
+static gboolean gst_aja_src_input_locked(GstAjaSrc* self,
+                                         NTV2InputSource input_source,
+                                         gboolean quad_mode) {
+  if (!self->device->device->IsSupported(kDeviceCanDoSDIErrorChecks))
+    return TRUE;
+
+  if (input_source < NTV2_INPUTSOURCE_SDI1 ||
+      input_source > NTV2_INPUTSOURCE_SDI8)
+    return TRUE;
+
+  NTV2Channel channel = ::NTV2InputSourceToChannel(input_source);
+  if (!self->device->device->GetSDILock(channel)) return FALSE;
+
+  if (quad_mode) {
+    for (int i = 1; i < 4; i++) {
+      if (!self->device->device->GetSDILock((NTV2Channel)(channel + i)))
+        return FALSE;
+    }
+  }
+
+  return TRUE;
+}
+
+// Read the current signal state from the input sense. Must be called with
+// GstAjaNtv2DeviceLocker.
+static gboolean gst_aja_src_read_signal(GstAjaSrc* self,
+                                        NTV2InputSource input_source,
+                                        gboolean quad_mode,
+                                        NTV2VideoFormat* detected_format,
+                                        guint32* vpid) {
+  NTV2VideoFormat format =
+      self->device->device->GetInputVideoFormat(input_source);
+  if (format == NTV2_FORMAT_UNKNOWN) return FALSE;
+
+  if (quad_mode) {
+    for (int i = 1; i < 4; i++) {
+      if (self->device->device->GetInputVideoFormat(
+              (NTV2InputSource)(input_source + i)) != format)
+        return FALSE;
+    }
+  }
+
+  if (!gst_aja_src_input_locked(self, input_source, quad_mode)) return FALSE;
+
+  if (!gst_aja_src_format_matches(self, format, quad_mode)) return FALSE;
+
+  ULWord vpid_a = 0;
+  ULWord vpid_b = 0;
+  self->device->device->ReadSDIInVPID(self->channel, vpid_a, vpid_b);
+
+  *detected_format = format;
+  *vpid = vpid_a;
+  return TRUE;
+}
+
+// Set the signal property. Must be called without queue_lock. Returns whether
+// the value changed.
+static gboolean gst_aja_src_set_signal(GstAjaSrc* self, gboolean signal) {
+  gboolean changed;
+
+  g_mutex_lock(&self->queue_lock);
+  changed = self->signal != signal;
+  self->signal = signal;
+  g_mutex_unlock(&self->queue_lock);
+
+  return changed;
+}
+
+typedef struct {
+  gboolean have_signal;
+  gboolean notify;
+  SignalLossReason reason;
+  NTV2VideoFormat detected_format;
+  guint32 vpid;
+} AjaSignalChange;
+
+// Runs on a helper thread so that neither the bus message nor the property
+// notify runs on the capture thread.
+static void gst_aja_src_notify_signal_change(GstObject* object,
+                                             gpointer user_data) {
+  GstAjaSrc* self = GST_AJA_SRC(object);
+  AjaSignalChange* change = (AjaSignalChange*)user_data;
+
+  if (!change->have_signal && change->reason == SIGNAL_LOSS_NO_INPUT) {
+    GST_ELEMENT_WARNING(GST_ELEMENT(self), RESOURCE, READ, ("Signal lost"),
+                        ("No input source was detected"));
+  } else {
+    GstAjaVideoFormat fmt =
+        gst_aja_video_format_from_ntv2_format(change->detected_format);
+    gchar* format_str = g_enum_to_string(GST_TYPE_AJA_VIDEO_FORMAT, fmt);
+    std::string format_string =
+        NTV2VideoFormatToString(change->detected_format);
+
+    if (change->have_signal) {
+      GST_ELEMENT_INFO_WITH_DETAILS(
+          GST_ELEMENT(self), RESOURCE, READ, ("Signal recovered"),
+          ("Input source detected"),
+          ("detected-format", G_TYPE_STRING, format_string.c_str(),
+           "gst-aja-format", G_TYPE_STRING, format_str, "vpid", G_TYPE_UINT,
+           change->vpid, NULL));
+    } else {
+      gchar* details;
+
+      if (change->reason == SIGNAL_LOSS_NO_FRAMES) {
+        details = g_strdup("No frames were captured");
+      } else if (change->reason == SIGNAL_LOSS_NOT_LOCKED) {
+        details = g_strdup("Input source was detected but not locked");
+      } else {
+        details = g_strdup_printf(
+            "Input source with different mode %s was detected", format_str);
+      }
+
+      GST_ELEMENT_WARNING_WITH_DETAILS(
+          GST_ELEMENT(self), RESOURCE, READ, ("Signal lost"), ("%s", details),
+          ("detected-format", G_TYPE_STRING, format_string.c_str(),
+           "gst-aja-format", G_TYPE_STRING, format_str, "vpid", G_TYPE_UINT,
+           change->vpid, NULL));
+      g_free(details);
+    }
+
+    g_free(format_str);
+  }
+
+  if (change->notify) g_object_notify(G_OBJECT(object), "signal");
+  g_free(change);
+}
+
 // Must be called with GstAjaNtv2DeviceLocker
-static gboolean gst_aja_src_configure(GstAjaSrc *self) {
+// signal_state: failing to detect a format before the first lock is normal.
+static gboolean gst_aja_src_configure(GstAjaSrc* self,
+                                      SignalState signal_state) {
   GST_DEBUG_OBJECT(self, "Starting");
 
-#define NEEDS_QUAD_MODE(self)                           \
-  (self->sdi_mode == GST_AJA_SDI_MODE_QUAD_LINK_SQD ||  \
-   self->sdi_mode == GST_AJA_SDI_MODE_QUAD_LINK_TSI ||  \
-   (self->input_source >= GST_AJA_INPUT_SOURCE_HDMI1 && \
-    self->input_source <= GST_AJA_INPUT_SOURCE_HDMI4))
-
-  self->quad_mode = NEEDS_QUAD_MODE(self);
-
-#undef NEEDS_QUAD_MODE
+  self->quad_mode = gst_aja_src_needs_quad_mode(self);
 
   if (self->quad_mode) {
     if (self->input_source != GST_AJA_INPUT_SOURCE_AUTO &&
@@ -699,45 +1044,18 @@ static gboolean gst_aja_src_configure(GstAjaSrc *self) {
   // HDMI can also be internally quad mode but it runs on a single channel.
   if (!(self->input_source >= GST_AJA_INPUT_SOURCE_HDMI1 &&
         self->input_source <= GST_AJA_INPUT_SOURCE_HDMI4)) {
-    if (self->channel < ::NTV2_CHANNEL5) {
-      self->device->device->GetQuadFrameEnable(had_quad_enabled,
-                                               ::NTV2_CHANNEL1);
-
-      // 12G UHD is also internally considered quad modes but they run on a
-      // single channel.
-      if (had_quad_enabled && ::NTV2DeviceCanDo12gRouting(self->device_id)) {
-        NTV2VideoFormat fmt =
-            self->device->device->GetInputVideoFormat(::NTV2_INPUTSOURCE_SDI1);
-        if (fmt >= NTV2_FORMAT_FIRST_UHD_TSI_DEF_FORMAT &&
-            fmt < NTV2_FORMAT_END_4K_TSI_DEF_FORMATS)
-          had_quad_enabled = false;
-      }
-
-      self->device->device->GetQuadQuadFrameEnable(had_quad_quad_enabled,
-                                                   ::NTV2_CHANNEL1);
-    } else {
-      self->device->device->GetQuadFrameEnable(had_quad_enabled,
-                                               ::NTV2_CHANNEL5);
-
-      // 12G UHD is also internally considered quad modes but they run on a
-      // single channel.
-      if (had_quad_enabled && ::NTV2DeviceCanDo12gRouting(self->device_id)) {
-        NTV2VideoFormat fmt =
-            self->device->device->GetInputVideoFormat(::NTV2_INPUTSOURCE_SDI5);
-        if (fmt >= NTV2_FORMAT_FIRST_UHD_TSI_DEF_FORMAT &&
-            fmt < NTV2_FORMAT_END_4K_TSI_DEF_FORMATS)
-          had_quad_enabled = false;
-      }
-
-      self->device->device->GetQuadQuadFrameEnable(had_quad_quad_enabled,
-                                                   ::NTV2_CHANNEL5);
-    }
+    // 6G/12G UHD/4K is also internally considered a quad mode but runs on a
+    // single channel, and that channel can just as well be an output or have
+    // no signal right now. So this can't be decided from the input signal on
+    // the first SDI input of the quad channels.
+    had_quad_enabled = gst_aja_ntv2_device_has_quad_link_enabled(
+        self->device, self->channel, &had_quad_quad_enabled);
   }
 
   // Stop any previously running quad mode, or other configurations on the
   // quad channels
   self->device->device->AutoCirculateStop(self->channel);
-  if (self->quad_mode || had_quad_enabled || had_quad_enabled) {
+  if (self->quad_mode || had_quad_enabled || had_quad_quad_enabled) {
     NTV2Channel quad_channel;
 
     if (self->channel < ::NTV2_CHANNEL5)
@@ -768,83 +1086,8 @@ static gboolean gst_aja_src_configure(GstAjaSrc *self) {
   NTV2VANCMode vanc_mode;
   NTV2InputSource input_source;
   NTV2OutputCrosspointID input_source_id;
-  switch (self->input_source) {
-    case GST_AJA_INPUT_SOURCE_AUTO:
-      input_source = ::NTV2ChannelToInputSource(self->channel);
-      input_source_id = ::GetSDIInputOutputXptFromChannel(self->channel, false);
-      vanc_mode = ::NTV2DeviceCanDoCustomAnc(self->device_id)
-                      ? ::NTV2_VANCMODE_OFF
-                      : ::NTV2_VANCMODE_TALL;
-      break;
-    case GST_AJA_INPUT_SOURCE_ANALOG1:
-      input_source = ::NTV2_INPUTSOURCE_ANALOG1;
-      input_source_id = ::NTV2_XptAnalogIn;
-      vanc_mode = ::NTV2_VANCMODE_TALL;
-      break;
-    case GST_AJA_INPUT_SOURCE_HDMI1:
-      input_source = ::NTV2_INPUTSOURCE_HDMI1;
-      input_source_id = ::NTV2_XptHDMIIn1;
-      vanc_mode = ::NTV2_VANCMODE_OFF;
-      break;
-    case GST_AJA_INPUT_SOURCE_HDMI2:
-      input_source = ::NTV2_INPUTSOURCE_HDMI2;
-      input_source_id = ::NTV2_XptHDMIIn2;
-      vanc_mode = ::NTV2_VANCMODE_OFF;
-      break;
-    case GST_AJA_INPUT_SOURCE_HDMI3:
-      input_source = ::NTV2_INPUTSOURCE_HDMI3;
-      input_source_id = ::NTV2_XptHDMIIn3;
-      vanc_mode = ::NTV2_VANCMODE_OFF;
-      break;
-    case GST_AJA_INPUT_SOURCE_HDMI4:
-      input_source = ::NTV2_INPUTSOURCE_HDMI4;
-      input_source_id = ::NTV2_XptHDMIIn4;
-      vanc_mode = ::NTV2_VANCMODE_OFF;
-      break;
-    case GST_AJA_INPUT_SOURCE_SDI1:
-      input_source = ::NTV2_INPUTSOURCE_SDI1;
-      input_source_id = ::NTV2_XptSDIIn1;
-      vanc_mode = ::NTV2_VANCMODE_TALL;
-      break;
-    case GST_AJA_INPUT_SOURCE_SDI2:
-      input_source = ::NTV2_INPUTSOURCE_SDI2;
-      input_source_id = ::NTV2_XptSDIIn2;
-      vanc_mode = ::NTV2_VANCMODE_TALL;
-      break;
-    case GST_AJA_INPUT_SOURCE_SDI3:
-      input_source = ::NTV2_INPUTSOURCE_SDI3;
-      input_source_id = ::NTV2_XptSDIIn3;
-      vanc_mode = ::NTV2_VANCMODE_TALL;
-      break;
-    case GST_AJA_INPUT_SOURCE_SDI4:
-      input_source = ::NTV2_INPUTSOURCE_SDI4;
-      input_source_id = ::NTV2_XptSDIIn4;
-      vanc_mode = ::NTV2_VANCMODE_TALL;
-      break;
-    case GST_AJA_INPUT_SOURCE_SDI5:
-      input_source = ::NTV2_INPUTSOURCE_SDI5;
-      input_source_id = ::NTV2_XptSDIIn5;
-      vanc_mode = ::NTV2_VANCMODE_TALL;
-      break;
-    case GST_AJA_INPUT_SOURCE_SDI6:
-      input_source = ::NTV2_INPUTSOURCE_SDI6;
-      input_source_id = ::NTV2_XptSDIIn6;
-      vanc_mode = ::NTV2_VANCMODE_TALL;
-      break;
-    case GST_AJA_INPUT_SOURCE_SDI7:
-      input_source = ::NTV2_INPUTSOURCE_SDI7;
-      input_source_id = ::NTV2_XptSDIIn7;
-      vanc_mode = ::NTV2_VANCMODE_TALL;
-      break;
-    case GST_AJA_INPUT_SOURCE_SDI8:
-      input_source = ::NTV2_INPUTSOURCE_SDI8;
-      input_source_id = ::NTV2_XptSDIIn8;
-      vanc_mode = ::NTV2_VANCMODE_TALL;
-      break;
-    default:
-      g_assert_not_reached();
-      break;
-  }
+  gst_aja_src_get_input_config(self, &input_source, &input_source_id,
+                               &vanc_mode);
 
   self->configured_input_source = input_source;
 
@@ -873,7 +1116,10 @@ static gboolean gst_aja_src_configure(GstAjaSrc *self) {
     self->video_format = self->device->device->GetInputVideoFormat(
         self->configured_input_source);
     if (self->video_format == NTV2_FORMAT_UNKNOWN) {
-      GST_ERROR_OBJECT(self, "Input video format not detected");
+      if (signal_state == SIGNAL_STATE_PRESENT)
+        GST_ERROR_OBJECT(self, "Input video format not detected");
+      else
+        GST_INFO_OBJECT(self, "Input video format not detected yet");
       return TRUE;
     }
     std::string configured_string = NTV2VideoFormatToString(self->video_format);
@@ -895,8 +1141,8 @@ static gboolean gst_aja_src_configure(GstAjaSrc *self) {
     return FALSE;
   }
 
-  gst_video_info_from_ntv2_video_format(&self->configured_info,
-                                        self->video_format);
+  gst_video_info_from_ntv2_video_format(
+      &self->configured_info, self->video_format, self->frame_buffer_format);
 
   if (self->quad_mode) {
     if (self->input_source >= GST_AJA_INPUT_SOURCE_HDMI1 &&
@@ -974,17 +1220,21 @@ static gboolean gst_aja_src_configure(GstAjaSrc *self) {
     return FALSE;
   }
 
-  if (!::NTV2DeviceCanDoFrameBufferFormat(self->device_id,
-                                          ::NTV2_FBF_10BIT_YCBCR)) {
-    GST_ERROR_OBJECT(self, "Device does not support frame buffer format %d",
-                     (int)::NTV2_FBF_10BIT_YCBCR);
+  if (!::NTV2DeviceCanDoFrameBufferFormat(
+          self->device_id,
+          gst_aja_frame_buffer_format_to_fbf(self->frame_buffer_format))) {
+    GST_ERROR_OBJECT(
+        self, "Device does not support frame buffer format %d",
+        (int)gst_aja_frame_buffer_format_to_fbf(self->frame_buffer_format));
     return FALSE;
   }
 
-  if (!self->device->device->SetFrameBufferFormat(self->channel,
-                                                  ::NTV2_FBF_10BIT_YCBCR)) {
-    GST_ERROR_OBJECT(self, "Failed configuring frame buffer format %d",
-                     (int)::NTV2_FBF_10BIT_YCBCR);
+  if (!self->device->device->SetFrameBufferFormat(
+          self->channel,
+          gst_aja_frame_buffer_format_to_fbf(self->frame_buffer_format))) {
+    GST_ERROR_OBJECT(
+        self, "Failed configuring frame buffer format %d",
+        (int)gst_aja_frame_buffer_format_to_fbf(self->frame_buffer_format));
     return FALSE;
   }
 
@@ -1010,7 +1260,8 @@ static gboolean gst_aja_src_configure(GstAjaSrc *self) {
   if (self->quad_mode) {
     for (int i = 1; i < 4; i++)
       self->device->device->SetFrameBufferFormat(
-          (NTV2Channel)(self->channel + i), ::NTV2_FBF_10BIT_YCBCR);
+          (NTV2Channel)(self->channel + i),
+          gst_aja_frame_buffer_format_to_fbf(self->frame_buffer_format));
   }
 
   self->device->device->DMABufferAutoLock(false, true, 0);
@@ -1507,10 +1758,12 @@ static gboolean gst_aja_src_configure(GstAjaSrc *self) {
   self->device->device->SetRP188SourceFilter(self->channel, 0xff);
 
   guint video_buffer_size = ::GetVideoActiveSize(
-      self->video_format, ::NTV2_FBF_10BIT_YCBCR, self->vanc_mode);
+      self->video_format,
+      gst_aja_frame_buffer_format_to_fbf(self->frame_buffer_format),
+      self->vanc_mode);
 
   self->buffer_pool = gst_buffer_pool_new();
-  GstStructure *config = gst_buffer_pool_get_config(self->buffer_pool);
+  GstStructure* config = gst_buffer_pool_get_config(self->buffer_pool);
   gst_buffer_pool_config_set_params(config, NULL, video_buffer_size,
                                     2 * self->queue_size, 0);
   gst_buffer_pool_config_set_allocator(config, self->allocator, NULL);
@@ -1527,10 +1780,26 @@ static gboolean gst_aja_src_configure(GstAjaSrc *self) {
   gst_buffer_pool_set_config(self->audio_buffer_pool, config);
   gst_buffer_pool_set_active(self->audio_buffer_pool, TRUE);
 
-  guint anc_buffer_size = 8 * 1024;
-
   if (self->vanc_mode == ::NTV2_VANCMODE_OFF &&
       ::NTV2DeviceCanDoCustomAnc(self->device_id)) {
+    // The ANC region can be larger than 8 KiB (e.g. 16 KiB per field on IoIP
+    // cards), so size the buffers from the device like ntv2capture does.
+    ULWord anc_offset = 0, field1_size = 0, field2_size = 0;
+    if (!self->device->device->GetAncRegionOffsetAndSize(
+            anc_offset, field1_size, ::NTV2_AncRgn_Field1))
+      field1_size = 0;
+    if (!self->device->device->GetAncRegionOffsetAndSize(
+            anc_offset, field2_size, ::NTV2_AncRgn_Field2))
+      field2_size = 0;
+
+    guint anc_buffer_size = MAX(field1_size, field2_size);
+    if (anc_buffer_size == 0) {
+      GST_WARNING_OBJECT(
+          self, "Failed to query the device ANC region sizes, using 8 KiB");
+      anc_buffer_size = 8 * 1024;
+    }
+    GST_DEBUG_OBJECT(self, "Using %u byte ANC buffers", anc_buffer_size);
+
     self->anc_buffer_pool = gst_buffer_pool_new();
     config = gst_buffer_pool_get_config(self->anc_buffer_pool);
     gst_buffer_pool_config_set_params(
@@ -1552,11 +1821,33 @@ static gboolean gst_aja_src_configure(GstAjaSrc *self) {
   return TRUE;
 }
 
-static gboolean gst_aja_src_start(GstAjaSrc *self) {
+static gboolean gst_aja_src_start(GstAjaSrc* self) {
   GST_DEBUG_OBJECT(self, "Starting");
 
   self->video_format = NTV2_FORMAT_UNKNOWN;
-  self->signal = FALSE;
+  if (gst_aja_src_set_signal(self, FALSE))
+    g_object_notify(G_OBJECT(self), "signal");
+
+  // The device is open but not configured yet. Read the input sense now so
+  // the property is valid before the application can read it.
+  {
+    GstAjaNtv2DeviceLocker locker(self->device);
+
+    NTV2InputSource input_source;
+    NTV2OutputCrosspointID input_source_id;
+    NTV2VANCMode vanc_mode;
+    gst_aja_src_get_input_config(self, &input_source, &input_source_id,
+                                 &vanc_mode);
+
+    const gboolean quad_mode = gst_aja_src_needs_quad_mode(self);
+    NTV2VideoFormat detected_format;
+    guint32 vpid;
+    if (gst_aja_src_read_signal(self, input_source, quad_mode, &detected_format,
+                                &vpid)) {
+      if (gst_aja_src_set_signal(self, TRUE))
+        g_object_notify(G_OBJECT(self), "signal");
+    }
+  }
 
   self->capture_thread = new AJAThread();
   self->capture_thread->Attach(capture_thread_func, self);
@@ -1572,8 +1863,8 @@ static gboolean gst_aja_src_start(GstAjaSrc *self) {
   return TRUE;
 }
 
-static gboolean gst_aja_src_stop(GstAjaSrc *self) {
-  QueueItem *item;
+static gboolean gst_aja_src_stop(GstAjaSrc* self) {
+  QueueItem* item;
 
   GST_DEBUG_OBJECT(self, "Stopping");
 
@@ -1596,10 +1887,15 @@ static gboolean gst_aja_src_stop(GstAjaSrc *self) {
   self->configured_audio_channels = 0;
   GST_OBJECT_UNLOCK(self);
 
-  while ((item = (QueueItem *)gst_vec_deque_pop_head_struct(self->queue))) {
+  while ((item = (QueueItem*)gst_vec_deque_pop_head_struct(self->queue))) {
     queue_item_clear(item);
   }
   self->queue_num_frames = 0;
+
+  // QoS statistics count frames since the last state change to READY.
+  // Flushing does not reset them.
+  self->qos_processed = 0;
+  self->qos_dropped = 0;
 
   if (self->buffer_pool) {
     gst_buffer_pool_set_active(self->buffer_pool, FALSE);
@@ -1618,10 +1914,8 @@ static gboolean gst_aja_src_stop(GstAjaSrc *self) {
 
   self->video_format = NTV2_FORMAT_UNKNOWN;
 
-  if (self->signal) {
-    self->signal = FALSE;
+  if (gst_aja_src_set_signal(self, FALSE))
     g_object_notify(G_OBJECT(self), "signal");
-  }
 
   GST_DEBUG_OBJECT(self, "Stopped");
 
@@ -1629,12 +1923,14 @@ static gboolean gst_aja_src_stop(GstAjaSrc *self) {
 }
 
 static GstStateChangeReturn gst_aja_src_change_state(
-    GstElement *element, GstStateChange transition) {
-  GstAjaSrc *self = GST_AJA_SRC(element);
+    GstElement* element, GstStateChange transition) {
+  GstAjaSrc* self = GST_AJA_SRC(element);
   GstStateChangeReturn ret;
 
   switch (transition) {
     case GST_STATE_CHANGE_NULL_TO_READY:
+      self->qos_processed = 0;
+      self->qos_dropped = 0;
       if (!gst_aja_src_open(self)) return GST_STATE_CHANGE_FAILURE;
       break;
     case GST_STATE_CHANGE_READY_TO_PAUSED:
@@ -1675,37 +1971,38 @@ static GstStateChangeReturn gst_aja_src_change_state(
   return ret;
 }
 
-static GstClock *gst_aja_src_provide_clock(GstElement *element) {
-  GstAjaSrc *self = GST_AJA_SRC(element);
+static GstClock* gst_aja_src_provide_clock(GstElement* element) {
+  GstAjaSrc* self = GST_AJA_SRC(element);
 
   return GST_CLOCK(gst_object_ref(self->clock));
 }
 
-static GstCaps *gst_aja_src_get_caps(GstBaseSrc *bsrc, GstCaps *filter) {
-  GstAjaSrc *self = GST_AJA_SRC(bsrc);
-  GstCaps *caps;
+static GstCaps* gst_aja_src_get_caps(GstBaseSrc* bsrc, GstCaps* filter) {
+  GstAjaSrc* self = GST_AJA_SRC(bsrc);
+  GstCaps* caps;
 
   if (self->device) {
-    caps = gst_ntv2_supported_caps(self->device_id);
+    caps = gst_ntv2_supported_caps(self->device_id, self->frame_buffer_format);
   } else {
-    caps = gst_pad_get_pad_template_caps(GST_BASE_SRC_PAD(self));
+    caps =
+        gst_ntv2_supported_caps(DEVICE_ID_INVALID, self->frame_buffer_format);
   }
 
   // Intersect with the configured video format if any to constrain the caps
   // further.
   if (self->video_format_setting != GST_AJA_VIDEO_FORMAT_AUTO) {
-    GstCaps *configured_caps =
-        gst_aja_video_format_to_caps(self->video_format_setting);
+    GstCaps* configured_caps = gst_aja_video_format_to_caps(
+        self->video_format_setting, self->frame_buffer_format);
 
     if (configured_caps) {
-      GstCaps *tmp;
+      GstCaps* tmp;
 
       // Remove pixel-aspect-ratio from the configured caps to allow for both
       // widescreen and non-widescreen PAL/NTSC. It's added back by the
       // template caps above when intersecting.
       guint n = gst_caps_get_size(configured_caps);
       for (guint i = 0; i < n; i++) {
-        GstStructure *s = gst_caps_get_structure(configured_caps, i);
+        GstStructure* s = gst_caps_get_structure(configured_caps, i);
 
         gst_structure_remove_fields(s, "pixel-aspect-ratio", NULL);
       }
@@ -1718,7 +2015,7 @@ static GstCaps *gst_aja_src_get_caps(GstBaseSrc *bsrc, GstCaps *filter) {
   }
 
   if (filter) {
-    GstCaps *tmp =
+    GstCaps* tmp =
         gst_caps_intersect_full(filter, caps, GST_CAPS_INTERSECT_FIRST);
     gst_caps_unref(caps);
     caps = tmp;
@@ -1727,8 +2024,8 @@ static GstCaps *gst_aja_src_get_caps(GstBaseSrc *bsrc, GstCaps *filter) {
   return caps;
 }
 
-static gboolean gst_aja_src_query(GstBaseSrc *bsrc, GstQuery *query) {
-  GstAjaSrc *self = GST_AJA_SRC(bsrc);
+static gboolean gst_aja_src_query(GstBaseSrc* bsrc, GstQuery* query) {
+  GstAjaSrc* self = GST_AJA_SRC(bsrc);
   gboolean ret = TRUE;
 
   switch (GST_QUERY_TYPE(query)) {
@@ -1756,8 +2053,8 @@ static gboolean gst_aja_src_query(GstBaseSrc *bsrc, GstQuery *query) {
   }
 }
 
-static gboolean gst_aja_src_unlock(GstBaseSrc *bsrc) {
-  GstAjaSrc *self = GST_AJA_SRC(bsrc);
+static gboolean gst_aja_src_unlock(GstBaseSrc* bsrc) {
+  GstAjaSrc* self = GST_AJA_SRC(bsrc);
 
   g_mutex_lock(&self->queue_lock);
   self->flushing = TRUE;
@@ -1767,8 +2064,8 @@ static gboolean gst_aja_src_unlock(GstBaseSrc *bsrc) {
   return TRUE;
 }
 
-static gboolean gst_aja_src_unlock_stop(GstBaseSrc *bsrc) {
-  GstAjaSrc *self = GST_AJA_SRC(bsrc);
+static gboolean gst_aja_src_unlock_stop(GstBaseSrc* bsrc) {
+  GstAjaSrc* self = GST_AJA_SRC(bsrc);
 
   g_mutex_lock(&self->queue_lock);
   self->flushing = FALSE;
@@ -1777,10 +2074,11 @@ static gboolean gst_aja_src_unlock_stop(GstBaseSrc *bsrc) {
   return TRUE;
 }
 
-static GstFlowReturn gst_aja_src_create(GstPushSrc *psrc, GstBuffer **buffer) {
-  GstAjaSrc *self = GST_AJA_SRC(psrc);
+static GstFlowReturn gst_aja_src_create(GstPushSrc* psrc, GstBuffer** buffer) {
+  GstAjaSrc* self = GST_AJA_SRC(psrc);
   GstFlowReturn flow_ret = GST_FLOW_OK;
   QueueItem item = {QUEUE_ITEM_TYPE_DUMMY};
+  guint64 processed, dropped;
 
 next_item:
   item.type = QUEUE_ITEM_TYPE_DUMMY;
@@ -1796,77 +2094,53 @@ next_item:
     return GST_FLOW_FLUSHING;
   }
 
-  item = *(QueueItem *)gst_vec_deque_pop_head_struct(self->queue);
+  item = *(QueueItem*)gst_vec_deque_pop_head_struct(self->queue);
   if (item.type == QUEUE_ITEM_TYPE_FRAME) {
     self->queue_num_frames -= 1;
+    // Only count a frame as processed once it was removed from the queue,
+    // while it is in there the capture thread may still drop it on overrun.
+    self->qos_processed += GST_BUFFER_DURATION(item.frame.video_buffer);
   }
+  processed = self->qos_processed;
+  dropped = self->qos_dropped;
   g_mutex_unlock(&self->queue_lock);
 
   switch (item.type) {
     case QUEUE_ITEM_TYPE_DUMMY:
       queue_item_clear(&item);
       goto next_item;
-    case QUEUE_ITEM_TYPE_SIGNAL_CHANGE:
-      // These are already only produced when signal status is changing
-      if (item.signal_change.have_signal) {
-        GstAjaVideoFormat fmt = gst_aja_video_format_from_ntv2_format(
-            item.signal_change.detected_format);
-        gchar *format_str = g_enum_to_string(GST_TYPE_AJA_VIDEO_FORMAT, fmt);
-        std::string format_string =
-            NTV2VideoFormatToString(item.signal_change.detected_format);
-        GST_ELEMENT_INFO_WITH_DETAILS(
-            GST_ELEMENT(self), RESOURCE, READ, ("Signal recovered"),
-            ("Input source detected"),
-            ("detected-format", G_TYPE_STRING, format_string.c_str(),
-             "gst-aja-format", G_TYPE_STRING, format_str, "vpid", G_TYPE_UINT,
-             item.signal_change.vpid, NULL));
-        self->signal = TRUE;
-        g_object_notify(G_OBJECT(self), "signal");
-        g_free(format_str);
-      } else if (!item.signal_change.have_signal) {
-        if (item.signal_change.detected_format != ::NTV2_FORMAT_UNKNOWN) {
-          GstAjaVideoFormat fmt = gst_aja_video_format_from_ntv2_format(
-              item.signal_change.detected_format);
-          gchar *format_str = g_enum_to_string(GST_TYPE_AJA_VIDEO_FORMAT, fmt);
-          std::string format_string =
-              NTV2VideoFormatToString(item.signal_change.detected_format);
-          GST_ELEMENT_WARNING_WITH_DETAILS(
-              GST_ELEMENT(self), RESOURCE, READ, ("Signal lost"),
-              ("Input source with different mode %s was detected", format_str),
-              ("detected-format", G_TYPE_STRING, format_string.c_str(),
-               "gst-aja-format", G_TYPE_STRING, format_str, "vpid", G_TYPE_UINT,
-               item.signal_change.vpid, NULL));
-          g_free(format_str);
-        } else {
-          GST_ELEMENT_WARNING(GST_ELEMENT(self), RESOURCE, READ,
-                              ("Signal lost"),
-                              ("No input source was detected"));
-        }
-        self->signal = FALSE;
-        g_object_notify(G_OBJECT(self), "signal");
-      }
-      queue_item_clear(&item);
-      goto next_item;
     case QUEUE_ITEM_TYPE_ERROR:
       GST_ERROR_OBJECT(self, "Stopping because of error on capture thread");
       gst_element_post_message(GST_ELEMENT(self),
-                               (GstMessage *)g_steal_pointer(&item.error.msg));
+                               (GstMessage*)g_steal_pointer(&item.error.msg));
       queue_item_clear(&item);
       return GST_FLOW_ERROR;
-    case QUEUE_ITEM_TYPE_FRAMES_DROPPED:
-      GST_WARNING_OBJECT(
-          self, "Dropped frames from %" GST_TIME_FORMAT " to %" GST_TIME_FORMAT,
-          GST_TIME_ARGS(item.frames_dropped.timestamp_start),
-          GST_TIME_ARGS(item.frames_dropped.timestamp_end));
-      gst_element_post_message(
-          GST_ELEMENT(self),
-          gst_message_new_qos(GST_OBJECT_CAST(self), TRUE, GST_CLOCK_TIME_NONE,
-                              GST_CLOCK_TIME_NONE,
-                              item.frames_dropped.timestamp_start,
-                              item.frames_dropped.timestamp_end -
-                                  item.frames_dropped.timestamp_start));
+    case QUEUE_ITEM_TYPE_FRAMES_DROPPED: {
+      if (item.frames_dropped.driver_side) {
+        GST_WARNING_OBJECT(
+            self,
+            "The input device dropped frames from %" GST_TIME_FORMAT
+            " to %" GST_TIME_FORMAT,
+            GST_TIME_ARGS(item.frames_dropped.timestamp_start),
+            GST_TIME_ARGS(item.frames_dropped.timestamp_end));
+      } else {
+        GST_WARNING_OBJECT(
+            self,
+            "The element queue dropped frames from %" GST_TIME_FORMAT
+            " to %" GST_TIME_FORMAT,
+            GST_TIME_ARGS(item.frames_dropped.timestamp_start),
+            GST_TIME_ARGS(item.frames_dropped.timestamp_end));
+      }
+      GstMessage* msg = gst_message_new_qos(
+          GST_OBJECT_CAST(self), TRUE, item.frames_dropped.timestamp_start,
+          GST_CLOCK_TIME_NONE, item.frames_dropped.timestamp_start,
+          item.frames_dropped.timestamp_end -
+              item.frames_dropped.timestamp_start);
+      gst_message_set_qos_stats(msg, GST_FORMAT_TIME, processed, dropped);
+      gst_element_post_message(GST_ELEMENT(self), msg);
       queue_item_clear(&item);
       goto next_item;
+    }
     case QUEUE_ITEM_TYPE_FRAME:
       // fall through below
       break;
@@ -1874,12 +2148,7 @@ next_item:
 
   g_assert(item.type == QUEUE_ITEM_TYPE_FRAME);
 
-  if (!self->signal) {
-    self->signal = TRUE;
-    g_object_notify(G_OBJECT(self), "signal");
-  }
-
-  *buffer = (GstBuffer *)g_steal_pointer(&item.frame.video_buffer);
+  *buffer = (GstBuffer*)g_steal_pointer(&item.frame.video_buffer);
   gst_buffer_add_aja_audio_meta(*buffer, item.frame.audio_buffer);
   gst_clear_buffer(&item.frame.audio_buffer);
 
@@ -1962,8 +2231,10 @@ next_item:
   } else if (self->vanc_mode != ::NTV2_VANCMODE_OFF) {
     GstMapInfo map;
 
-    NTV2FormatDescriptor format_desc(self->video_format, ::NTV2_FBF_10BIT_YCBCR,
-                                     self->vanc_mode);
+    NTV2FormatDescriptor format_desc(
+        self->video_format,
+        gst_aja_frame_buffer_format_to_fbf(self->frame_buffer_format),
+        self->vanc_mode);
 
     gst_buffer_map(*buffer, &map, GST_MAP_READ);
     NTV2_POINTER ptr(map.data, map.size);
@@ -1992,7 +2263,7 @@ next_item:
   bool have_cea608 = false;
   bool have_cea708 = false;
   for (guint32 i = 0; i < n_vanc_packets; i++) {
-    AJAAncillaryData *packet = anc_packets.GetAncillaryDataAtIndex(i);
+    AJAAncillaryData* packet = anc_packets.GetAncillaryDataAtIndex(i);
 
     if (packet->GetDID() == AJAAncillaryData_Cea608_Vanc_DID &&
         packet->GetSID() == AJAAncillaryData_Cea608_Vanc_SID &&
@@ -2042,7 +2313,7 @@ next_item:
   bool aspect_ratio_flag = false;
   bool have_afd_bar = false;
   for (guint32 i = 0; i < n_vanc_packets; i++) {
-    AJAAncillaryData *packet = anc_packets.GetAncillaryDataAtIndex(i);
+    AJAAncillaryData* packet = anc_packets.GetAncillaryDataAtIndex(i);
 
     if (want_cea608 && packet->GetDID() == AJAAncillaryData_Cea608_Vanc_DID &&
         packet->GetSID() == AJAAncillaryData_Cea608_Vanc_SID &&
@@ -2067,7 +2338,7 @@ next_item:
           packet->GetPayloadByteCount());
     } else if (packet->GetDID() == 0x41 && packet->GetSID() == 0x05 &&
                packet->GetPayloadData() && packet->GetPayloadByteCount() == 8) {
-      const guint8 *data = packet->GetPayloadData();
+      const guint8* data = packet->GetPayloadData();
 
       have_afd_bar = true;
       aspect_ratio_flag = (data[0] >> 2) & 0x1;
@@ -2104,7 +2375,7 @@ next_item:
     // Skip non-SMPTE 291M ancillary data
     if (packet->GetDataCoding() != AJAAncillaryDataCoding_Digital) continue;
 
-    const guint8 *in_data = packet->GetPayloadData();
+    const guint8* in_data = packet->GetPayloadData();
     guint data_count = packet->GetDC();
 
     guint16 line_number = packet->GetLocationLineNumber();
@@ -2121,7 +2392,7 @@ next_item:
                      "Adding ANC meta for %s (%04x) at (%u,%u) of size %u",
                      packet->IDAsString().c_str(), packet->GetDIDSID(),
                      line_number, horiz_offset, data_count);
-    GstAncillaryMeta *anc_meta = gst_buffer_add_ancillary_meta(*buffer);
+    GstAncillaryMeta* anc_meta = gst_buffer_add_ancillary_meta(*buffer);
 
     anc_meta->c_not_y_channel = packet->IsChromaChannel();
     anc_meta->line = line_number;
@@ -2134,7 +2405,7 @@ next_item:
 
     anc_meta->data_count = AJAAncillaryData::AddEvenParity(data_count);
 
-    guint16 *data = g_new(guint16, packet->GetDC());
+    guint16* data = g_new(guint16, packet->GetDC());
     for (guint i = 0; i < data_count; i++) {
       data[i] = AJAAncillaryData::AddEvenParity(in_data[i]);
     }
@@ -2155,8 +2426,8 @@ next_item:
       GST_TRACE_OBJECT(self, "Got valid VPID %s", os.str().c_str());
     }
 
-    if (gst_video_info_from_ntv2_video_format(&info,
-                                              item.frame.detected_format)) {
+    if (gst_video_info_from_ntv2_video_format(&info, item.frame.detected_format,
+                                              self->frame_buffer_format)) {
       switch (vpid.GetTransferCharacteristics()) {
         default:
         case NTV2_VPID_TC_SDR_TV:
@@ -2217,8 +2488,8 @@ next_item:
   } else {
     GstVideoInfo info;
 
-    if (gst_video_info_from_ntv2_video_format(&info,
-                                              item.frame.detected_format)) {
+    if (gst_video_info_from_ntv2_video_format(&info, item.frame.detected_format,
+                                              self->frame_buffer_format)) {
       // Widescreen PAL/NTSC
       if (aspect_ratio_flag && info.height == 486) {
         info.par_n = 40;
@@ -2250,7 +2521,7 @@ next_item:
   }
 
   if (caps_changed) {
-    GstCaps *caps = gst_video_info_to_caps(&self->current_info);
+    GstCaps* caps = gst_video_info_to_caps(&self->current_info);
     gst_caps_set_simple(caps, "audio-channels", G_TYPE_INT,
                         self->configured_audio_channels, NULL);
     GST_DEBUG_OBJECT(self, "Configuring caps %" GST_PTR_FORMAT, caps);
@@ -2276,43 +2547,198 @@ next_item:
   return flow_ret;
 }
 
-#define AJA_SRC_ERROR(el, domain, code, text, debug)                        \
-  G_STMT_START {                                                            \
-    gchar *__txt = _gst_element_error_printf text;                          \
-    gchar *__dbg = _gst_element_error_printf debug;                         \
-    GstMessage *__msg;                                                      \
-    GError *__err;                                                          \
-    gchar *__name, *__fmt_dbg;                                              \
-    if (__txt) GST_WARNING_OBJECT(el, "error: %s", __txt);                  \
-    if (__dbg) GST_WARNING_OBJECT(el, "error: %s", __dbg);                  \
-    if (!__txt)                                                             \
-      __txt = gst_error_get_message(GST_##domain##_ERROR,                   \
-                                    GST_##domain##_ERROR_##code);           \
-    __err = g_error_new_literal(GST_##domain##_ERROR,                       \
-                                GST_##domain##_ERROR_##code, __txt);        \
-    __name = gst_object_get_path_string(GST_OBJECT_CAST(el));               \
-    if (__dbg)                                                              \
-      __fmt_dbg = g_strdup_printf("%s(%d): %s (): %s:\n%s", __FILE__,       \
-                                  __LINE__, GST_FUNCTION, __name, __dbg);   \
-    else                                                                    \
-      __fmt_dbg = g_strdup_printf("%s(%d): %s (): %s", __FILE__, __LINE__,  \
-                                  GST_FUNCTION, __name);                    \
-    g_free(__name);                                                         \
-    g_free(__dbg);                                                          \
-    __msg = gst_message_new_error(GST_OBJECT(el), __err, __fmt_dbg);        \
-    QueueItem item = {QUEUE_ITEM_TYPE_ERROR};                               \
-    item.error = { __msg };                                                 \
-    gst_vec_deque_push_tail_struct(el->queue, &item);                       \
-    g_cond_signal(&el->queue_cond);                                         \
-  }                                                                         \
+#define AJA_SRC_ERROR(el, domain, code, text, debug)                       \
+  G_STMT_START {                                                           \
+    gchar* __txt = _gst_element_error_printf text;                         \
+    gchar* __dbg = _gst_element_error_printf debug;                        \
+    GstMessage* __msg;                                                     \
+    GError* __err;                                                         \
+    gchar *__name, *__fmt_dbg;                                             \
+    if (__txt) GST_WARNING_OBJECT(el, "error: %s", __txt);                 \
+    if (__dbg) GST_WARNING_OBJECT(el, "error: %s", __dbg);                 \
+    if (!__txt)                                                            \
+      __txt = gst_error_get_message(GST_##domain##_ERROR,                  \
+                                    GST_##domain##_ERROR_##code);          \
+    __err = g_error_new_literal(GST_##domain##_ERROR,                      \
+                                GST_##domain##_ERROR_##code, __txt);       \
+    __name = gst_object_get_path_string(GST_OBJECT_CAST(el));              \
+    if (__dbg)                                                             \
+      __fmt_dbg = g_strdup_printf("%s(%d): %s (): %s:\n%s", __FILE__,      \
+                                  __LINE__, GST_FUNCTION, __name, __dbg);  \
+    else                                                                   \
+      __fmt_dbg = g_strdup_printf("%s(%d): %s (): %s", __FILE__, __LINE__, \
+                                  GST_FUNCTION, __name);                   \
+    g_free(__name);                                                        \
+    g_free(__dbg);                                                         \
+    __msg = gst_message_new_error(GST_OBJECT(el), __err, __fmt_dbg);       \
+    QueueItem item = {QUEUE_ITEM_TYPE_ERROR};                              \
+    item.error = {__msg};                                                  \
+    gst_vec_deque_push_tail_struct(el->queue, &item);                      \
+    g_cond_signal(&el->queue_cond);                                        \
+  }                                                                        \
   G_STMT_END;
 
-static void capture_thread_func(AJAThread *thread, void *data) {
-  GstAjaSrc *self = GST_AJA_SRC(data);
-  GstClock *clock = NULL;
-  GstClock *real_time_clock;
+// The capture loop wakes at the input's vertical interrupt rate when locked
+// and only at the interrupt timeout when there is no signal, so a new state
+// has to hold for a wall-clock time rather than a number of iterations.
+#define SIGNAL_PRESENT_HOLD_US (100 * G_TIME_SPAN_MILLISECOND)
+#define SIGNAL_ABSENT_HOLD_US (300 * G_TIME_SPAN_MILLISECOND)
+
+// Signal state of the input as tracked and notified by the capture thread.
+// The candidate state has to hold before it is notified, and the detected
+// input is part of it so that a change of it is notified while the signal
+// stays absent.
+typedef struct {
+  SignalState state;
+  gboolean candidate_present;
+  SignalLossReason candidate_reason;
+  NTV2VideoFormat candidate_format;
+  guint32 candidate_vpid;
+  gint64 candidate_since;
+  // The input the last absent notification was about.
+  SignalLossReason notified_reason;
+  NTV2VideoFormat notified_format;
+  guint32 notified_vpid;
+  // Whether the first frame after a signal recovery still needs the timestamp
+  // reset and frame dropping.
+  gboolean pending_recovery;
+  // The input sense can report a valid signal while no frames are
+  // transferred. The signal stays absent until frames arrive again.
+  gboolean waiting_for_frames;
+} SignalTracker;
+
+static void gst_aja_src_signal_tracker_reset(SignalTracker* tracker) {
+  tracker->state = SIGNAL_STATE_UNKNOWN;
+  tracker->candidate_present = FALSE;
+  tracker->candidate_reason = SIGNAL_LOSS_NONE;
+  tracker->candidate_format = ::NTV2_FORMAT_UNKNOWN;
+  tracker->candidate_vpid = 0;
+  tracker->candidate_since = 0;
+  tracker->notified_reason = SIGNAL_LOSS_NONE;
+  tracker->notified_format = ::NTV2_FORMAT_UNKNOWN;
+  tracker->notified_vpid = 0;
+  tracker->pending_recovery = FALSE;
+  tracker->waiting_for_frames = FALSE;
+}
+
+// Update the signal state with hysteresis and return what is to be notified
+// now. Must be called with queue_lock held. A state is only notified once it
+// held for the respective hold time, and the first observation after a reset
+// is always notified, also when there is no signal.
+static SignalTransition gst_aja_src_update_signal_state(
+    SignalTracker* tracker, gboolean present, SignalLossReason reason,
+    NTV2VideoFormat detected_format, guint32 vpid) {
+  const gint64 now = g_get_monotonic_time();
+
+  gboolean changed =
+      present != tracker->candidate_present ||
+      (!present && (reason != tracker->candidate_reason ||
+                    detected_format != tracker->candidate_format ||
+                    vpid != tracker->candidate_vpid));
+  if (changed) {
+    tracker->candidate_present = present;
+    tracker->candidate_reason = present ? SIGNAL_LOSS_NONE : reason;
+    tracker->candidate_format =
+        present ? ::NTV2_FORMAT_UNKNOWN : detected_format;
+    tracker->candidate_vpid = present ? 0 : vpid;
+    tracker->candidate_since = now;
+  } else if (tracker->candidate_since == 0) {
+    tracker->candidate_since = now;
+  }
+
+  if (present) {
+    if (tracker->state == SIGNAL_STATE_PRESENT) return SIGNAL_TRANSITION_NONE;
+
+    if (tracker->state == SIGNAL_STATE_ABSENT) tracker->pending_recovery = TRUE;
+
+    if (now - tracker->candidate_since < SIGNAL_PRESENT_HOLD_US)
+      return SIGNAL_TRANSITION_NONE;
+
+    tracker->state = SIGNAL_STATE_PRESENT;
+    tracker->candidate_since = 0;
+    return SIGNAL_TRANSITION_PRESENT;
+  }
+
+  // An absent observation means that no recovery is in flight anymore, even
+  // if the present candidate was seen before the hold expired.
+  tracker->pending_recovery = FALSE;
+
+  // Recovery waits for frames from the signal loss on, the capture loop
+  // clears this again once frames arrive.
+  tracker->waiting_for_frames = TRUE;
+
+  if (now - tracker->candidate_since < SIGNAL_ABSENT_HOLD_US)
+    return SIGNAL_TRANSITION_NONE;
+
+  if (tracker->state == SIGNAL_STATE_ABSENT) {
+    if (reason == tracker->notified_reason &&
+        detected_format == tracker->notified_format &&
+        vpid == tracker->notified_vpid)
+      return SIGNAL_TRANSITION_NONE;
+
+    tracker->notified_reason = reason;
+    tracker->notified_format = detected_format;
+    tracker->notified_vpid = vpid;
+    return SIGNAL_TRANSITION_ABSENT_UPDATE;
+  }
+
+  tracker->state = SIGNAL_STATE_ABSENT;
+  tracker->candidate_since = 0;
+  tracker->notified_reason = reason;
+  tracker->notified_format = detected_format;
+  tracker->notified_vpid = vpid;
+  return SIGNAL_TRANSITION_ABSENT;
+}
+
+// Notify about a transition returned by gst_aja_src_update_signal_state().
+// Must be called without queue_lock. The bus message is always posted, the
+// signal property is only notified when its value changed.
+static void gst_aja_src_notify_signal_transition(
+    GstAjaSrc* self, SignalTracker* signal, SignalTransition transition,
+    NTV2VideoFormat detected_format, guint32 vpid) {
+  gboolean have_signal = transition == SIGNAL_TRANSITION_PRESENT;
+  AjaSignalChange* change;
+
+  if (transition == SIGNAL_TRANSITION_NONE) return;
+
+  change = g_new0(AjaSignalChange, 1);
+  change->have_signal = have_signal;
+  change->notify = gst_aja_src_set_signal(self, have_signal);
+  change->reason = have_signal ? SIGNAL_LOSS_NONE : signal->notified_reason;
+  change->detected_format = detected_format;
+  change->vpid = vpid;
+
+  gst_object_call_async(GST_OBJECT(self), gst_aja_src_notify_signal_change,
+                        change);
+}
+
+static void gst_aja_src_set_anc_buffer_size(GstAjaSrc* self, GstBuffer* buffer,
+                                            gsize captured_size,
+                                            const gchar* field) {
+  gsize offset, maxsize;
+
+  gst_buffer_get_sizes(buffer, &offset, &maxsize);
+
+  // The extractor status can be stale right after starting and report more
+  // bytes than fit. The buffer tail is stale then, so drop the whole field
+  // instead of parsing garbage.
+  if (captured_size > maxsize) {
+    GST_WARNING_OBJECT(self,
+                       "Captured %s has %" G_GSIZE_FORMAT
+                       " bytes, more than the %" G_GSIZE_FORMAT
+                       " byte buffer, dropping",
+                       field, captured_size, maxsize);
+    captured_size = 0;
+  }
+
+  gst_buffer_set_size(buffer, captured_size);
+}
+
+static void capture_thread_func(AJAThread* thread, void* data) {
+  GstAjaSrc* self = GST_AJA_SRC(data);
+  GstClock* clock = NULL;
+  GstClock* real_time_clock;
   AUTOCIRCULATE_TRANSFER transfer;
-  NTV2VideoFormat last_detected_video_format = ::NTV2_FORMAT_UNKNOWN;
 
 #if defined(__APPLE__)
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -2351,27 +2777,62 @@ static void capture_thread_func(AJAThread *thread, void *data) {
 
   // We're getting a system clock for the real-time clock here because
   // g_get_real_time() is less accurate generally.
-  real_time_clock = gst_system_clock_new (NULL, GST_CLOCK_TYPE_REALTIME);
+  real_time_clock = gst_system_clock_new(NULL, GST_CLOCK_TYPE_REALTIME);
 
-  // if we currently have signal
-  bool have_signal = true;
+  // The signal and detected input, as notified on the bus.
+  SignalTracker signal;
   // if the *next* output frame should have the discont flag set
   bool discont = true;
   // if the pipeline clock is the monotonic system clock
   bool clock_is_system_monotonic = false;
   // if the next frame is the first one after autocirculate was started
   bool first_frame_after_start = true;
-  // acFrameTime of the last captured frame. Used to detect
-  // if a frame is actually missing or the signal changed
-  GstClockTime last_frame_time = GST_CLOCK_TIME_NONE;
-  // Base time of the first frame after a clock observation reset
-  // Internal frame time is calculated from this and the number of frames
-  // captured so far.
-  GstClockTime first_frame_time = GST_CLOCK_TIME_NONE;
+  // if the clock mapping needs to be re-initialized after signal recovery
+  bool reset_clock = false;
+  // Base of the frame timestamps: the stream time of the frame with
+  // device audio clock tick dev_time_base. NONE until a valid audio
+  // clock timestamp was seen since the last clock re-initialization.
+  GstClockTime stream_time_base = GST_CLOCK_TIME_NONE;
+  guint64 dev_time_base = 0;
+  // Stream time of the previous frame, to continue it while the device
+  // audio clock is not valid.
+  GstClockTime last_frame_src_time = GST_CLOCK_TIME_NONE;
   guint64 num_frames = 0;
+  // Frames discarded with frames_to_drop, for the log-only measurement
+  // checks below
+  guint64 discarded = 0;
+  // Frame drop counter of the previous transfer and the host monotonic
+  // time of that sample. NONE until the first transfer.
+  guint64 driver_drops = 0;
+  GstClockTime driver_drops_time = GST_CLOCK_TIME_NONE;
+  // Frames dropped from the queue on overrun, for the log-only measurement
+  // checks below
+  guint64 queue_drops = 0;
+  // Sum of the drop counter deltas since the measurement window was taken.
+  // All baselines come from one transfer status sample and the window is
+  // reset on every restart, so the checks never see counter resets.
+  guint64 driver_drops_seen = 0;
+  gboolean measurements_valid = FALSE;
+  guint64 nf_base = 0, discarded_base = 0, p_base = 0, b_base = 0, d_base = 0;
+  GstClockTime diverged_at = GST_CLOCK_TIME_NONE;
+  // Stream time and frame index the frame counter based time is relative
+  // to, for the log-only deviation check below
+  GstClockTime counter_base = GST_CLOCK_TIME_NONE;
+  guint64 counter_nf_base = 0;
+  // Sum and number of the differences since the last statistics line, to
+  // report their average
+  gint64 counter_diff_sum = 0;
+  guint counter_diff_count = 0;
+  // When the last deviation was logged, to rate-limit the log
+  GstClockTime counter_diverged_at = GST_CLOCK_TIME_NONE;
+  // Device audio clock of the previous frame, for the log-only gap check
+  gboolean audio_clock_valid = FALSE;
+  guint64 last_audio_clock = 0;
+  // When the last audio gap was logged, to rate-limit the log
+  GstClockTime audio_gap_logged = GST_CLOCK_TIME_NONE;
   // Number of frames to drop. After signal loss the first few frames
   // often have invalid acFrameTime so we drop them to calculate valid
-  // timestamps afterwards
+  // timestamps afterwards. Only used for frame counting timestamps.
   guint frames_to_drop = 0;
   // Number of vsync iterations without a captured frame. If this becomes too
   // high we assume signal loss.
@@ -2395,15 +2856,30 @@ restart:
 
   clock_is_system_monotonic = gst_clock_is_system_monotonic(clock);
 
-  // Reset all local state after restart
-  have_signal = true;
+  // Notify about the first observation of the input after a restart.
+  gst_aja_src_signal_tracker_reset(&signal);
   discont = true;
   first_frame_after_start = true;
-  last_frame_time = GST_CLOCK_TIME_NONE;
-  first_frame_time = GST_CLOCK_TIME_NONE;
+  reset_clock = false;
+  stream_time_base = GST_CLOCK_TIME_NONE;
+  dev_time_base = 0;
+  last_frame_src_time = GST_CLOCK_TIME_NONE;
   num_frames = 0;
   frames_to_drop = 0;
   iterations_without_frame = 0;
+  driver_drops = 0;
+  driver_drops_time = GST_CLOCK_TIME_NONE;
+  discarded = 0;
+  queue_drops = 0;
+  measurements_valid = FALSE;
+  diverged_at = GST_CLOCK_TIME_NONE;
+  counter_base = GST_CLOCK_TIME_NONE;
+  counter_nf_base = 0;
+  counter_diff_sum = 0;
+  counter_diff_count = 0;
+  counter_diverged_at = GST_CLOCK_TIME_NONE;
+  audio_clock_valid = FALSE;
+  audio_gap_logged = GST_CLOCK_TIME_NONE;
 
   g_mutex_lock(&self->queue_lock);
   self->video_format = ::NTV2_FORMAT_UNKNOWN;
@@ -2419,7 +2895,7 @@ restart:
       // global shared state
       GstAjaNtv2DeviceLocker locker(self->device);
 
-      if (!gst_aja_src_configure(self)) {
+      if (!gst_aja_src_configure(self, signal.state)) {
         g_mutex_lock(&self->queue_lock);
         AJA_SRC_ERROR(self, STREAM, FAILED, (NULL),
                       ("Failed to configure device"));
@@ -2431,14 +2907,14 @@ restart:
 
       if (self->video_format == ::NTV2_FORMAT_UNKNOWN) {
         GST_DEBUG_OBJECT(self, "No signal, waiting");
-        if (have_signal) {
-          QueueItem item = {QUEUE_ITEM_TYPE_SIGNAL_CHANGE};
-          item.signal_change = {FALSE, ::NTV2_FORMAT_UNKNOWN, 0};
-          gst_vec_deque_push_tail_struct(self->queue, &item);
-          g_cond_signal(&self->queue_cond);
-          have_signal = false;
-        }
+        SignalTransition transition = gst_aja_src_update_signal_state(
+            &signal, FALSE, SIGNAL_LOSS_NO_INPUT, ::NTV2_FORMAT_UNKNOWN, 0);
+        driver_drops_time = GST_CLOCK_TIME_NONE;
+        g_mutex_unlock(&self->queue_lock);
+        gst_aja_src_notify_signal_transition(self, &signal, transition,
+                                             ::NTV2_FORMAT_UNKNOWN, 0);
         self->device->device->WaitForInputVerticalInterrupt(self->channel);
+        g_mutex_lock(&self->queue_lock);
         continue;
       }
 
@@ -2527,37 +3003,20 @@ restart:
       effective_video_format =
           ::GetQuarterSizedVideoFormat(effective_video_format);
     }
-    switch (self->video_format) {
-      case NTV2_FORMAT_1080psf_2500_2:
-        if (current_video_format == NTV2_FORMAT_1080i_5000)
-          current_video_format = NTV2_FORMAT_1080psf_2500_2;
-        break;
-      case NTV2_FORMAT_1080psf_2997_2:
-        if (current_video_format == NTV2_FORMAT_1080i_5994)
-          current_video_format = NTV2_FORMAT_1080psf_2997_2;
-        break;
-      case NTV2_FORMAT_1080psf_3000_2:
-        if (current_video_format == NTV2_FORMAT_1080i_6000)
-          current_video_format = NTV2_FORMAT_1080psf_3000_2;
-        break;
-      default:
-        break;
-    }
+    current_video_format = gst_aja_src_map_detected_format(
+        self->video_format, current_video_format);
 
     if (current_video_format == ::NTV2_FORMAT_UNKNOWN || !all_quads_equal) {
       if (self->video_format_setting == GST_AJA_VIDEO_FORMAT_AUTO)
         self->video_format = NTV2_FORMAT_UNKNOWN;
 
       GST_DEBUG_OBJECT(self, "No signal, waiting");
+      SignalTransition transition = gst_aja_src_update_signal_state(
+          &signal, FALSE, SIGNAL_LOSS_NO_INPUT, ::NTV2_FORMAT_UNKNOWN, 0);
+      driver_drops_time = GST_CLOCK_TIME_NONE;
       g_mutex_unlock(&self->queue_lock);
-      if (have_signal || current_video_format != last_detected_video_format) {
-        QueueItem item = {QUEUE_ITEM_TYPE_SIGNAL_CHANGE};
-        item.signal_change = {FALSE, ::NTV2_FORMAT_UNKNOWN, 0};
-        last_detected_video_format = ::NTV2_FORMAT_UNKNOWN;
-        gst_vec_deque_push_tail_struct(self->queue, &item);
-        g_cond_signal(&self->queue_cond);
-        have_signal = false;
-      }
+      gst_aja_src_notify_signal_transition(self, &signal, transition,
+                                           ::NTV2_FORMAT_UNKNOWN, 0);
       self->device->device->WaitForInputVerticalInterrupt(self->channel);
       g_mutex_lock(&self->queue_lock);
       continue;
@@ -2581,25 +3040,41 @@ restart:
                        "(effective %s), waiting",
                        current_string.c_str(), configured_string.c_str(),
                        effective_string.c_str());
+      SignalTransition transition = gst_aja_src_update_signal_state(
+          &signal, FALSE, SIGNAL_LOSS_WRONG_FORMAT, current_video_format,
+          vpid_a);
+      driver_drops_time = GST_CLOCK_TIME_NONE;
       g_mutex_unlock(&self->queue_lock);
-      if (have_signal || current_video_format != last_detected_video_format) {
-        QueueItem item = {QUEUE_ITEM_TYPE_SIGNAL_CHANGE};
-        item.signal_change = {FALSE, current_video_format, vpid_a};
-        last_detected_video_format = current_video_format;
-        gst_vec_deque_push_tail_struct(self->queue, &item);
-        g_cond_signal(&self->queue_cond);
-        have_signal = false;
-      }
+      gst_aja_src_notify_signal_transition(self, &signal, transition,
+                                           current_video_format, vpid_a);
       self->device->device->WaitForInputVerticalInterrupt(self->channel);
       g_mutex_lock(&self->queue_lock);
       continue;
-    } else if (have_signal &&
-               current_video_format != last_detected_video_format) {
-      QueueItem item = {QUEUE_ITEM_TYPE_SIGNAL_CHANGE};
-      item.signal_change = {TRUE, current_video_format, vpid_a};
-      last_detected_video_format = current_video_format;
-      gst_vec_deque_push_tail_struct(self->queue, &item);
-      g_cond_signal(&self->queue_cond);
+    } else if (!gst_aja_src_input_locked(self, self->configured_input_source,
+                                         self->quad_mode)) {
+      GST_DEBUG_OBJECT(self, "Input not locked, waiting");
+      SignalTransition transition = gst_aja_src_update_signal_state(
+          &signal, FALSE, SIGNAL_LOSS_NOT_LOCKED, current_video_format, vpid_a);
+      g_mutex_unlock(&self->queue_lock);
+      gst_aja_src_notify_signal_transition(self, &signal, transition,
+                                           current_video_format, vpid_a);
+      self->device->device->WaitForInputVerticalInterrupt(self->channel);
+      g_mutex_lock(&self->queue_lock);
+      continue;
+    } else {
+      // The input sense can report a valid signal while no frames are
+      // transferred, so the signal only recovers once frames arrive.
+      gboolean have_signal = !signal.waiting_for_frames;
+      SignalTransition transition = gst_aja_src_update_signal_state(
+          &signal, have_signal,
+          have_signal ? SIGNAL_LOSS_NONE : SIGNAL_LOSS_NO_FRAMES,
+          current_video_format, vpid_a);
+      if (transition != SIGNAL_TRANSITION_NONE) {
+        g_mutex_unlock(&self->queue_lock);
+        gst_aja_src_notify_signal_transition(self, &signal, transition,
+                                             current_video_format, vpid_a);
+        g_mutex_lock(&self->queue_lock);
+      }
     }
 
     AUTOCIRCULATE_STATUS status;
@@ -2625,8 +3100,8 @@ restart:
         status.acFramesProcessed, status.acFramesDropped, status.acBufferLevel);
 
     if (status.IsRunning() && status.HasAvailableInputFrame()) {
-      GstBuffer *video_buffer = NULL;
-      GstBuffer *audio_buffer = NULL;
+      GstBuffer* video_buffer = NULL;
+      GstBuffer* audio_buffer = NULL;
       GstBuffer *anc_buffer = NULL, *anc_buffer2 = NULL;
       GstMapInfo video_map = GST_MAP_INFO_INIT;
       GstMapInfo audio_map = GST_MAP_INFO_INIT;
@@ -2634,22 +3109,25 @@ restart:
       GstMapInfo anc_map2 = GST_MAP_INFO_INIT;
       AUTOCIRCULATE_TRANSFER transfer;
 
-      if (!have_signal) {
-        QueueItem item = {QUEUE_ITEM_TYPE_SIGNAL_CHANGE};
-        item.signal_change = {TRUE, current_video_format, vpid_a};
-        gst_vec_deque_push_tail_struct(self->queue, &item);
-        g_cond_signal(&self->queue_cond);
-        have_signal = true;
-        last_frame_time = GST_CLOCK_TIME_NONE;
-
-        // Drop the next frames after signal recovery as the capture times
-        // are generally just wrong.
-        frames_to_drop = MAX(status.acBufferLevel + 1, 5);
-        GST_TRACE_OBJECT(self, "Dropping %u frames after signal recovery",
-                         frames_to_drop);
-      }
-
+      // The first frame after a frame gap needs the same treatment as
+      // after a signal loss.
+      if (signal.waiting_for_frames && signal.state == SIGNAL_STATE_ABSENT)
+        signal.pending_recovery = TRUE;
+      signal.waiting_for_frames = FALSE;
       iterations_without_frame = 0;
+
+      if (signal.pending_recovery) {
+        signal.pending_recovery = FALSE;
+        reset_clock = true;
+
+        if (!self->use_audio_clock) {
+          // Drop the next frames after signal recovery as the capture times
+          // are generally just wrong.
+          frames_to_drop = MAX(status.acBufferLevel + 1, 5);
+          GST_TRACE_OBJECT(self, "Dropping %u frames after signal recovery",
+                           frames_to_drop);
+        }
+      }
 
       if (gst_buffer_pool_acquire_buffer(self->buffer_pool, &video_buffer,
                                          NULL) != GST_FLOW_OK) {
@@ -2697,12 +3175,13 @@ restart:
       if (anc_buffer2)
         gst_buffer_map(anc_buffer2, &anc_map2, GST_MAP_READWRITE);
 
-      transfer.acFrameBufferFormat = ::NTV2_FBF_10BIT_YCBCR;
+      transfer.acFrameBufferFormat =
+          gst_aja_frame_buffer_format_to_fbf(self->frame_buffer_format);
 
-      transfer.SetVideoBuffer((ULWord *)video_map.data, video_map.size);
-      transfer.SetAudioBuffer((ULWord *)audio_map.data, audio_map.size);
-      transfer.SetAncBuffers((ULWord *)anc_map.data, anc_map.size,
-                             (ULWord *)anc_map2.data, anc_map2.size);
+      transfer.SetVideoBuffer((ULWord*)video_map.data, video_map.size);
+      transfer.SetAudioBuffer((ULWord*)audio_map.data, audio_map.size);
+      transfer.SetAncBuffers((ULWord*)anc_map.data, anc_map.size,
+                             (ULWord*)anc_map2.data, anc_map2.size);
 
       g_mutex_unlock(&self->queue_lock);
 
@@ -2728,9 +3207,9 @@ restart:
         continue;
       }
 
-      const AUTOCIRCULATE_TRANSFER_STATUS &transfer_status =
+      const AUTOCIRCULATE_TRANSFER_STATUS& transfer_status =
           transfer.GetTransferStatus();
-      const FRAME_STAMP &frame_stamp = transfer_status.GetFrameStamp();
+      const FRAME_STAMP& frame_stamp = transfer_status.GetFrameStamp();
 
       GST_TRACE_OBJECT(self,
                        "State %d "
@@ -2754,9 +3233,111 @@ restart:
                        transfer_status.acFramesDropped,
                        transfer_status.acBufferLevel);
 
+      GstClockTime now_monotonic_sys = gst_clock_get_internal_time(self->clock);
+
+      // Read the total frame drop counter of the driver as the only
+      // source of dropped frame information. Drops might only be counted a
+      // few transfers after they happen, so the reported drop can end up a few
+      // frames before its actual position. acCurrentReps might specify how
+      // many times a frame was repeated but the SDK does not define what
+      // its value means.
+      GstClockTime frame_duration = gst_util_uint64_scale(
+          GST_SECOND, self->configured_info.fps_d, self->configured_info.fps_n);
+      guint64 driver_drops_now = transfer_status.GetDroppedFrameCount();
+      guint64 dropped_frames = 0;
+      if (driver_drops_time == GST_CLOCK_TIME_NONE) {
+        // First transfer after a restart or after the signal was lost
+      } else if (driver_drops_now < driver_drops) {
+        // AutoCirculateResume(), AutoCirculateFlush() and other API can clear
+        // the counter and the counter can also wrap around.
+        GST_INFO_OBJECT(self, "Frame drop counter was reset");
+        measurements_valid = FALSE;
+      } else {
+        guint64 delta = driver_drops_now - driver_drops;
+        guint64 elapsed_frames = gst_util_uint64_scale(
+            now_monotonic_sys - driver_drops_time, self->configured_info.fps_n,
+            self->configured_info.fps_d * GST_SECOND);
+        // The counter is updated with a delay, so allow a margin of 32
+        // frames, about half a second. More dropped frames than elapsed
+        // frames plus the margin can only be a bogus counter value. The
+        // margin is generous on purpose: hiding a real drop is worse than
+        // reporting an impossible one.
+        if (delta > elapsed_frames + 32) {
+          GST_FIXME_OBJECT(
+              self,
+              "Ignoring impossible drop of %" G_GUINT64_FORMAT
+              " frames in %u ms",
+              delta,
+              (guint)((now_monotonic_sys - driver_drops_time) / GST_MSECOND));
+          measurements_valid = FALSE;
+        } else {
+          // Count every dropped frame for the QoS statistics, even the ones
+          // that are dropped by the code below and thus are never reported.
+          self->qos_dropped += delta * frame_duration;
+          driver_drops_seen += delta;
+          if (frames_to_drop == 0 && !first_frame_after_start && !reset_clock)
+            dropped_frames = delta;
+        }
+      }
+      driver_drops = driver_drops_now;
+      driver_drops_time = now_monotonic_sys;
+
+      if (dropped_frames > 0) {
+        GST_WARNING_OBJECT(self,
+                           "The driver dropped %" G_GUINT64_FORMAT " frames",
+                           dropped_frames);
+        // The dropped frames are missing between the previous frame and
+        // this one.
+        num_frames += dropped_frames;
+        discont = true;
+      }
+
+      // Log-only check for frame gaps that the drop counter missed: the
+      // device audio clock advances by about one frame duration between
+      // two transferred frames. A gap after a signal loss is valid, and
+      // counted drops show up here too, so log at most one gap per second
+      // with the state the frame arrived in.
+      guint64 audio_clock = frame_stamp.acAudioClockTimeStamp;
+      guint64 frame_ticks = gst_util_uint64_scale(GST_AJA_DEVICE_AUDIO_CLOCK_HZ,
+                                                  self->configured_info.fps_d,
+                                                  self->configured_info.fps_n);
+      // A zero timestamp means the device audio clock was not valid for
+      // this frame (e.g. after a device reset), so re-prime the check
+      // instead of comparing against it.
+      if (audio_clock != 0) {
+        gint64 clock_diff = (gint64)audio_clock - (gint64)last_audio_clock;
+        // Only audio clock based timestamps can be wrong when it jumps.
+        // Frame counting timestamps do not use the audio clock.
+        if (audio_clock_valid && self->use_audio_clock &&
+            (clock_diff < 0 ||
+             clock_diff > (gint64)(frame_ticks + frame_ticks / 2)) &&
+            (audio_gap_logged == GST_CLOCK_TIME_NONE ||
+             now_monotonic_sys > audio_gap_logged + GST_SECOND)) {
+          if (clock_diff < 0) {
+            GST_FIXME_OBJECT(
+                self,
+                "The device audio clock went backwards by %" G_GINT64_FORMAT
+                " ticks",
+                -clock_diff);
+          } else {
+            GST_FIXME_OBJECT(self,
+                             "The device audio clock advanced by %u frame "
+                             "durations, with signal state %d",
+                             (guint)(clock_diff / frame_ticks), signal.state);
+          }
+          audio_gap_logged = now_monotonic_sys;
+        }
+        last_audio_clock = audio_clock;
+        audio_clock_valid = TRUE;
+      } else {
+        audio_clock_valid = FALSE;
+      }
+
       if (frames_to_drop > 0) {
         GST_TRACE_OBJECT(self, "Dropping frame");
         frames_to_drop -= 1;
+        self->qos_dropped += frame_duration;
+        discarded += 1;
         gst_clear_buffer(&anc_buffer2);
         gst_clear_buffer(&anc_buffer);
         gst_clear_buffer(&audio_buffer);
@@ -2770,7 +3351,6 @@ restart:
       // sampling both and working with the difference. The monotonic clock is
       // used for all further calculations because it is more reliable.
       GstClockTime now_real_sys = gst_clock_get_time(real_time_clock);
-      GstClockTime now_monotonic_sys = gst_clock_get_internal_time(self->clock);
       GstClockTime now_gst = gst_clock_get_time(clock);
 
       GstClockTime frame_time_monotonic;
@@ -2787,103 +3367,274 @@ restart:
         frame_time_monotonic = frame_time_real + diff;
       }
 
-      // Detect frame drop: backwards capture time is clearly a problem,
-      // otherwise consider a frame being dropped if more than 1.75 frame
-      // durations are between two frames
-      if (last_frame_time != GST_CLOCK_TIME_NONE) {
-        GstClockTime frame_drop_threshold =
-            (7 * self->configured_info.fps_d * GST_SECOND) /
-            (4 * self->configured_info.fps_n);
-        if (last_frame_time >= frame_time_monotonic) {
-          GST_ERROR_OBJECT(self, "Frame capture time went backwards");
-          last_frame_time = GST_CLOCK_TIME_NONE;
-        } else if (frame_time_monotonic - last_frame_time >
-                   frame_drop_threshold) {
-          GstClockTime timestamp =
-              last_frame_time + self->configured_info.fps_d * GST_SECOND /
-                                    self->configured_info.fps_n;
-          GstClockTime timestamp_end = frame_time_monotonic;
+      GstClockTime frame_src_time;
+      // if this frame restarts the clock mapping
+      gboolean new_clock = first_frame_after_start || reset_clock;
+      // if the stream time base is resynced on this frame: only on a cold
+      // start in audio clock mode, where signal losses become gaps measured
+      // with the device audio clock, on every clock restart in frame
+      // counting mode, where losses become gaps in the capture time domain
+      // of the input signal
+      gboolean resync = self->use_audio_clock
+                            ? first_frame_after_start &&
+                                  stream_time_base == GST_CLOCK_TIME_NONE
+                            : new_clock;
 
-          GST_WARNING_OBJECT(self,
-                             "Frame drop of %" GST_TIME_FORMAT " detected",
-                             GST_TIME_ARGS(timestamp_end - timestamp));
+      // Update clock mapping. Signal recovery resets the calibration, and
+      // in audio clock mode the stream time continues from its old base:
+      // the device audio clock gap between the frames before and after the
+      // loss turns the signal loss into a stream time gap. In frame
+      // counting mode the stream time is resynced to the capture time of
+      // the first kept frame instead.
+      if (new_clock) {
+        // FIXME: Workaround to reset the calibration and get rid of all
+        // previous observations on stream start and after signal recovery.
+        g_object_set(self->clock, "window-size", 32, NULL);
 
-          QueueItem item = {QUEUE_ITEM_TYPE_FRAMES_DROPPED};
-          item.frames_dropped = {TRUE, timestamp, timestamp_end};
-          gst_vec_deque_push_tail_struct(self->queue, &item);
-          g_cond_signal(&self->queue_cond);
-
-          last_frame_time = GST_CLOCK_TIME_NONE;
-        } else {
-          GST_TRACE_OBJECT(
-              self, "Time since last frame: %" GST_TIME_FORMAT,
-              GST_TIME_ARGS(frame_time_monotonic - last_frame_time));
-        }
+        first_frame_after_start = false;
+        reset_clock = false;
+        discont = TRUE;
+        num_frames = 0;
+        measurements_valid = FALSE;
       }
 
-      GstClockTime frame_src_time;
-
-      // Update clock mapping
-      if (first_frame_after_start || last_frame_time == GST_CLOCK_TIME_NONE) {
+      if (resync) {
         GstClockTime internal, external;
         guint64 num, denom;
 
-        // Keep observations if there was only temporary signal loss as the
-        // source is either using the same clock as before, or it's different
-        // but then our previous configuration would be as good/bad as the
-        // local monotonic system clock and over some frames we would converge
-        // to the new clock.
-        if (first_frame_after_start) {
-          // FIXME: Workaround to get rid of all previous observations
-          g_object_set(self->clock, "window-size", 32, NULL);
-        }
-
-        // Use the monotonic frame time converted back to our clock as base.
-        // In the beginning this would be equal to the monotonic clock, at
-        // later times this is needed to avoid jumps (possibly backwards!) of
-        // the clock time when the framerate changes.
+        // Resync the stream time: in audio clock mode to the current clock
+        // time, in frame counting mode to the capture time of this frame,
+        // which keeps signal losses in the capture time domain and avoids
+        // jumps of the clock time when the framerate changes. The following
+        // frames continue it with the device audio clock or with the nominal
+        // frame duration.
         //
         // We manually adjust with the calibration here because otherwise the
         // clock will clamp it to the last returned clock time, which most
         // likely is in the future.
         gst_clock_get_calibration(self->clock, &internal, &external, &num,
                                   &denom);
-        first_frame_time = frame_src_time = gst_clock_adjust_with_calibration(
-            NULL, frame_time_monotonic, internal, external, num, denom);
+        frame_src_time = stream_time_base = gst_clock_adjust_with_calibration(
+            NULL,
+            self->use_audio_clock ? now_monotonic_sys : frame_time_monotonic,
+            internal, external, num, denom);
+
+        if (self->use_audio_clock) {
+          // Base the stream time on the device audio clock of this frame, but
+          // only if it is valid, otherwise wait for the first valid one below.
+          if (audio_clock != 0) {
+            dev_time_base = audio_clock;
+          } else {
+            stream_time_base = GST_CLOCK_TIME_NONE;
+          }
+        }
 
         GST_TRACE_OBJECT(
             self, "Initializing clock with first frame time %" GST_TIME_FORMAT,
-            GST_TIME_ARGS(first_frame_time));
-
-        first_frame_after_start = false;
-        discont = TRUE;
-        num_frames = 0;
+            GST_TIME_ARGS(frame_src_time));
       } else {
         gdouble r_squared;
 
-        frame_src_time =
-            first_frame_time +
-            gst_util_uint64_scale_ceil(num_frames,
-                                       self->configured_info.fps_d * GST_SECOND,
-                                       self->configured_info.fps_n);
+        if (self->use_audio_clock && audio_clock != 0) {
+          gboolean init_base = stream_time_base == GST_CLOCK_TIME_NONE;
+
+          if (!init_base && audio_clock < dev_time_base) {
+            // The device was reset and its audio clock started again from
+            // zero, the old base does not apply anymore. The gap check
+            // above reports these jumps.
+            init_base = TRUE;
+          }
+
+          if (init_base) {
+            GstClockTime internal, external;
+            guint64 num, denom;
+
+            // Initialize the stream time base with the current clock time.
+            // The stream time of the frames with an invalid device audio
+            // clock was only guessed, and the real stream time replaces the
+            // guess now, so the stream time makes a jump.
+            discont = true;
+
+            gst_clock_get_calibration(self->clock, &internal, &external, &num,
+                                      &denom);
+            stream_time_base = gst_clock_adjust_with_calibration(
+                NULL, now_monotonic_sys, internal, external, num, denom);
+            dev_time_base = audio_clock;
+            counter_base = stream_time_base;
+            counter_nf_base = num_frames;
+            counter_diff_sum = 0;
+            counter_diff_count = 0;
+
+            GST_TRACE_OBJECT(self,
+                             "Initializing stream time base with device audio "
+                             "clock tick %" G_GUINT64_FORMAT,
+                             dev_time_base);
+          }
+
+          frame_src_time =
+              stream_time_base +
+              gst_util_uint64_scale(audio_clock - dev_time_base, GST_SECOND,
+                                    GST_AJA_DEVICE_AUDIO_CLOCK_HZ);
+        } else if (self->use_audio_clock) {
+          // The device audio clock is not valid for this frame, continue the
+          // stream time with the nominal frame duration until it is valid
+          // again and the stream time is based on it.
+          frame_src_time = last_frame_src_time + frame_duration;
+          stream_time_base = GST_CLOCK_TIME_NONE;
+        } else {
+          // Frame counting mode: continue the stream time from the last
+          // resync with one nominal frame duration per captured frame.
+          frame_src_time =
+              stream_time_base + gst_util_uint64_scale_ceil(
+                                     num_frames,
+                                     self->configured_info.fps_d * GST_SECOND,
+                                     self->configured_info.fps_n);
+        }
 
         gst_clock_add_observation(self->clock, frame_time_monotonic,
                                   frame_src_time, &r_squared);
       }
 
-      last_frame_time = frame_time_monotonic;
+      if (self->use_audio_clock) {
+        last_frame_src_time = frame_src_time;
+
+        // Log-only check of the device audio clock against the frame counter:
+        // on a locked signal both advance by the frame duration within a few
+        // microseconds, so a difference that stays larger than a frame
+        // duration means the audio clock or the configured framerate is wrong.
+        // In frame counting mode the timestamps are the frame counter time,
+        // so there is nothing to compare.
+        if (new_clock || counter_base == GST_CLOCK_TIME_NONE) {
+          // The frame counter can not see the gap of a clock restart, e.g. a
+          // signal loss turns into an audio clock gap it knows nothing
+          // about, so it is rebased to this frame instead of comparing
+          // across the restart.
+          counter_base = frame_src_time;
+          counter_nf_base = num_frames;
+          counter_diff_sum = 0;
+          counter_diff_count = 0;
+          counter_diverged_at = GST_CLOCK_TIME_NONE;
+        } else {
+          GstClockTime counter_time =
+              counter_base + gst_util_uint64_scale_ceil(
+                                 num_frames - counter_nf_base,
+                                 self->configured_info.fps_d * GST_SECOND,
+                                 self->configured_info.fps_n);
+          gint64 counter_diff = (gint64)frame_src_time - (gint64)counter_time;
+          gint64 abs_counter_diff =
+              counter_diff < 0 ? -counter_diff : counter_diff;
+          counter_diff_sum += counter_diff;
+          counter_diff_count += 1;
+
+          if (abs_counter_diff > (gint64)frame_duration) {
+            if (counter_diverged_at == GST_CLOCK_TIME_NONE) {
+              counter_diverged_at = now_monotonic_sys;
+            } else if (now_monotonic_sys > counter_diverged_at + GST_SECOND) {
+              GST_FIXME_OBJECT(self,
+                               "The stream time and the frame counter time "
+                               "diverge by %" G_GINT64_FORMAT " ms",
+                               counter_diff / GST_MSECOND);
+              counter_diverged_at = now_monotonic_sys;
+            }
+          } else {
+            counter_diverged_at = GST_CLOCK_TIME_NONE;
+          }
+        }
+      }
+
       num_frames += 1;
+
+      // Log-only checks of our values against the driver counters: every
+      // frame the driver processed left its buffer either to us or as a
+      // drop, and our frame index counts the transferred frames plus the
+      // drops. Reset the baselines whenever the driver counters restart.
+      if (!measurements_valid ||
+          transfer_status.GetProcessedFrameCount() < p_base ||
+          driver_drops_now < d_base) {
+        measurements_valid = TRUE;
+        nf_base = num_frames;
+        discarded_base = discarded;
+        p_base = transfer_status.GetProcessedFrameCount();
+        b_base = transfer_status.GetBufferLevel();
+        d_base = driver_drops_now;
+        driver_drops_seen = 0;
+        diverged_at = GST_CLOCK_TIME_NONE;
+      }
+
+      gint64 transferred =
+          (gint64)(transfer_status.GetProcessedFrameCount() - p_base) -
+          ((gint64)transfer_status.GetBufferLevel() - (gint64)b_base);
+      // The driver drop deltas that did not become a notification were only
+      // added on frames that restarted the window below, so on a valid
+      // window driver_drops_seen is exactly part of num_frames and
+      // subtracting it is correct.
+      gint64 accounted = (gint64)(num_frames - nf_base) +
+                         (gint64)(discarded - discarded_base) -
+                         (gint64)driver_drops_seen;
+      gint64 drops =
+          (gint64)(driver_drops_now - d_base) - (gint64)driver_drops_seen;
+      // The counters are updated with a delay, so tolerate up to the
+      // driver buffer depth plus two frames.
+      gint64 tolerance = 2 + (gint64)transfer_status.GetBufferLevel();
+      gint64 frame_diff = transferred > accounted ? transferred - accounted
+                                                  : accounted - transferred;
+      gint64 drop_diff = drops > 0 ? drops : -drops;
+
+      if (frame_diff > tolerance || drop_diff > tolerance) {
+        if (diverged_at == GST_CLOCK_TIME_NONE) {
+          diverged_at = now_monotonic_sys;
+        } else if (now_monotonic_sys > diverged_at + GST_SECOND) {
+          GST_FIXME_OBJECT(self,
+                           "Frame measurements diverged, driver transferred "
+                           "%" G_GINT64_FORMAT
+                           " but we counted %" G_GINT64_FORMAT
+                           ", driver dropped %" G_GUINT64_FORMAT
+                           " but we saw %" G_GUINT64_FORMAT,
+                           transferred, accounted, driver_drops_now - d_base,
+                           driver_drops_seen);
+          diverged_at = now_monotonic_sys;
+        }
+      } else {
+        diverged_at = GST_CLOCK_TIME_NONE;
+      }
+
+      if (num_frames % 300 == 0) {
+        if (self->use_audio_clock) {
+          GST_INFO_OBJECT(self,
+                          "Frame index %" G_GUINT64_FORMAT
+                          ", queue dropped %" G_GUINT64_FORMAT
+                          ", driver dropped %" G_GUINT64_FORMAT
+                          " and has %" G_GUINT64_FORMAT
+                          " frames buffered, audio clock %" G_GINT64_FORMAT
+                          " us off the frame counter",
+                          num_frames, queue_drops, driver_drops_now,
+                          (guint64)transfer_status.GetBufferLevel(),
+                          counter_diff_count > 0
+                              ? counter_diff_sum / counter_diff_count / 1000
+                              : 0);
+          counter_diff_sum = 0;
+          counter_diff_count = 0;
+        } else {
+          GST_INFO_OBJECT(self,
+                          "Frame index %" G_GUINT64_FORMAT
+                          ", queue dropped %" G_GUINT64_FORMAT
+                          ", driver dropped %" G_GUINT64_FORMAT
+                          " and has %" G_GUINT64_FORMAT " frames buffered",
+                          num_frames, queue_drops, driver_drops_now,
+                          (guint64)transfer_status.GetBufferLevel());
+        }
+      }
 
       GstClockTime capture_time;
       if (self->clock == clock) {
         // If the pipeline is using our clock then we can directly use the
-        // frame counter based time as capture time.
+        // stream time as capture time.
         capture_time = frame_src_time;
       } else {
         GstClockTime internal, external;
         guint64 num, denom;
 
-        // Otherwise convert the frame counter based time to the monotonic
+        // Otherwise convert the stream time to the monotonic
         // clock via our clock, which should give a smoother time than just
         // the raw capture time.
         //
@@ -2940,11 +3691,13 @@ restart:
 
       gst_buffer_set_size(audio_buffer, transfer.GetCapturedAudioByteCount());
       if (anc_buffer)
-        gst_buffer_set_size(anc_buffer,
-                            transfer.GetCapturedAncByteCount(false));
+        gst_aja_src_set_anc_buffer_size(self, anc_buffer,
+                                        transfer.GetCapturedAncByteCount(false),
+                                        "ANC field 1");
       if (anc_buffer2)
-        gst_buffer_set_size(anc_buffer2,
-                            transfer.GetCapturedAncByteCount(true));
+        gst_aja_src_set_anc_buffer_size(self, anc_buffer2,
+                                        transfer.GetCapturedAncByteCount(true),
+                                        "ANC field 2");
 
       NTV2TCIndex tc_index;
       switch (self->timecode_index) {
@@ -2974,23 +3727,25 @@ restart:
         guint n = gst_vec_deque_get_length(self->queue);
 
         for (guint i = 0; i < n; i++) {
-          QueueItem *tmp =
-              (QueueItem *)gst_vec_deque_peek_nth_struct(self->queue, i);
+          QueueItem* tmp =
+              (QueueItem*)gst_vec_deque_peek_nth_struct(self->queue, i);
           if (tmp->type == QUEUE_ITEM_TYPE_FRAME) {
             GST_WARNING_OBJECT(self,
                                "Element queue overrun, dropping old frame");
 
+            GstClockTime pts = GST_BUFFER_PTS(tmp->frame.video_buffer);
+            GstClockTime duration =
+                GST_BUFFER_DURATION(tmp->frame.video_buffer);
+
             QueueItem item = {QUEUE_ITEM_TYPE_FRAMES_DROPPED};
-            item.frames_dropped = {
-                FALSE, tmp->frame.capture_time,
-                tmp->frame.capture_time +
-                    gst_util_uint64_scale(GST_SECOND,
-                                          self->configured_info.fps_d,
-                                          self->configured_info.fps_n)};
+            item.frames_dropped = {FALSE, pts, pts + duration};
+            // Replace the frame with the notification to keep the gap at
+            // its position in the queue.
             queue_item_clear(tmp);
-            gst_vec_deque_drop_struct(self->queue, i, NULL);
-            gst_vec_deque_push_tail_struct(self->queue, &item);
+            *tmp = item;
             self->queue_num_frames -= 1;
+            self->qos_dropped += duration;
+            queue_drops += 1;
             discont = true;
             g_cond_signal(&self->queue_cond);
             break;
@@ -3002,6 +3757,27 @@ restart:
         GST_BUFFER_FLAG_SET(video_buffer, GST_BUFFER_FLAG_DISCONT);
         GST_BUFFER_FLAG_SET(audio_buffer, GST_BUFFER_FLAG_DISCONT);
         discont = false;
+      }
+
+      if (dropped_frames > 0) {
+        if (pts != GST_CLOCK_TIME_NONE) {
+          GstClockTime gap_duration = dropped_frames * frame_duration;
+          GstClockTime timestamp_start;
+          if (pts < gap_duration) {
+            // Only possible when the frame timestamp was clamped to zero
+            // above.
+            GST_DEBUG_OBJECT(self,
+                             "Reporting the gap from the start of the stream");
+            timestamp_start = 0;
+          } else {
+            timestamp_start = pts - gap_duration;
+          }
+
+          QueueItem item = {QUEUE_ITEM_TYPE_FRAMES_DROPPED};
+          item.frames_dropped = {TRUE, timestamp_start, pts};
+          gst_vec_deque_push_tail_struct(self->queue, &item);
+          g_cond_signal(&self->queue_cond);
+        }
       }
 
       QueueItem item = {QUEUE_ITEM_TYPE_FRAME};
@@ -3025,20 +3801,18 @@ restart:
     } else {
       g_mutex_unlock(&self->queue_lock);
 
+      if (!status.IsRunning()) {
+        driver_drops_time = GST_CLOCK_TIME_NONE;
+      }
+
       // If we don't have a frame for 32 iterations (512ms) then consider
       // this as signal loss too even if the driver still reports the
       // expected mode above
-      if (have_signal && iterations_without_frame < 32) {
+      if (!signal.waiting_for_frames && iterations_without_frame < 32) {
         iterations_without_frame++;
       } else {
-        if (have_signal || last_detected_video_format != current_video_format) {
-          QueueItem item = {QUEUE_ITEM_TYPE_SIGNAL_CHANGE};
-          item.signal_change = {TRUE, current_video_format, vpid_a};
-          last_detected_video_format = current_video_format;
-          gst_vec_deque_push_tail_struct(self->queue, &item);
-          g_cond_signal(&self->queue_cond);
-          have_signal = false;
-        }
+        signal.waiting_for_frames = TRUE;
+        driver_drops_time = GST_CLOCK_TIME_NONE;
       }
 
       self->device->device->WaitForInputVerticalInterrupt(self->channel);
@@ -3047,22 +3821,23 @@ restart:
     }
   }
 
-out: {
-  // Make sure to globally lock here as the routing settings and others are
-  // global shared state
-  GstAjaNtv2DeviceLocker locker(self->device);
+out:
+  {
+    // Make sure to globally lock here as the routing settings and others are
+    // global shared state
+    GstAjaNtv2DeviceLocker locker(self->device);
 
-  self->device->device->AutoCirculateStop(self->channel);
-  self->device->device->UnsubscribeInputVerticalEvent(self->channel);
-  self->device->device->DisableInputInterrupt(self->channel);
+    self->device->device->AutoCirculateStop(self->channel);
+    self->device->device->UnsubscribeInputVerticalEvent(self->channel);
+    self->device->device->DisableInputInterrupt(self->channel);
 
-  self->device->device->DisableChannel(self->channel);
-  if (self->quad_mode) {
-    for (int i = 1; i < 4; i++) {
-      self->device->device->DisableChannel((NTV2Channel)(self->channel + i));
+    self->device->device->DisableChannel(self->channel);
+    if (self->quad_mode) {
+      for (int i = 1; i < 4; i++) {
+        self->device->device->DisableChannel((NTV2Channel)(self->channel + i));
+      }
     }
   }
-}
 
   if (!self->playing && !self->shutdown) goto restart;
   g_mutex_unlock(&self->queue_lock);

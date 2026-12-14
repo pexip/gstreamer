@@ -53,6 +53,7 @@
 
 #include "vacompat.h"
 #include "gstvabaseenc.h"
+#include "gstvacaps.h"
 #include "gstvadisplay_priv.h"
 #include "gstvaencoder.h"
 #include "gstvaprofile.h"
@@ -2446,7 +2447,7 @@ _vp9_add_repeat_frame_header (GstVaVp9Enc * self, GstVaVp9EncFrame * va_frame)
 {
   GstVaBaseEnc *base = GST_VA_BASE_ENC (self);
   guint profile = 0;
-  GstVp9FrameHdr frame_hdr;
+  GstVp9FrameHeader frame_hdr;
 
   switch (base->profile) {
     case VAProfileVP9Profile0:
@@ -2469,10 +2470,10 @@ _vp9_add_repeat_frame_header (GstVaVp9Enc * self, GstVaVp9EncFrame * va_frame)
   g_assert (va_frame->repeat_index >= 0 && va_frame->repeat_index <= 7);
 
   /* *INDENT-OFF* */
-  frame_hdr = (GstVp9FrameHdr) {
+  frame_hdr = (GstVp9FrameHeader) {
     .profile = profile,
     .show_existing_frame = 1,
-    .frame_to_show = va_frame->repeat_index,
+    .frame_to_show_map_idx = va_frame->repeat_index,
   };
   /* *INDENT-ON* */
 
@@ -2506,6 +2507,11 @@ gst_va_vp9_enc_encode_frame (GstVaBaseEnc * base,
     g_assert (va_frame->base.picture == NULL);
     va_frame->base.picture = gst_va_encode_picture_new (base->encoder,
         gst_frame->input_buffer);
+
+    if (!va_frame->base.picture) {
+      GST_ERROR_OBJECT (self, "Failed to create the encode picture");
+      return GST_FLOW_ERROR;
+    }
 
     _vp9_find_ref_to_update (base, gst_frame);
 
@@ -3216,6 +3222,14 @@ gst_va_vp9_enc_class_init (gpointer g_klass, gpointer class_data)
   g_object_class_install_properties (object_class, n_props, properties);
 }
 
+static gboolean
+_is_supported_format (GstVideoFormat format)
+{
+  /* drivers may report RGB input, but it isn't implemented and it hangs
+   * the GPU with Intel iHD */
+  return !GST_VIDEO_FORMAT_INFO_IS_RGB (gst_video_format_get_info (format));
+}
+
 static GstCaps *
 _complete_src_caps (GstCaps * srccaps)
 {
@@ -3254,11 +3268,15 @@ gst_va_vp9_enc_register (GstPlugin * plugin, GstVaDevice * device,
   g_return_val_if_fail (entrypoint == VAEntrypointEncSlice ||
       entrypoint == VAEntrypointEncSliceLP, FALSE);
 
+  sink_caps = gst_va_caps_filter_formats (sink_caps, _is_supported_format);
+  if (!sink_caps)
+    return FALSE;
+
   cdata = g_new (struct CData, 1);
   cdata->entrypoint = entrypoint;
   cdata->description = NULL;
   cdata->render_device_path = g_strdup (device->render_device_path);
-  cdata->sink_caps = gst_caps_ref (sink_caps);
+  cdata->sink_caps = sink_caps;
   cdata->src_caps = _complete_src_caps (src_caps);
 
   /* class data will be leaked if the element never gets instantiated */

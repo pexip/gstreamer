@@ -265,7 +265,7 @@ asset request, or %NULL to ignore</doc>
           </parameter>
         </parameters>
       </function>
-      <function name="request_async_full" c:identifier="ges_asset_request_async_full" version="1.30" glib:finish-func="ges_asset_request_finish">
+      <function name="request_async_full" c:identifier="ges_asset_request_async_full" version="1.30" glib:finish-func="request_finish">
         <doc xml:space="preserve" filename="../subprojects/gst-editing-services/ges/ges-asset.c">Same as ges_asset_request_async(), with @flags, see
 ges_asset_request_full(). Get the result with ges_asset_request_finish().</doc>
         <source-position filename="../subprojects/gst-editing-services/ges/ges-asset.h"/>
@@ -842,12 +842,11 @@ error</doc>
     <record name="AssetPrivate" c:type="GESAssetPrivate" disguised="1" opaque="1">
       <source-position filename="../subprojects/gst-editing-services/ges/ges-asset.h"/>
     </record>
-    <bitfield name="AssetRequestFlags" version="1.30" c:type="GESAssetRequestFlags">
-      <source-position filename="../subprojects/gst-editing-services/ges/ges-types.h"/>
-      <member name="none" value="0" c:identifier="GES_ASSET_REQUEST_FLAG_NONE">
+    <bitfield name="AssetRequestFlags" version="1.30" glib:type-name="GESAssetRequestFlags" glib:get-type="ges_asset_request_flags_get_type" c:type="GESAssetRequestFlags">
+      <member name="none" value="0" c:identifier="GES_ASSET_REQUEST_FLAG_NONE" glib:nick="none" glib:name="GES_ASSET_REQUEST_FLAG_NONE">
         <doc xml:space="preserve" filename="../subprojects/gst-editing-services/ges/ges-types.h">no flag</doc>
       </member>
-      <member name="no_untrusted_bin_description" value="1" c:identifier="GES_ASSET_REQUEST_FLAG_NO_UNTRUSTED_BIN_DESCRIPTION">
+      <member name="no_untrusted_bin_description" value="1" c:identifier="GES_ASSET_REQUEST_FLAG_NO_UNTRUSTED_BIN_DESCRIPTION" glib:nick="no-untrusted-bin-description" glib:name="GES_ASSET_REQUEST_FLAG_NO_UNTRUSTED_BIN_DESCRIPTION">
         <doc xml:space="preserve" filename="../subprojects/gst-editing-services/ges/ges-types.h">the id is a bin
 description that the application does not control, typically read from a
 project file. It may only use elements marked untrusted-aware and may not
@@ -4952,6 +4951,10 @@ applied.</doc>
       <field name="operator" writable="1">
         <doc xml:space="preserve" filename="../subprojects/gst-editing-services/ges/ges-frame-composition-meta.h">The blending operator for the source.</doc>
         <type name="gint" c:type="gint"/>
+      </field>
+      <field name="extra_properties" version="1.30" writable="1">
+        <doc xml:space="preserve" filename="../subprojects/gst-editing-services/ges/ges-frame-composition-meta.h">Other compositor pad properties to apply.</doc>
+        <type name="Gst.Structure" c:type="GstStructure*"/>
       </field>
     </record>
     <class name="Group" c:symbol-prefix="group" c:type="GESGroup" parent="Container" glib:type-name="GESGroup" glib:get-type="ges_group_get_type" glib:type-struct="GroupClass">
@@ -11406,12 +11409,14 @@ then edit its content.</doc>
 "TypeName::prop-name", where "prop-name" is the name of the property
 to look up (as used in g_object_get()), and "TypeName" is the type name
 of the child (as returned by G_OBJECT_TYPE_NAME()). The latter format is
-useful when two children of different types share the same property
-name.
+useful when two children share the same property name. Since 1.30, that
+"TypeName" qualifier may also be a child's #GstObject name (as returned
+by GST_OBJECT_NAME()), which disambiguates two children of the same type,
+e.g. "a::saturation".
 
 The first child found with the given "prop-name" property that was
-registered with ges_timeline_element_add_child_property() (and of the
-type "TypeName", if it was given) will be passed to @child, and the
+registered with ges_timeline_element_add_child_property() (and matching
+the qualifier, if one was given) will be passed to @child, and the
 registered specification of this property will be passed to @pspec.</doc>
         <source-position filename="../subprojects/gst-editing-services/ges/ges-timeline-element.h"/>
         <return-value transfer-ownership="none">
@@ -11936,12 +11941,14 @@ optionally by more name/return location pairs, followed by %NULL</doc>
 "TypeName::prop-name", where "prop-name" is the name of the property
 to get (as used in g_object_get()), and "TypeName" is the type name of
 the child (as returned by G_OBJECT_TYPE_NAME()). The latter format is
-useful when two children of different types share the same property
-name.
+useful when two children share the same property name. Since 1.30, that
+"TypeName" qualifier may also be a child's #GstObject name (as returned
+by GST_OBJECT_NAME()), which disambiguates two children of the same type,
+e.g. "a::saturation".
 
 The first child found with the given "prop-name" property that was
-registered with ges_timeline_element_add_child_property() (and of the
-type "TypeName", if it was given) will have the corresponding
+registered with ges_timeline_element_add_child_property() (and matching
+the qualifier, if one was given) will have the corresponding
 property copied into @value.
 
 Note that ges_timeline_element_get_child_properties() may be more
@@ -12237,12 +12244,14 @@ returned array</doc>
 "TypeName::prop-name", where "prop-name" is the name of the property
 to look up (as used in g_object_get()), and "TypeName" is the type name
 of the child (as returned by G_OBJECT_TYPE_NAME()). The latter format is
-useful when two children of different types share the same property
-name.
+useful when two children share the same property name. Since 1.30, that
+"TypeName" qualifier may also be a child's #GstObject name (as returned
+by GST_OBJECT_NAME()), which disambiguates two children of the same type,
+e.g. "a::saturation".
 
 The first child found with the given "prop-name" property that was
-registered with ges_timeline_element_add_child_property() (and of the
-type "TypeName", if it was given) will be passed to @child, and the
+registered with ges_timeline_element_add_child_property() (and matching
+the qualifier, if one was given) will be passed to @child, and the
 registered specification of this property will be passed to @pspec.</doc>
         <source-position filename="../subprojects/gst-editing-services/ges/ges-timeline-element.h"/>
         <return-value transfer-ownership="none">
@@ -12489,14 +12498,16 @@ ges_timeline_element_add_child_property() is set to @value.</doc>
 "TypeName::prop-name", where "prop-name" is the name of the property
 to set (as used in g_object_set()), and "TypeName" is the type name of
 the child (as returned by G_OBJECT_TYPE_NAME()). The latter format is
-useful when two children of different types share the same property
-name.
+useful when two children share the same property name. Since 1.30, that
+"TypeName" qualifier may also be a child's #GstObject name (as returned
+by GST_OBJECT_NAME()), which disambiguates two children of the same type,
+e.g. "a::saturation".
 
 The first child found with the given "prop-name" property that was
-registered with ges_timeline_element_add_child_property() (and of the
-type "TypeName", if it was given) will have the corresponding
+registered with ges_timeline_element_add_child_property() (and matching
+the qualifier, if one was given) will have the corresponding
 property set to @value. Other children that may have also matched the
-property name (and type name) are left unchanged!</doc>
+property name (and qualifier) are left unchanged!</doc>
         <source-position filename="../subprojects/gst-editing-services/ges/ges-timeline-element.h"/>
         <return-value transfer-ownership="none">
           <doc xml:space="preserve" filename="../subprojects/gst-editing-services/ges/ges-timeline-element.c">%TRUE if the property was found and set.</doc>

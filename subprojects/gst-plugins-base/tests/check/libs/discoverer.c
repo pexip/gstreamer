@@ -29,7 +29,7 @@
 #include <glib/gstdio.h>
 #include <glib/gprintf.h>
 
-static gboolean have_theora, have_ogg;
+static gboolean have_theora, have_ogg, have_mp3_parser;
 
 GST_START_TEST (test_disco_init)
 {
@@ -102,6 +102,129 @@ missing_plugins:
   gst_discoverer_info_unref (info);
   g_object_unref (dc);
   g_free (uri);
+}
+
+GST_END_TEST;
+
+/* A minimal OGM text stream (tests/files/ogm-text.ogm): typefind reports
+ * application/x-ogm-text at the root and ogmtextparse re-exposes the same
+ * stream as text/x-raw. The OGM text caps are classified as a subtitle
+ * stream, so both nodes are described as one subtitle stream info; as with
+ * other decode chains (e.g. theora), the info keeps the codec caps of the
+ * root node rather than the raw node's caps. */
+GST_START_TEST (test_disco_ogm_text)
+{
+  GError *err = NULL;
+  GstDiscoverer *dc;
+  GstDiscovererInfo *info;
+  GstCaps *caps;
+  GstDiscovererStreamInfo *sinfo;
+  GList *streams;
+  gchar *uri, *path =
+      g_build_filename (GST_TEST_FILES_PATH, "ogm-text.ogm", NULL);
+
+  /* high timeout, in case we're running under valgrind */
+  dc = gst_discoverer_new (30 * GST_SECOND, &err);
+  fail_unless (dc != NULL);
+  fail_unless (err == NULL);
+
+  uri = gst_filename_to_uri (path, &err);
+  g_free (path);
+  fail_unless (err == NULL);
+
+  info = gst_discoverer_discover_uri (dc, uri, &err);
+  fail_unless (info);
+
+  /* ogmtext typefinder and ogmtextparse are in the ogg plugin; without it
+   * the stream can not even be identified */
+  if (have_ogg) {
+    fail_unless_equals_int (gst_discoverer_info_get_result (info),
+        GST_DISCOVERER_OK);
+    fail_unless (err == NULL);
+
+    streams = gst_discoverer_info_get_stream_list (info);
+    fail_unless_equals_int (g_list_length (streams), 1);
+    sinfo = g_list_nth_data (streams, 0);
+    fail_unless (GST_IS_DISCOVERER_SUBTITLE_INFO (sinfo));
+    caps = gst_discoverer_stream_info_get_caps (sinfo);
+    fail_unless_equals_string (gst_structure_get_name (gst_caps_get_structure
+            (caps, 0)), "application/x-ogm-text");
+    gst_caps_unref (caps);
+    gst_discoverer_stream_info_list_free (streams);
+  }
+
+  gst_discoverer_info_unref (info);
+  g_object_unref (dc);
+  g_free (uri);
+}
+
+GST_END_TEST;
+
+/* Minimal MP3 stream (tests/files/mp3-topology-uaf.bin, from OSS-Fuzz
+ * testcase 4764783547842560) whose stream topology contains a nested "next"
+ * node whose caps match its own parent. Parsing that node used to unref the
+ * parent stream info while a caller still held it, crashing when the caller
+ * wrote through the freed pointer. Push-based discovery (appsrc) as in the
+ * fuzzing harness. */
+static void
+push_data_on_source_setup (GstDiscoverer * dc, GstElement * source,
+    gpointer data)
+{
+  GBytes *bytes = data;
+  gsize size;
+  const guint8 *map;
+  GstBuffer *buf;
+  GstFlowReturn ret;
+
+  map = g_bytes_get_data (bytes, &size);
+  buf = gst_buffer_new_wrapped_full (GST_MEMORY_FLAG_READONLY,
+      (gpointer) map, size, 0, size, NULL, NULL);
+  g_object_set (G_OBJECT (source), "size", (gint64) size, NULL);
+  g_signal_emit_by_name (G_OBJECT (source), "push-buffer", buf, &ret);
+  gst_buffer_unref (buf);
+}
+
+GST_START_TEST (test_disco_push_nested_same_caps)
+{
+  GError *err = NULL;
+  GstDiscoverer *dc;
+  GstDiscovererInfo *info;
+  gchar *path;
+  gpointer contents;
+  gsize size;
+  GBytes *bytes;
+
+  if (!have_mp3_parser) {
+    GST_INFO ("No mp3 parser, skipping");
+    return;
+  }
+
+  path = g_build_filename (GST_TEST_FILES_PATH, "mp3-topology-uaf.bin", NULL);
+
+  if (!g_file_get_contents (path, (gchar **) & contents, &size, &err)) {
+    g_free (path);
+    fail ("Could not read test file: %s", err->message);
+  }
+  g_free (path);
+  bytes = g_bytes_new_take (contents, size);
+
+  /* high timeout, in case we're running under valgrind */
+  dc = gst_discoverer_new (30 * GST_SECOND, &err);
+  fail_unless (dc != NULL);
+  fail_unless (err == NULL);
+
+  g_signal_connect (dc, "source-setup",
+      (GCallback) push_data_on_source_setup, bytes);
+
+  /* the point of the test is that discovery completes without crashing;
+   * the result itself depends on which plugins are available */
+  info = gst_discoverer_discover_uri (dc, "appsrc://", &err);
+  fail_unless (info != NULL);
+  g_clear_error (&err);
+
+  gst_discoverer_info_unref (info);
+  g_object_unref (dc);
+  g_bytes_unref (bytes);
 }
 
 GST_END_TEST;
@@ -996,6 +1119,10 @@ discoverer_suite (void)
       "theoradec", GST_VERSION_MAJOR, GST_VERSION_MINOR, 0);
   have_ogg = gst_registry_check_feature_version (gst_registry_get (),
       "oggdemux", GST_VERSION_MAJOR, GST_VERSION_MINOR, 0);
+  /* the nested-topology reproducer only exercises the topology parser, so
+   * the mp3 parser alone is enough to trigger it */
+  have_mp3_parser = gst_registry_check_feature_version (gst_registry_get (),
+      "mpegaudioparse", GST_VERSION_MAJOR, GST_VERSION_MINOR, 0);
 
   suite_add_tcase (s, tc_chain);
   tcase_add_test (tc_chain, test_disco_init);
@@ -1005,6 +1132,8 @@ discoverer_suite (void)
   tcase_add_test (tc_chain, test_disco_sync_reuse_timeout);
   tcase_add_test (tc_chain, test_disco_missing_plugins);
   tcase_add_test (tc_chain, test_disco_serializing);
+  tcase_add_test (tc_chain, test_disco_ogm_text);
+  tcase_add_test (tc_chain, test_disco_push_nested_same_caps);
   tcase_add_test (tc_chain, test_disco_async);
   tcase_add_test (tc_chain, test_disco_async_custom_context);
   tcase_add_test (tc_chain, test_disco_async_reuse);

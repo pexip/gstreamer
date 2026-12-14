@@ -649,6 +649,7 @@ struct ConstBuffer
   float alpha;
   int do_blend;
   int do_convert;
+  int premultiplied_alpha;
   float transform_u[2];
   float transform_v[2];
   float transform_offset[2];
@@ -702,8 +703,13 @@ typedef struct _TextureFormat
 #define MAKE_FORMAT_RGBAP(f,cf,sample_func) \
   { GST_VIDEO_FORMAT_ ##f,  { CU_AD_FORMAT_ ##cf, CU_AD_FORMAT_ ##cf, \
       CU_AD_FORMAT_ ##cf, CU_AD_FORMAT_ ##cf }, {1, 1, 1, 1}, sample_func }
+#define MAKE_FORMAT_GRAY(f,cf,sample_func) \
+  { GST_VIDEO_FORMAT_ ##f,  { CU_AD_FORMAT_ ##cf, CU_AD_FORMAT_NONE, \
+      CU_AD_FORMAT_NONE, CU_AD_FORMAT_NONE }, {1, 0, 0, 0}, sample_func }
 
 static const TextureFormat format_map[] = {
+  MAKE_FORMAT_GRAY (GRAY8, UNSIGNED_INT8, "GRAY"),
+  MAKE_FORMAT_GRAY (GRAY16_LE, UNSIGNED_INT16, "GRAY"),
   MAKE_FORMAT_YUV_PLANAR (I420, UNSIGNED_INT8, SAMPLE_YUV_PLANAR),
   MAKE_FORMAT_YUV_PLANAR (YV12, UNSIGNED_INT8, SAMPLE_YV12),
   MAKE_FORMAT_YUV_SEMI_PLANAR (NV12, UNSIGNED_INT8, SAMPLE_SEMI_PLANAR),
@@ -752,7 +758,29 @@ enum
   PROP_VIDEO_DIRECTION,
   PROP_ALPHA,
   PROP_BLEND,
+  PROP_SRC_ALPHA_MODE,
 };
+
+GType
+gst_cuda_converter_alpha_mode_get_type (void)
+{
+  static GType type = 0;
+  static const GEnumValue alpha_mode[] = {
+    {GST_CUDA_CONVERTER_ALPHA_MODE_UNSPECIFIED,
+        "GST_CUDA_CONVERTER_ALPHA_MODE_UNSPECIFIED", "unspecified"},
+    {GST_CUDA_CONVERTER_ALPHA_MODE_PREMULTIPLIED,
+        "GST_CUDA_CONVERTER_ALPHA_MODE_PREMULTIPLIED", "premultiplied"},
+    {GST_CUDA_CONVERTER_ALPHA_MODE_STRAIGHT,
+        "GST_CUDA_CONVERTER_ALPHA_MODE_STRAIGHT", "straight"},
+    {0, nullptr, nullptr},
+  };
+
+  GST_CUDA_CALL_ONCE_BEGIN {
+    type = g_enum_register_static ("GstCudaConverterAlphaMode", alpha_mode);
+  } GST_CUDA_CALL_ONCE_END;
+
+  return type;
+}
 
 struct _GstCudaConverterPrivate
 {
@@ -809,6 +837,8 @@ struct _GstCudaConverterPrivate
   CUfilter_mode filter_mode = CU_TR_FILTER_MODE_LINEAR;
   gdouble alpha = 1.0;
   gboolean blend = FALSE;
+  GstCudaConverterAlphaMode src_alpha_mode =
+      GST_CUDA_CONVERTER_ALPHA_MODE_UNSPECIFIED;
 };
 
 static void gst_cuda_converter_dispose (GObject * object);
@@ -873,6 +903,10 @@ gst_cuda_converter_class_init (GstCudaConverterClass * klass)
   g_object_class_install_property (object_class, PROP_BLEND,
       g_param_spec_boolean ("blend", "Blend",
           "Enable alpha blending", FALSE, param_flags));
+  g_object_class_install_property (object_class, PROP_SRC_ALPHA_MODE,
+      g_param_spec_enum ("src-alpha-mode", "Source Alpha Mode",
+          "Source alpha mode", GST_TYPE_CUDA_CONVERTER_ALPHA_MODE,
+          GST_CUDA_CONVERTER_ALPHA_MODE_UNSPECIFIED, param_flags));
 
   GST_DEBUG_CATEGORY_INIT (gst_cuda_converter_debug,
       "cudaconverter", 0, "cudaconverter");
@@ -892,6 +926,9 @@ gst_cuda_converter_dispose (GObject * object)
   auto stream = gst_cuda_stream_get_handle (priv->stream);
 
   if (self->context && gst_cuda_context_push (self->context)) {
+    if (stream)
+      CuStreamSynchronize (stream);
+
     if (priv->unpack_module) {
       CuModuleUnload (priv->unpack_module);
       priv->unpack_module = nullptr;
@@ -901,6 +938,8 @@ gst_cuda_converter_dispose (GObject * object)
       CuModuleUnload (priv->main_module);
       priv->main_module = nullptr;
     }
+
+    gst_cuda_context_pop (nullptr);
   }
 
   if (priv->fallback_mem) {
@@ -908,8 +947,6 @@ gst_cuda_converter_dispose (GObject * object)
     priv->fallback_mem = nullptr;
   }
 
-  if (stream)
-    CuStreamSynchronize (stream);
   gst_clear_cuda_stream (&priv->stream);
   gst_clear_object (&self->context);
 
@@ -1041,6 +1078,7 @@ gst_cuda_converter_set_property (GObject * object, guint prop_id,
       if (priv->alpha != alpha) {
         priv->update_const_buf = TRUE;
         priv->const_buf->alpha = (float) alpha;
+        priv->alpha = alpha;
       }
       break;
     }
@@ -1050,6 +1088,18 @@ gst_cuda_converter_set_property (GObject * object, guint prop_id,
       if (priv->blend != blend) {
         priv->update_const_buf = TRUE;
         priv->const_buf->do_blend = blend;
+        priv->blend = blend;
+      }
+      break;
+    }
+    case PROP_SRC_ALPHA_MODE:
+    {
+      auto mode = (GstCudaConverterAlphaMode) g_value_get_enum (value);
+      if (priv->src_alpha_mode != mode) {
+        priv->update_const_buf = TRUE;
+        priv->src_alpha_mode = mode;
+        priv->const_buf->premultiplied_alpha =
+            (mode == GST_CUDA_CONVERTER_ALPHA_MODE_PREMULTIPLIED) ? 1 : 0;
       }
       break;
     }
@@ -1103,6 +1153,9 @@ gst_cuda_converter_get_property (GObject * object, guint prop_id,
       break;
     case PROP_BLEND:
       g_value_set_boolean (value, priv->blend);
+      break;
+    case PROP_SRC_ALPHA_MODE:
+      g_value_set_enum (value, priv->src_alpha_mode);
       break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -1214,6 +1267,45 @@ gst_cuda_converter_update_transform (GstCudaConverter * self, float input_width,
       priv->const_buf->transform_offset[1]);
 }
 
+static void
+convert_info_gray_to_yuv (const GstVideoInfo * gray, GstVideoInfo * yuv)
+{
+  GstVideoInfo tmp;
+
+  if (!GST_VIDEO_INFO_IS_GRAY (gray)) {
+    *yuv = *gray;
+    return;
+  }
+
+  if (gray->finfo->depth[0] == 8) {
+    gst_video_info_set_format (&tmp,
+        GST_VIDEO_FORMAT_Y444, gray->width, gray->height);
+  } else {
+    gst_video_info_set_format (&tmp,
+        GST_VIDEO_FORMAT_Y444_16LE, gray->width, gray->height);
+  }
+
+  tmp.colorimetry.range = gray->colorimetry.range;
+  if (tmp.colorimetry.range == GST_VIDEO_COLOR_RANGE_UNKNOWN ||
+      tmp.colorimetry.range == GST_VIDEO_COLOR_RANGE_0_1) {
+    tmp.colorimetry.range = GST_VIDEO_COLOR_RANGE_0_255;
+  }
+
+  tmp.colorimetry.primaries = gray->colorimetry.primaries;
+  if (tmp.colorimetry.primaries == GST_VIDEO_COLOR_PRIMARIES_UNKNOWN)
+    tmp.colorimetry.primaries = GST_VIDEO_COLOR_PRIMARIES_BT709;
+
+  tmp.colorimetry.transfer = gray->colorimetry.transfer;
+  if (tmp.colorimetry.transfer == GST_VIDEO_TRANSFER_UNKNOWN)
+    tmp.colorimetry.transfer = GST_VIDEO_TRANSFER_BT709;
+
+  tmp.colorimetry.matrix = gray->colorimetry.matrix;
+  if (tmp.colorimetry.matrix == GST_VIDEO_COLOR_MATRIX_UNKNOWN)
+    tmp.colorimetry.matrix = GST_VIDEO_COLOR_MATRIX_BT709;
+
+  *yuv = tmp;
+}
+
 static gboolean
 gst_cuda_converter_setup (GstCudaConverter * self)
 {
@@ -1221,6 +1313,7 @@ gst_cuda_converter_setup (GstCudaConverter * self)
   const GstVideoInfo *in_info;
   const GstVideoInfo *out_info;
   const GstVideoInfo *texture_info;
+  GstVideoInfo matrix_in, matrix_out;
   GstCudaColorMatrix convert_matrix;
   GstCudaColorMatrix border_color_matrix;
   gdouble border_color[4];
@@ -1238,6 +1331,9 @@ gst_cuda_converter_setup (GstCudaConverter * self)
   texture_info = &priv->texture_info;
   in_color = &in_info->colorimetry;
   out_color = &out_info->colorimetry;
+
+  convert_info_gray_to_yuv (in_info, &matrix_in);
+  convert_info_gray_to_yuv (out_info, &matrix_out);
 
   memset (&convert_matrix, 0, sizeof (GstCudaColorMatrix));
   color_matrix_identity (&convert_matrix);
@@ -1338,6 +1434,12 @@ gst_cuda_converter_setup (GstCudaConverter * self)
     case GST_VIDEO_FORMAT_GBRA:
       output_name = "GBRA";
       break;
+    case GST_VIDEO_FORMAT_GRAY8:
+      output_name = "GRAY8";
+      break;
+    case GST_VIDEO_FORMAT_GRAY16_LE:
+      output_name = "GRAY16";
+      break;
     case GST_VIDEO_FORMAT_VUYA:
       output_name = "VUYA";
       break;
@@ -1411,7 +1513,7 @@ gst_cuda_converter_setup (GstCudaConverter * self)
         out_info->width, out_info->height);
 
     gst_cuda_rgb_to_yuv_matrix_unorm (&rgb_info,
-        out_info, &border_color_matrix);
+        &matrix_out, &border_color_matrix);
   }
 
   for (i = 0; i < 3; i++) {
@@ -1433,7 +1535,7 @@ gst_cuda_converter_setup (GstCudaConverter * self)
       if (in_color->range == out_color->range) {
         GST_DEBUG_OBJECT (self, "RGB -> RGB conversion without matrix");
       } else {
-        if (!gst_cuda_color_range_adjust_matrix_unorm (in_info, out_info,
+        if (!gst_cuda_color_range_adjust_matrix_unorm (&matrix_in, &matrix_out,
                 &convert_matrix)) {
           GST_ERROR_OBJECT (self, "Failed to get RGB range adjust matrix");
           return FALSE;
@@ -1449,8 +1551,8 @@ gst_cuda_converter_setup (GstCudaConverter * self)
       }
     } else {
       /* RGB -> YUV */
-      if (!gst_cuda_rgb_to_yuv_matrix_unorm (in_info,
-              out_info, &convert_matrix)) {
+      if (!gst_cuda_rgb_to_yuv_matrix_unorm (&matrix_in,
+              &matrix_out, &convert_matrix)) {
         GST_ERROR_OBJECT (self, "Failed to get RGB -> YUV transform matrix");
         return FALSE;
       }
@@ -1464,7 +1566,7 @@ gst_cuda_converter_setup (GstCudaConverter * self)
   } else {
     if (GST_VIDEO_INFO_IS_RGB (out_info)) {
       /* YUV -> RGB */
-      if (!gst_cuda_yuv_to_rgb_matrix_unorm (in_info, out_info,
+      if (!gst_cuda_yuv_to_rgb_matrix_unorm (&matrix_in, &matrix_out,
               &convert_matrix)) {
         GST_ERROR_OBJECT (self, "Failed to get YUV -> RGB transform matrix");
         return FALSE;
@@ -1480,7 +1582,7 @@ gst_cuda_converter_setup (GstCudaConverter * self)
       if (in_color->range == out_color->range) {
         GST_DEBUG_OBJECT (self, "YUV -> YU conversion without matrix");
       } else {
-        if (!gst_cuda_color_range_adjust_matrix_unorm (in_info, out_info,
+        if (!gst_cuda_color_range_adjust_matrix_unorm (&matrix_in, &matrix_out,
                 &convert_matrix)) {
           GST_ERROR_OBJECT (self, "Failed to get GRAY range adjust matrix");
           return FALSE;
@@ -1519,6 +1621,7 @@ gst_cuda_converter_setup (GstCudaConverter * self)
   priv->const_buf->fill_border = 0;
   priv->const_buf->alpha = 1;
   priv->const_buf->do_blend = 0;
+  priv->const_buf->premultiplied_alpha = 0;
 
   gst_cuda_converter_update_transform (self, (float) priv->src_width,
       (float) priv->src_height);
@@ -1553,21 +1656,23 @@ gst_cuda_converter_setup (GstCudaConverter * self)
         std::string (priv->texture_fmt->sample_func);
     std::string output_define = std::string ("-DOUTPUT=Output") + output_name;
     const gchar *opts[2] = { sampler_define.c_str (), output_define.c_str () };
-
-    std::lock_guard < std::mutex > lk (g_kernel_table_lock);
     std::string cubin_kernel_name =
         kernel_name + "_device_" + std::to_string (cuda_device);
-    auto cubin = g_cubin_table.find (cubin_kernel_name);
-    if (cubin == g_cubin_table.end ()) {
-      GST_DEBUG_OBJECT (self, "Building CUBIN");
-      program =
-          gst_cuda_nvrtc_compile_cubin_with_option (GstCudaConverterMain_str,
-          cuda_device, opts, 2);
-      if (program)
-        g_cubin_table[cubin_kernel_name] = program;
-    } else {
-      GST_DEBUG_OBJECT (self, "Found cached CUBIN");
-      program = cubin->second;
+
+    {
+      std::lock_guard < std::mutex > lk (g_kernel_table_lock);
+      auto cubin = g_cubin_table.find (cubin_kernel_name);
+      if (cubin == g_cubin_table.end ()) {
+        GST_DEBUG_OBJECT (self, "Building CUBIN");
+        program =
+            gst_cuda_nvrtc_compile_cubin_with_option (GstCudaConverterMain_str,
+            cuda_device, opts, 2);
+        if (program)
+          g_cubin_table[cubin_kernel_name] = program;
+      } else {
+        GST_DEBUG_OBJECT (self, "Found cached CUBIN");
+        program = cubin->second;
+      }
     }
 
     if (program) {
@@ -1581,6 +1686,7 @@ gst_cuda_converter_setup (GstCudaConverter * self)
     }
 
     if (!program) {
+      std::lock_guard < std::mutex > lk (g_kernel_table_lock);
       auto ptx = g_ptx_table.find (kernel_name);
       if (ptx == g_ptx_table.end ()) {
         GST_DEBUG_OBJECT (self, "Building PTX");
@@ -1637,20 +1743,22 @@ gst_cuda_converter_setup (GstCudaConverter * self)
     }
 
     if (!program) {
-      std::lock_guard < std::mutex > lk (g_kernel_table_lock);
       std::string cubin_kernel_name =
           unpack_module_name + "_device_" + std::to_string (cuda_device);
 
-      auto cubin = g_cubin_table.find (cubin_kernel_name);
-      if (cubin == g_cubin_table.end ()) {
-        GST_DEBUG_OBJECT (self, "Building CUBIN");
-        program = gst_cuda_nvrtc_compile_cubin (GstCudaConverterUnpack_str,
-            cuda_device);
-        if (program)
-          g_cubin_table[cubin_kernel_name] = program;
-      } else {
-        GST_DEBUG_OBJECT (self, "Found cached CUBIN");
-        program = cubin->second;
+      {
+        std::lock_guard < std::mutex > lk (g_kernel_table_lock);
+        auto cubin = g_cubin_table.find (cubin_kernel_name);
+        if (cubin == g_cubin_table.end ()) {
+          GST_DEBUG_OBJECT (self, "Building CUBIN");
+          program = gst_cuda_nvrtc_compile_cubin (GstCudaConverterUnpack_str,
+              cuda_device);
+          if (program)
+            g_cubin_table[cubin_kernel_name] = program;
+        } else {
+          GST_DEBUG_OBJECT (self, "Found cached CUBIN");
+          program = cubin->second;
+        }
       }
 
       if (program) {
@@ -1664,6 +1772,7 @@ gst_cuda_converter_setup (GstCudaConverter * self)
       }
 
       if (!program) {
+        std::lock_guard < std::mutex > lk (g_kernel_table_lock);
         auto ptx = g_ptx_table.find (unpack_module_name);
         if (ptx == g_ptx_table.end ()) {
           GST_DEBUG_OBJECT (self, "Building PTX");
@@ -1899,7 +2008,7 @@ out:
 
 /**
  * gst_cuda_converter_convert_frame:
- * @convert: a #GstCudaConverter
+ * @converter: a #GstCudaConverter
  * @stream: (nullable): a #GstCudaStream
  * @src_frame: a #GstVideoFrame
  * @dst_frame: a #GstVideoFrame
@@ -1943,8 +2052,25 @@ gst_cuda_converter_convert_frame (GstCudaConverter * converter,
   g_assert (format);
 
   std::lock_guard < std::mutex > lk (priv->lock);
-  if (!priv->fill_border && (priv->dest_width <= 0 || priv->dest_height <= 0))
-    return TRUE;
+
+  width = GST_VIDEO_FRAME_WIDTH (dst_frame);
+  height = GST_VIDEO_FRAME_HEIGHT (dst_frame);
+
+  if (!priv->fill_border) {
+    gint x1 = MAX (priv->dest_x, 0);
+    gint y1 = MAX (priv->dest_y, 0);
+    gint64 x2 = MIN ((gint64) priv->dest_x + priv->dest_width, (gint64) width);
+    gint64 y2 =
+        MIN ((gint64) priv->dest_y + priv->dest_height, (gint64) height);
+
+    if (x2 <= x1 || y2 <= y1)
+      return TRUE;
+
+    off_x = x1;
+    off_y = y1;
+    width = (gint) (x2 - x1);
+    height = (gint) (y2 - y1);
+  }
 
   gpointer args[] = { &texture[0], &texture[1], &texture[2], &texture[3],
     &dst[0], &dst[1], &dst[2], &dst[3], &stride[0], &stride[1],
@@ -2053,21 +2179,6 @@ gst_cuda_converter_convert_frame (GstCudaConverter * converter,
               src_frame, stream_handle, texture)) {
         goto out;
       }
-    }
-  }
-
-  width = GST_VIDEO_FRAME_WIDTH (dst_frame);
-  height = GST_VIDEO_FRAME_HEIGHT (dst_frame);
-
-  if (!priv->fill_border) {
-    if (priv->dest_width < width) {
-      off_x = priv->dest_x;
-      width = priv->dest_width;
-    }
-
-    if (priv->dest_height < height) {
-      off_y = priv->dest_y;
-      height = priv->dest_height;
     }
   }
 

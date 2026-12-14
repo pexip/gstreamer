@@ -31,6 +31,7 @@
 #include <gst/video/video.h>
 #include <gst/video/video-sei.h>
 #include "gst-libs/gst/codecparsers/gsth264parser.h"
+#include "gst-libs/gst/codecparsers/gsth264bitwriter.h"
 #include "parser.h"
 
 #define SRC_CAPS_TMPL   "video/x-h264, parsed=(boolean)false"
@@ -370,6 +371,57 @@ verify_h264parse_compatible_caps (guint profile_idc, guint constraint_set_flags,
 GST_START_TEST (test_parse_normal)
 {
   gst_parser_test_normal (h264_idrframe, sizeof (h264_idrframe));
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_parse_reject_forbidden_nal_header)
+{
+  const guint8 bogus_subset_sps[] = {
+    0x00, 0x00, 0x00, 0x01, 0xaf, 0x49, 0x00, 0xf0,
+    0xae, 0x49, 0x00
+  };
+  guint8 au[sizeof (h264_sps) + sizeof (h264_pps) + sizeof (h264_idrframe)];
+  GstHarness *h = gst_harness_new ("h264parse");
+  GstCaps *caps;
+  const GstStructure *s;
+  gint width, height, new_width, new_height;
+
+  gst_harness_set_caps_str (h,
+      "video/x-h264,stream-format=byte-stream,alignment=au",
+      "video/x-h264,stream-format=byte-stream,alignment=au");
+
+  memcpy (au, h264_sps, sizeof (h264_sps));
+  memcpy (au + sizeof (h264_sps), h264_pps, sizeof (h264_pps));
+  memcpy (au + sizeof (h264_sps) + sizeof (h264_pps), h264_idrframe,
+      sizeof (h264_idrframe));
+  fail_unless_equals_int (gst_harness_push (h,
+          gst_buffer_new_memdup (au, sizeof (au))), GST_FLOW_OK);
+
+  caps = gst_pad_get_current_caps (h->sinkpad);
+  fail_unless (caps != NULL);
+  s = gst_caps_get_structure (caps, 0);
+  fail_unless (gst_structure_get_int (s, "width", &width));
+  fail_unless (gst_structure_get_int (s, "height", &height));
+  gst_caps_unref (caps);
+
+  fail_unless_equals_int (gst_harness_push (h,
+          gst_buffer_new_memdup (bogus_subset_sps,
+              sizeof (bogus_subset_sps))), GST_FLOW_OK);
+  fail_unless_equals_int (gst_harness_push (h,
+          gst_buffer_new_memdup (h264_idrframe,
+              sizeof (h264_idrframe))), GST_FLOW_OK);
+
+  caps = gst_pad_get_current_caps (h->sinkpad);
+  fail_unless (caps != NULL);
+  s = gst_caps_get_structure (caps, 0);
+  fail_unless (gst_structure_get_int (s, "width", &new_width));
+  fail_unless (gst_structure_get_int (s, "height", &new_height));
+  fail_unless_equals_int (width, new_width);
+  fail_unless_equals_int (height, new_height);
+  gst_caps_unref (caps);
+
+  gst_harness_teardown (h);
 }
 
 GST_END_TEST;
@@ -770,6 +822,34 @@ GST_START_TEST (test_parse_compatible_caps)
 
 GST_END_TEST;
 
+/* VUI timing whose time_scale does not fit the gint used for the
+ * framerate. The resulting fraction (G_MININT/...) is rejected by
+ * gst_value_collect_fraction() with a critical, which h264parse must
+ * not feed it: such timing info must be treated as unknown. */
+GST_START_TEST (test_parse_vui_invalid_framerate)
+{
+  GstHarness *h;
+  GstBuffer *buf;
+  const guint8 bytestream[] = {
+    0x00, 0x00, 0x01, 0x27, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x09, 0x03, 0x40,
+    0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x0d,
+  };
+
+  h = gst_harness_new_parse ("h264parse");
+  gst_harness_set_src_caps_str (h,
+      "video/x-h264, stream-format=byte-stream, alignment=nal");
+
+  buf = gst_buffer_new_and_alloc (sizeof (bytestream));
+  gst_buffer_fill (buf, 0, bytestream, sizeof (bytestream));
+  fail_unless_equals_int (gst_harness_push (h, buf), GST_FLOW_OK);
+
+  fail_unless (gst_harness_push_event (h, gst_event_new_eos ()));
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 static Suite *
 h264parse_suite (void)
 {
@@ -778,6 +858,8 @@ h264parse_suite (void)
 
   suite_add_tcase (s, tc_chain);
   tcase_add_test (tc_chain, test_parse_normal);
+  if (ctx_sink_template == &sinktemplate_bs_au)
+    tcase_add_test (tc_chain, test_parse_reject_forbidden_nal_header);
   tcase_add_test (tc_chain, test_parse_drain_single);
   tcase_add_test (tc_chain, test_parse_drain_garbage);
   tcase_add_test (tc_chain, test_parse_split);
@@ -1521,6 +1603,57 @@ h264parse_sliced_suite (void)
 }
 
 
+GST_START_TEST (test_parse_forbidden_nal_progress)
+{
+  static const guint8 forbidden[] = { 0x00, 0x00, 0x00, 0x01, 0xb2, 0x05 };
+  GstHarness *h = gst_harness_new ("h264parse");
+  GstBuffer *buf;
+  guint pictures = 0;
+
+  gst_harness_set_caps_str (h,
+      (__i__ & 1) ? "video/x-h264, stream-format=byte-stream" :
+      "video/x-h264, stream-format=byte-stream, alignment=au",
+      "video/x-h264, stream-format=byte-stream, alignment=au");
+
+  buf = composite_buffer (0, 0, 4,
+      h264_aud, sizeof (h264_aud),
+      h264_slicing_sps, sizeof (h264_slicing_sps),
+      h264_slicing_pps, sizeof (h264_slicing_pps),
+      h264_idr_slice_1, sizeof (h264_idr_slice_1));
+  fail_unless_equals_int (gst_harness_push (h, buf), GST_FLOW_OK);
+
+  /* Exercise a forbidden NAL both at the start of a buffer and after an AUD. */
+  if (__i__ & 2)
+    buf = composite_buffer (GST_SECOND, 0, 2,
+        h264_aud, sizeof (h264_aud), forbidden, sizeof (forbidden));
+  else
+    buf = composite_buffer (GST_SECOND, 0, 1, forbidden, sizeof (forbidden));
+  fail_unless_equals_int (gst_harness_push (h, buf), GST_FLOW_OK);
+
+  buf = composite_buffer (2 * GST_SECOND, 0, 2,
+      h264_aud, sizeof (h264_aud), h264_idr_slice_1, sizeof (h264_idr_slice_1));
+  fail_unless_equals_int (gst_harness_push (h, buf), GST_FLOW_OK);
+  /* A following start code completes the delimiter in unaligned input. */
+  buf = composite_buffer (3 * GST_SECOND, 0, 2,
+      h264_aud, sizeof (h264_aud), h264_aud, sizeof (h264_aud));
+  fail_unless_equals_int (gst_harness_push (h, buf), GST_FLOW_OK);
+
+  /* Both pictures must arrive before EOS, rather than waiting behind metadata. */
+  while ((buf = gst_harness_try_pull (h))) {
+    gsize size = gst_buffer_get_size (buf);
+
+    if (size >= sizeof (h264_idr_slice_1) &&
+        gst_buffer_memcmp (buf, size - sizeof (h264_idr_slice_1),
+            h264_idr_slice_1, sizeof (h264_idr_slice_1)) == 0)
+      pictures++;
+    gst_buffer_unref (buf);
+  }
+  fail_unless_equals_int (pictures, 2);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_parse_sei_closedcaptions)
 {
   GstVideoCaptionMeta *cc;
@@ -2017,6 +2150,244 @@ GST_START_TEST (test_packetized_avc_drop_corrupt)
 
 GST_END_TEST;
 
+GST_START_TEST (test_non_vcl_nal_duration)
+{
+  GstCaps *in_caps, *out_caps;
+  GstBuffer *buf_in, *buf_out;
+  GstClockTime expected_duration;
+  GstHarness *h = gst_harness_new ("h264parse");
+  const GstClockTime fake_duration = 12345 * GST_MSECOND;
+
+  const gchar *in_caps_str =
+      "video/x-h264, alignment=(string)nal, framerate=30/1";
+  const gchar *out_caps_str = "video/x-h264, alignment=(string)nal";
+
+  in_caps = gst_caps_from_string (in_caps_str);
+  out_caps = gst_caps_from_string (out_caps_str);
+  gst_harness_set_caps (h, in_caps, out_caps);
+
+  /* Push SPS, PPS with an arbitrary non-zero duration */
+  buf_in = wrap_buffer (h264_sps, sizeof (h264_sps), 0, 0);
+  GST_BUFFER_DURATION (buf_in) = fake_duration;
+  fail_unless_equals_int (gst_harness_push (h, buf_in), GST_FLOW_OK);
+
+  buf_in = wrap_buffer (h264_pps, sizeof (h264_pps), 0, 0);
+  GST_BUFFER_DURATION (buf_in) = fake_duration;
+  fail_unless_equals_int (gst_harness_push (h, buf_in), GST_FLOW_OK);
+
+  /* Push an IDR slice (VCL) to complete the AU */
+  buf_in = wrap_buffer (h264_idrframe, sizeof (h264_idrframe), 0, 0);
+  fail_unless_equals_int (gst_harness_push (h, buf_in), GST_FLOW_OK);
+
+  /* With framerate=30/1, a VCL frame should get duration = 1/30 s */
+  expected_duration = gst_util_uint64_scale (GST_SECOND, 1, 30);
+
+  /* First AU produces: AUD + SPS + PPS + slice = 4 buffers
+   * (h264parse inserts an AUD at the start of each AU) */
+  fail_unless_equals_int (gst_harness_buffers_in_queue (h), 4);
+
+  /* AUD - non-VCL, must have duration=0 */
+  buf_out = gst_harness_pull (h);
+  fail_unless_equals_clocktime (GST_BUFFER_DURATION (buf_out), 0);
+  gst_buffer_unref (buf_out);
+
+  /* SPS - non-VCL, must have duration=0 */
+  buf_out = gst_harness_pull (h);
+  fail_unless_equals_clocktime (GST_BUFFER_DURATION (buf_out), 0);
+  gst_buffer_unref (buf_out);
+
+  /* PPS - non-VCL, must have duration=0 */
+  buf_out = gst_harness_pull (h);
+  fail_unless_equals_clocktime (GST_BUFFER_DURATION (buf_out), 0);
+  gst_buffer_unref (buf_out);
+
+  /* IDR slice - VCL, must have the fps-based duration */
+  buf_out = gst_harness_pull (h);
+  fail_unless_equals_clocktime (GST_BUFFER_DURATION (buf_out),
+      expected_duration);
+  gst_buffer_unref (buf_out);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+/* Some cameras (seen with ACTi) append a metadata trailer to every slice
+ * NAL. It starts with an MPEG start code and, depending on the counter it
+ * carries, can contain a real 4-byte start code as well:
+ *
+ *   00 00 01 b2 05 00 00 00 01 4a 00 00 46 ... 00 00 00 00
+ *
+ * In AU alignment the parser ends the AU at the first bogus start code and
+ * the trailer becomes the next frame: "b2 05" is collected, "4a" is a
+ * 1-byte NAL, and the rest holds no start code at all. That NO_NAL result
+ * used to finish a zero-sized frame and crash baseparse. */
+static const guint8 h264_acti_trailer[] = {
+  0x00, 0x00, 0x01, 0xb2, 0x05, 0x00, 0x00, 0x00, 0x01, 0x4a, 0x00, 0x00,
+  0x46, 0xc5, 0xea, 0x64, 0x0c, 0x01, 0x00, 0x03, 0xd3, 0x0a, 0x04, 0x00,
+  0x45, 0x12, 0x00, 0x1e, 0x46, 0xc5, 0xea, 0x64, 0x8a, 0x4f, 0x0a, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+GST_START_TEST (test_parse_bytestream_junk_after_au)
+{
+  GstHarness *h;
+  GstBuffer *buf;
+  gsize au_size;
+
+  h = gst_harness_new ("h264parse");
+  gst_harness_set_caps_str (h,
+      "video/x-h264, stream-format=byte-stream, alignment=au",
+      "video/x-h264, stream-format=byte-stream, alignment=au");
+
+  /* One AU (SPS, PPS, IDR) followed by the trailer, as a depayloader in AU
+   * alignment would deliver it */
+  au_size = sizeof (h264_sps) + sizeof (h264_pps) + sizeof (h264_idrframe);
+  buf = composite_buffer (100, 0, 4, h264_sps, sizeof (h264_sps),
+      h264_pps, sizeof (h264_pps), h264_idrframe, sizeof (h264_idrframe),
+      h264_acti_trailer, sizeof (h264_acti_trailer));
+  fail_unless_equals_int (gst_harness_push (h, buf), GST_FLOW_OK);
+
+  /* Draining what is left of the trailer must not crash either */
+  fail_unless (gst_harness_push_event (h, gst_event_new_eos ()));
+
+  /* The real AU comes out intact (with the AUD the parser inserts in AU
+   * alignment), before anything made of the trailer */
+  fail_unless (gst_harness_buffers_in_queue (h) >= 1);
+  buf = gst_harness_pull (h);
+  fail_unless_equals_int (gst_buffer_get_size (buf),
+      sizeof (h264_aud) + au_size);
+  fail_unless (gst_buffer_memcmp (buf, 0, h264_aud, sizeof (h264_aud)) == 0);
+  fail_unless (gst_buffer_memcmp (buf, sizeof (h264_aud), h264_sps,
+          sizeof (h264_sps)) == 0);
+  fail_unless (gst_buffer_memcmp (buf, sizeof (h264_aud) + sizeof (h264_sps),
+          h264_pps, sizeof (h264_pps)) == 0);
+  fail_unless (gst_buffer_memcmp (buf,
+          sizeof (h264_aud) + sizeof (h264_sps) + sizeof (h264_pps),
+          h264_idrframe, sizeof (h264_idrframe)) == 0);
+  gst_buffer_unref (buf);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+/* An SPS that signals video_full_range_flag without a colour description.
+ * Per the H.264 VUI syntax video_full_range_flag is present whenever
+ * video_signal_type_present_flag is set, independently of
+ * colour_description_present_flag. h264parse must expose the (full) range and
+ * fill the matrix/transfer/primaries from the resolution (here 640x480, so
+ * SD defaults) to produce a complete colorimetry. */
+GST_START_TEST (test_parse_full_range_no_colour_description)
+{
+  GstH264SPS sps = {
+    .id = 0,
+    .profile_idc = 100,
+    .level_idc = 30,
+    .chroma_format_idc = 1,
+    .bit_depth_luma_minus8 = 0,
+    .bit_depth_chroma_minus8 = 0,
+    .scaling_matrix_present_flag = 0,
+    .log2_max_frame_num_minus4 = 0,
+    .pic_order_cnt_type = 0,
+    .log2_max_pic_order_cnt_lsb_minus4 = 0,
+    .num_ref_frames = 1,
+    .pic_width_in_mbs_minus1 = 39,
+    .pic_height_in_map_units_minus1 = 29,
+    .frame_mbs_only_flag = 1,
+    .direct_8x8_inference_flag = 1,
+    .frame_cropping_flag = 0,
+    .vui_parameters_present_flag = 1,
+    .vui_parameters = {
+          .video_signal_type_present_flag = 1,
+          .video_format = 5,
+          .video_full_range_flag = 1,
+          .colour_description_present_flag = 0,
+        },
+  };
+  GstH264PPS pps = {
+    .id = 0,
+    .sequence = &sps,
+  };
+  GstH264SliceHdr slice = {
+    .first_mb_in_slice = 0,
+    .type = GST_H264_I_SLICE,
+    .frame_num = 0,
+    .idr_pic_id = 0,
+    .pic_order_cnt_lsb = 0,
+    .pps = &pps,
+  };
+  GstHarness *h;
+  GstBuffer *buf;
+  GstCaps *caps;
+  GstStructure *s;
+  const gchar *colorimetry;
+  GstVideoColorimetry ci;
+  guint8 raw[256];
+  guint8 nal[256];
+  guint8 stream[768];
+  guint raw_size, nal_size, trail_bits, offset = 0;
+
+  /* SPS */
+  raw_size = sizeof (raw);
+  fail_unless (gst_h264_bit_writer_sps (&sps, TRUE, raw,
+          &raw_size) == GST_H264_BIT_WRITER_OK);
+  nal_size = sizeof (nal);
+  fail_unless (gst_h264_bit_writer_convert_to_nal (4, FALSE, TRUE, FALSE,
+          raw, raw_size * 8, nal, &nal_size) == GST_H264_BIT_WRITER_OK);
+  memcpy (stream + offset, nal, nal_size);
+  offset += nal_size;
+
+  /* PPS */
+  raw_size = sizeof (raw);
+  fail_unless (gst_h264_bit_writer_pps (&pps, TRUE, raw,
+          &raw_size) == GST_H264_BIT_WRITER_OK);
+  nal_size = sizeof (nal);
+  fail_unless (gst_h264_bit_writer_convert_to_nal (4, FALSE, TRUE, FALSE,
+          raw, raw_size * 8, nal, &nal_size) == GST_H264_BIT_WRITER_OK);
+  memcpy (stream + offset, nal, nal_size);
+  offset += nal_size;
+
+  /* IDR slice (header only is enough for the parser to form an AU) */
+  raw_size = sizeof (raw);
+  fail_unless (gst_h264_bit_writer_slice_hdr (&slice, TRUE,
+          GST_H264_NAL_SLICE_IDR, TRUE, raw, &raw_size,
+          &trail_bits) == GST_H264_BIT_WRITER_OK);
+  nal_size = sizeof (nal);
+  fail_unless (gst_h264_bit_writer_convert_to_nal (4, FALSE, TRUE, TRUE,
+          raw, raw_size * 8 + trail_bits, nal,
+          &nal_size) == GST_H264_BIT_WRITER_OK);
+  memcpy (stream + offset, nal, nal_size);
+  offset += nal_size;
+
+  h = gst_harness_new ("h264parse");
+  gst_harness_set_caps_str (h,
+      "video/x-h264, stream-format=(string)byte-stream",
+      "video/x-h264, parsed=(boolean)true, alignment=(string)au");
+
+  buf = gst_buffer_new_and_alloc (offset);
+  gst_buffer_fill (buf, 0, stream, offset);
+  fail_unless_equals_int (gst_harness_push (h, buf), GST_FLOW_OK);
+  gst_harness_push_event (h, gst_event_new_eos ());
+
+  caps = gst_pad_get_current_caps (h->sinkpad);
+  fail_unless (caps != NULL);
+  s = gst_caps_get_structure (caps, 0);
+  colorimetry = gst_structure_get_string (s, "colorimetry");
+  fail_unless (colorimetry != NULL,
+      "colorimetry missing from caps: %" GST_PTR_FORMAT, caps);
+  fail_unless (gst_video_colorimetry_from_string (&ci, colorimetry));
+  fail_unless_equals_int (ci.range, GST_VIDEO_COLOR_RANGE_0_255);
+  fail_unless_equals_int (ci.matrix, GST_VIDEO_COLOR_MATRIX_BT601);
+  fail_unless_equals_int (ci.transfer, GST_VIDEO_TRANSFER_BT601);
+  fail_unless_equals_int (ci.primaries, GST_VIDEO_COLOR_PRIMARIES_SMPTE170M);
+
+  gst_caps_unref (caps);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 
 /*
  * TODO:
@@ -2126,6 +2497,7 @@ main (int argc, char **argv)
 
     s = suite_create ("h264parse");
     suite_add_tcase (s, tc_chain);
+    tcase_add_loop_test (tc_chain, test_parse_forbidden_nal_progress, 0, 4);
     tcase_add_test (tc_chain, test_parse_sei_closedcaptions);
     tcase_add_test (tc_chain, test_parse_avc_duplicated_pts);
     tcase_add_test (tc_chain, test_parse_compatible_caps);
@@ -2134,6 +2506,10 @@ main (int argc, char **argv)
     tcase_add_test (tc_chain, test_parse_sei_userdefinedunregistered);
     tcase_add_test (tc_chain, test_parse_to_avc3_without_sps);
     tcase_add_test (tc_chain, test_packetized_avc_drop_corrupt);
+    tcase_add_test (tc_chain, test_non_vcl_nal_duration);
+    tcase_add_test (tc_chain, test_parse_bytestream_junk_after_au);
+    tcase_add_test (tc_chain, test_parse_full_range_no_colour_description);
+    tcase_add_test (tc_chain, test_parse_vui_invalid_framerate);
     nf += gst_check_run_suite (s, "h264parse", __FILE__);
   }
 

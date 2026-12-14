@@ -267,6 +267,14 @@ again:
 
   cmd_buf = raw->exec->cmd_buf;
 
+  GstVulkanImageMemory *vkmem =
+      (GstVulkanImageMemory *) gst_buffer_peek_memory (inbuf, 0);
+
+  if (!gst_is_vulkan_image_memory (GST_MEMORY_CAST (vkmem))) {
+    GST_ERROR_OBJECT (raw->download, "Input buffer has no Vulkan image memory");
+    goto unlock_error;
+  }
+
   if (!gst_vulkan_operation_add_frame_barrier (raw->exec, inbuf,
           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
           VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,

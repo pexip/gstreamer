@@ -589,6 +589,8 @@ gst_base_ts_mux_create_or_update_stream (GstBaseTsMux * mux,
     st = TSMUX_ST_VIDEO_DIRAC;
   } else if (strcmp (mt, "audio/x-ac3") == 0) {
     st = TSMUX_ST_PS_AUDIO_AC3;
+  } else if (strcmp (mt, "audio/x-ac4") == 0) {
+    st = TSMUX_ST_PS_AUDIO_AC4;
   } else if (strcmp (mt, "audio/x-dts") == 0) {
     st = TSMUX_ST_PS_AUDIO_DTS;
   } else if (strcmp (mt, "audio/x-lpcm") == 0) {
@@ -1463,7 +1465,12 @@ new_packet_cb (GstBuffer * buf, void *user_data, gint64 new_pcr)
 
   gst_buffer_map (buf, &map, GST_MAP_READWRITE);
 
-  if (!GST_CLOCK_TIME_IS_VALID (GST_BUFFER_PTS (buf))) {
+  /* Without a bitrate: take the output PTS from input.
+   * With a bitrate: normally tsmux calculates PTS from its byte count.
+   * If it has not (for a PCR-only packet), let it follow the
+   * agg_segment->position. Avoid using input in this case,
+   * otherwise the offset would be added a second time and PTS would jump. */
+  if (mux->bitrate == 0 && !GST_CLOCK_TIME_IS_VALID (GST_BUFFER_PTS (buf))) {
     /* tsmux isn't generating timestamps. Use the input times */
     GST_BUFFER_PTS (buf) = mux->last_ts;
   }
@@ -2202,7 +2209,26 @@ handle_scte35_section (GstBaseTsMux * mux, GstEvent * event,
   }
 
   if (!translate) {
-    g_assert (section->data);
+    gsize section_data_size;
+
+    if (!section->data) {
+      /* Manually constructed sections have no binary representation,
+       * packetize them to get one. Their splice times are already
+       * expressed in the MPEG time domain. */
+      guint8 *packetized;
+
+      packetized = gst_mpegts_section_packetize (section, &section_data_size);
+      if (G_UNLIKELY (!packetized)) {
+        GST_WARNING_OBJECT (mux,
+            "Could not packetize SCTE section, dropping it");
+        gst_mpegts_section_unref (section);
+        return;
+      }
+      section_data = g_memdup2 (packetized, section_data_size);
+    } else {
+      section_data = g_memdup2 (section->data, section->section_length);
+      section_data_size = section->section_length;
+    }
     /* Calculate the final adjustment, as a sum of:
      * - The adjustment in the original packet
      * - The offset introduced between the original local PTS
@@ -2216,15 +2242,14 @@ handle_scte35_section (GstBaseTsMux * mux, GstEvent * event,
         GSTTIMEDIFF_TO_MPEGTIME (gst_event_get_running_time_offset (event));
 
     pts_adjust &= 0x1ffffffff;
-    section_data = g_memdup2 (section->data, section->section_length);
-    section_data[4] |= pts_adjust >> 32;
+    section_data[4] = (section_data[4] & 0xfe) | ((pts_adjust >> 32) & 0x01);
     section_data[5] = pts_adjust >> 24;
     section_data[6] = pts_adjust >> 16;
     section_data[7] = pts_adjust >> 8;
     section_data[8] = pts_adjust;
 
     /* Now rewrite our checksum */
-    crc = section_data + section->section_length - 4;
+    crc = section_data + section_data_size - 4;
     GST_WRITE_UINT32_BE (crc, _calc_crc32 (section_data, crc - section_data));
 
     GST_OBJECT_LOCK (mux);
@@ -2233,7 +2258,7 @@ handle_scte35_section (GstBaseTsMux * mux, GstEvent * event,
       gst_mpegts_section_unref (mux->pending_scte35_section);
     mux->pending_scte35_section =
         gst_mpegts_section_new (mux->scte35_pid, section_data,
-        section->section_length);
+        section_data_size);
     GST_OBJECT_UNLOCK (mux);
 
     gst_mpegts_section_unref (section);

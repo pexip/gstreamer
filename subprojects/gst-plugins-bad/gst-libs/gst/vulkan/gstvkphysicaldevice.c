@@ -95,6 +95,7 @@ struct _GstVulkanPhysicalDevicePrivate
 #endif
 #if defined (VK_KHR_get_physical_device_properties2)
   PFN_vkGetPhysicalDeviceFormatProperties2KHR get_format_props_fn;
+  PFN_vkGetPhysicalDeviceImageFormatProperties2KHR get_image_format_props_fn;
 #endif
 #if defined (VK_KHR_video_queue)
   PFN_vkGetPhysicalDeviceVideoFormatPropertiesKHR get_video_format_props_fn;
@@ -1112,39 +1113,52 @@ add_extra_features (GstVulkanPhysicalDevice * device)
 {
   GstVulkanPhysicalDevicePrivate *priv = GET_PRIV (device);
 
+  /* Only chain the core feature structures of the API version in use: a
+   * device created for an older version must not get them. */
+#if defined (VK_API_VERSION_1_4)
+  if (!gst_vulkan_physical_device_check_api_version (device, 1, 4, 0))
+    priv->features13.pNext = NULL;
+#endif
+#if defined (VK_API_VERSION_1_3)
+  if (!gst_vulkan_physical_device_check_api_version (device, 1, 3, 0))
+    priv->features12.pNext = NULL;
+#endif
+  if (!gst_vulkan_physical_device_check_api_version (device, 1, 2, 0))
+    priv->features11.pNext = NULL;
+
 #if defined (VK_KHR_timeline_semaphore)
   if (!gst_vulkan_physical_device_check_api_version (device, 1, 2, 0)) {
     priv->timeline_semaphore.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR;
-    vk_link_struct (&priv->features12, &priv->timeline_semaphore);
+    vk_link_struct (&priv->features10, &priv->timeline_semaphore);
   }
 #endif
 #if defined (VK_KHR_synchronization2)
   if (!gst_vulkan_physical_device_check_api_version (device, 1, 3, 0)) {
     priv->synchronization2.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES_KHR;
-    vk_link_struct (&priv->features12, &priv->synchronization2);
+    vk_link_struct (&priv->features10, &priv->synchronization2);
   }
 #endif
 #if defined (VK_KHR_video_maintenance1)
   priv->videomaintenance1.sType =
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_1_FEATURES_KHR;
-  vk_link_struct (&priv->features12, &priv->videomaintenance1);
+  vk_link_struct (&priv->features10, &priv->videomaintenance1);
 #endif
 #if defined (VK_KHR_video_maintenance2)
   priv->videomaintenance2.sType =
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_MAINTENANCE_2_FEATURES_KHR;
-  vk_link_struct (&priv->features12, &priv->videomaintenance2);
+  vk_link_struct (&priv->features10, &priv->videomaintenance2);
 #endif
 #if defined (VK_KHR_video_encode_av1)
   priv->video_encoder_av1.sType =
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_AV1_FEATURES_KHR;
-  vk_link_struct (&priv->features12, &priv->video_encoder_av1);
+  vk_link_struct (&priv->features10, &priv->video_encoder_av1);
 #endif
 #if defined(VK_KHR_video_decode_vp9)
   priv->video_decoder_vp9.sType =
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_DECODE_VP9_FEATURES_KHR;
-  vk_link_struct (&priv->features12, &priv->video_decoder_vp9);
+  vk_link_struct (&priv->features10, &priv->video_decoder_vp9);
 #endif
 }
 #endif /* VK_API_VERSION_1_2 */
@@ -1154,6 +1168,12 @@ gst_vulkan_physical_device_fill_info (GstVulkanPhysicalDevice * device,
     GError ** error)
 {
   GstVulkanPhysicalDevicePrivate *priv = GET_PRIV (device);
+#if defined (VK_API_VERSION_1_2)
+  PFN_vkGetPhysicalDeviceProperties2 get_props2 = NULL;
+  PFN_vkGetPhysicalDeviceMemoryProperties2 get_mem_props2 = NULL;
+  PFN_vkGetPhysicalDeviceFeatures2 get_features2 = NULL;
+  PFN_vkGetPhysicalDeviceQueueFamilyProperties2 get_queue_props2 = NULL;
+#endif
   VkResult err;
   guint i;
 
@@ -1210,11 +1230,31 @@ gst_vulkan_physical_device_fill_info (GstVulkanPhysicalDevice * device,
 
   vkGetPhysicalDeviceProperties (device->device, &device->properties);
 #if defined (VK_API_VERSION_1_2)
+  /* The Vulkan 1.1 core entry points are only resolvable if both the instance
+   * and the device support it. Fall back to the Vulkan 1.0 queries whenever any
+   * of them is missing, instead of calling a NULL function pointer. */
   if (gst_vulkan_physical_device_check_api_version (device, 1, 2, 0)) {
-    PFN_vkGetPhysicalDeviceProperties2 get_props2;
-    PFN_vkGetPhysicalDeviceMemoryProperties2 get_mem_props2;
-    PFN_vkGetPhysicalDeviceFeatures2 get_features2;
-    PFN_vkGetPhysicalDeviceQueueFamilyProperties2 get_queue_props2;
+    get_props2 = (PFN_vkGetPhysicalDeviceProperties2)
+        gst_vulkan_instance_get_proc_address (device->instance,
+        "vkGetPhysicalDeviceProperties2");
+    get_mem_props2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)
+        gst_vulkan_instance_get_proc_address (device->instance,
+        "vkGetPhysicalDeviceMemoryProperties2");
+    get_features2 = (PFN_vkGetPhysicalDeviceFeatures2)
+        gst_vulkan_instance_get_proc_address (device->instance,
+        "vkGetPhysicalDeviceFeatures2");
+    get_queue_props2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)
+        gst_vulkan_instance_get_proc_address (device->instance,
+        "vkGetPhysicalDeviceQueueFamilyProperties2");
+
+    if (!(get_props2 && get_mem_props2 && get_features2 && get_queue_props2)) {
+      GST_WARNING_OBJECT (device, "Couldn't retrieve the Vulkan 1.1 physical "
+          "device entry points, falling back to the Vulkan 1.0 ones");
+      get_props2 = NULL;
+    }
+  }
+
+  if (get_props2) {
     VkPhysicalDeviceMemoryProperties2 mem_properties10;
 
     /* *INDENT-OFF* */
@@ -1224,29 +1264,17 @@ gst_vulkan_physical_device_fill_info (GstVulkanPhysicalDevice * device,
     };
     /* *INDENT-ON* */
 
-    get_props2 = (PFN_vkGetPhysicalDeviceProperties2)
-        gst_vulkan_instance_get_proc_address (device->instance,
-        "vkGetPhysicalDeviceProperties2");
     get_props2 (device->device, &priv->properties10);
 
-    get_mem_props2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)
-        gst_vulkan_instance_get_proc_address (device->instance,
-        "vkGetPhysicalDeviceMemoryProperties2");
     get_mem_props2 (device->device, &mem_properties10);
     memcpy (&device->memory_properties, &mem_properties10.memoryProperties,
         sizeof (device->memory_properties));
 
     add_extra_features (device);
-    get_features2 = (PFN_vkGetPhysicalDeviceFeatures2)
-        gst_vulkan_instance_get_proc_address (device->instance,
-        "vkGetPhysicalDeviceFeatures2");
     get_features2 (device->device, &priv->features10);
     memcpy (&device->features, &priv->features10.features,
         sizeof (device->features));
 
-    get_queue_props2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)
-        gst_vulkan_instance_get_proc_address (device->instance,
-        "vkGetPhysicalDeviceQueueFamilyProperties2");
     get_queue_props2 (device->device, &device->n_queue_families, NULL);
     if (device->n_queue_families > 0) {
       VkQueueFamilyProperties2 *props;
@@ -1776,6 +1804,96 @@ fallback:
     if (props)
       _copy_format_properties (props, &prop1);
   }
+}
+
+/**
+ * gst_vulkan_physical_device_get_image_format_properties: (skip):
+ * @device: a #GstVulkanPhysicalDevice
+ * @vk_format: Vulkan format of the image (VkFormat)
+ * @image_type: Vulkan image type (VkImageType)
+ * @tiling: Vulkan image tiling (VkImageTiling)
+ * @usage: Vulkan image usage (VkImageUsageFlags)
+ * @flags: Vulkan image create flags (VkImageCreateFlags)
+ * @props: (out caller-allocates) (nullable): Where the Vulkan image format
+ *     properties will be stored (VkImageFormatProperties)
+ * @error: a #GError pointer
+ *
+ * This method will query @device whether an image with the given parameters
+ * is supported, and its properties, depending on the supported extensions by
+ * the driver.
+ *
+ * Returns: %TRUE if supported; otherwise %FALSE and @error is set
+ */
+gboolean
+gst_vulkan_physical_device_get_image_format_properties (GstVulkanPhysicalDevice
+    * device, guint vk_format, guint image_type, guint tiling, guint usage,
+    guint flags, gpointer props, GError ** error)
+{
+  VkImageFormatProperties *props_out = props;
+  VkResult res;
+#if defined (VK_KHR_get_physical_device_properties2)
+  GstVulkanPhysicalDevicePrivate *priv;
+  VkPhysicalDeviceImageFormatInfo2KHR info = {
+    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2_KHR,
+    .pNext = NULL,
+    .format = vk_format,
+    .type = image_type,
+    .tiling = tiling,
+    .usage = usage,
+    .flags = flags,
+  };
+  VkImageFormatProperties2KHR prop2 = {
+    .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2_KHR,
+    .pNext = NULL,
+  };
+#endif
+
+  g_return_val_if_fail (GST_IS_VULKAN_PHYSICAL_DEVICE (device), FALSE);
+
+#if defined (VK_KHR_get_physical_device_properties2)
+  priv = GET_PRIV (device);
+
+  if (!priv->get_image_format_props_fn) {
+    if (gst_vulkan_physical_device_check_api_version (device, 1, 1, 0)) {
+      priv->get_image_format_props_fn =
+          gst_vulkan_instance_get_proc_address (device->instance,
+          "vkGetPhysicalDeviceImageFormatProperties2");
+    } else {
+      priv->get_image_format_props_fn =
+          gst_vulkan_instance_get_proc_address (device->instance,
+          "vkGetPhysicalDeviceImageFormatProperties2KHR");
+    }
+
+    if (!priv->get_image_format_props_fn)
+      goto fallback;
+  }
+
+  res = priv->get_image_format_props_fn (device->device, &info, &prop2);
+  if (gst_vulkan_error_to_g_error (res, error,
+          "vkGetPhysicalDeviceImageFormatProperties2") != VK_SUCCESS)
+    return FALSE;
+
+  if (props_out)
+    *props_out = prop2.imageFormatProperties;
+
+  return TRUE;
+
+fallback:
+#endif
+  {
+    VkImageFormatProperties prop1;
+
+    res = vkGetPhysicalDeviceImageFormatProperties (device->device, vk_format,
+        image_type, tiling, usage, flags, &prop1);
+    if (gst_vulkan_error_to_g_error (res, error,
+            "vkGetPhysicalDeviceImageFormatProperties") != VK_SUCCESS)
+      return FALSE;
+
+    if (props_out)
+      *props_out = prop1;
+  }
+
+  return TRUE;
 }
 
 /**

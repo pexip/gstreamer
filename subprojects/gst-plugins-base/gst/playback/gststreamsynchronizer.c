@@ -208,14 +208,14 @@ typedef struct
   guint32 segment_seqnum;
   guint group_id;
 
-  gint refcount;
+  gatomicrefcount refcount;
 } GstSyncStream;
 
 static GstSyncStream *
 gst_syncstream_ref (GstSyncStream * stream)
 {
   g_return_val_if_fail (stream != NULL, NULL);
-  g_atomic_int_add (&stream->refcount, 1);
+  g_atomic_ref_count_inc (&stream->refcount);
   return stream;
 }
 
@@ -223,9 +223,9 @@ static void
 gst_syncstream_unref (GstSyncStream * stream)
 {
   g_return_if_fail (stream != NULL);
-  g_return_if_fail (stream->refcount > 0);
+  g_return_if_fail (g_atomic_int_get (&stream->refcount) > 0);
 
-  if (g_atomic_int_dec_and_test (&stream->refcount))
+  if (g_atomic_ref_count_dec (&stream->refcount))
     g_free (stream);
 }
 
@@ -419,6 +419,30 @@ gst_stream_synchronizer_src_event (GstPad * pad, GstObject * parent,
 
   GST_LOG_OBJECT (pad, "Handling event %s: %" GST_PTR_FORMAT,
       GST_EVENT_TYPE_NAME (event), event);
+
+  if (GST_EVENT_TYPE (event) == GST_EVENT_QOS) {
+    GstClockTimeDiff diff;
+    GstClockTime timestamp;
+    GstSyncStream *stream;
+    gint64 group_start;
+
+    gst_event_parse_qos (event, NULL, NULL, &diff, &timestamp);
+
+    GST_STREAM_SYNCHRONIZER_LOCK (self);
+    stream = gst_streamsync_pad_get_stream (pad);
+    group_start = stream->segment.base;
+    gst_syncstream_unref (stream);
+    GST_STREAM_SYNCHRONIZER_UNLOCK (self);
+
+    /* QoS about buffers of a previous group can't be expressed in the
+     * running time of the current group, drop it */
+    if (group_start != -1 && (timestamp < group_start ||
+            (diff < 0 && -diff > timestamp - group_start))) {
+      GST_DEBUG_OBJECT (pad, "QOS event from previous group, dropping");
+      gst_event_unref (event);
+      return TRUE;
+    }
+  }
 
   event = set_event_rt_offset (self, pad, event);
 
@@ -1059,7 +1083,7 @@ gst_stream_synchronizer_new_pad (GstStreamSynchronizer * sync)
   stream->group_id = G_MAXUINT;
   stream->seen_data = FALSE;
   stream->send_gap_event = FALSE;
-  stream->refcount = 1;
+  g_atomic_ref_count_init (&stream->refcount);
 
   tmp = g_strdup_printf ("sink_%u", sync->current_stream_number);
   stream->sinkpad =

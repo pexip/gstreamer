@@ -58,6 +58,7 @@
 #include "gstcudaipcsrc.h"
 #include "gstnvcodecutils.h"
 #include "gstcudacompositor.h"
+#include "gstcudaoverlaycompositor.h"
 
 #include <glib/gi18n-lib.h>
 
@@ -276,7 +277,7 @@ gst_nvcodec_load_encoder_class_data (const GstStructure *
   }
 
   cdata = g_new0 (GstNvEncoderClassData, 1);
-  cdata->ref_count = 1;
+  g_atomic_ref_count_init (&cdata->ref_count);
   cdata->codec = codec;
   cdata->sink_caps = sink_caps;
   cdata->src_caps = src_caps;
@@ -953,6 +954,8 @@ plugin_init (GstPlugin * plugin)
         GST_TYPE_CUDA_CONVERT_SCALE);
     gst_element_register (plugin, "cudacompositor", GST_RANK_NONE,
         GST_TYPE_CUDA_COMPOSITOR);
+    gst_element_register (plugin, "cudaoverlaycompositor", GST_RANK_NONE,
+        GST_TYPE_CUDA_OVERLAY_COMPOSITOR);
   }
   gst_element_register (plugin,
       "cudaipcsink", GST_RANK_NONE, GST_TYPE_CUDA_IPC_SINK);

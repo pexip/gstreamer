@@ -50,59 +50,10 @@
 #include "gst/gl/egl/gstglcontext_egl_private.h"
 #include "gst/gl/egl/gstgldisplay_egl.h"
 
+#include "ext/drm_fourcc.h"
+
 #if GST_GL_HAVE_DMABUF
 #include <gst/allocators/gstdmabuf.h>
-#ifdef HAVE_LIBDRM
-#include <drm_fourcc.h>
-#endif
-
-#ifndef DRM_FORMAT_R8
-#define DRM_FORMAT_R8 fourcc_code('R', '8', ' ', ' ')
-#endif
-
-#ifndef DRM_FORMAT_RG88
-#define DRM_FORMAT_RG88 fourcc_code('R', 'G', '8', '8')
-#endif
-
-#ifndef DRM_FORMAT_GR88
-#define DRM_FORMAT_GR88 fourcc_code('G', 'R', '8', '8')
-#endif
-
-#ifndef DRM_FORMAT_NV24
-#define DRM_FORMAT_NV24 fourcc_code('N', 'V', '2', '4')
-#endif
-#endif
-
-#ifndef DRM_FORMAT_BGRA1010102
-#define DRM_FORMAT_BGRA1010102  fourcc_code('B', 'A', '3', '0')
-#endif
-
-#ifndef DRM_FORMAT_RGBA1010102
-#define DRM_FORMAT_RGBA1010102  fourcc_code('R', 'A', '3', '0')
-#endif
-
-#ifndef DRM_FORMAT_R16
-#define DRM_FORMAT_R16          fourcc_code('R', '1', '6', ' ')
-#endif
-
-#ifndef DRM_FORMAT_GR1616
-#define DRM_FORMAT_GR1616       fourcc_code('G', 'R', '3', '2')
-#endif
-
-#ifndef DRM_FORMAT_RG1616
-#define DRM_FORMAT_RG1616       fourcc_code('R', 'G', '3', '2')
-#endif
-
-#ifndef DRM_FORMAT_ABGR2101010
-#define DRM_FORMAT_ABGR2101010    fourcc_code('A', 'B', '3', '0')
-#endif
-
-#ifndef DRM_FORMAT_RGBA1010102
-#define DRM_FORMAT_RGBA1010102    fourcc_code('R', 'A', '3', '0')
-#endif
-
-#ifndef DRM_FORMAT_ABGR16161616
-#define DRM_FORMAT_ABGR16161616   fourcc_code('A', 'B', '4', '8')
 #endif
 
 #ifndef EGL_LINUX_DMA_BUF_EXT
@@ -147,10 +98,6 @@
 
 #ifndef EGL_DMA_BUF_PLANE2_PITCH_EXT
 #define EGL_DMA_BUF_PLANE2_PITCH_EXT 0x327A
-#endif
-
-#ifndef DRM_FORMAT_MOD_LINEAR
-#define DRM_FORMAT_MOD_LINEAR 0ULL
 #endif
 
 #ifndef EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT
@@ -658,7 +605,12 @@ _drm_rgba_fourcc_from_format (GstVideoFormat format, int plane,
       return DRM_FORMAT_R16;
 
     case GST_VIDEO_FORMAT_AV12:
-      *out_format = plane == 1 ? GST_GL_RED : GST_GL_RG;
+      /*
+       * - Plane 0 is Luma (R8/RED)
+       * - Plane 1 is CbCr (RG)
+       * - Plane 2 is Alpha (R8/RED)
+       */
+      *out_format = plane == 1 ? GST_GL_RG : GST_GL_RED;
       return plane == 1 ? rg_fourcc : DRM_FORMAT_R8;
 
     case GST_VIDEO_FORMAT_Y210:
@@ -797,7 +749,7 @@ gst_egl_image_check_dmabuf_direct (GstGLContext * context,
   GstVideoInfoDmaDrm in_info_dma;
 
   if (!gst_video_info_dma_drm_from_video_info (&in_info_dma, in_info,
-          DRM_FORMAT_MOD_LINEAR))
+          DRM_FORMAT_MOD_INVALID))
     return FALSE;
 
   return gst_egl_image_check_dmabuf_direct_with_dma_drm (context, &in_info_dma,
@@ -898,7 +850,7 @@ gst_egl_image_from_dmabuf_direct_target (GstGLContext * context,
   GstVideoInfoDmaDrm in_info_dma;
 
   if (!gst_video_info_dma_drm_from_video_info (&in_info_dma, in_info,
-          DRM_FORMAT_MOD_LINEAR))
+          DRM_FORMAT_MOD_INVALID))
     return NULL;
 
   return gst_egl_image_from_dmabuf_direct_target_with_dma_drm (context,

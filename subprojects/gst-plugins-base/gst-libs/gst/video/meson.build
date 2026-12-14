@@ -3,10 +3,12 @@ video_sources = files([
   'colorbalancechannel.c',
   'convertframe.c',
   'gstvideoaffinetransformationmeta.c',
+  'gstalphadecodebin.c',
   'gstvideocodecalphameta.c',
   'gstvideodscmeta.c',
   'gstvideoaggregator.c',
   'gstvideodecoder.c',
+  'gstvideodmabufsynchandler.c',
   'gstvideodmabufpool.c',
   'gstvideoencoder.c',
   'gstvideofilter.c',
@@ -23,6 +25,7 @@ video_sources = files([
   'video-chroma.c',
   'video-color.c',
   'video-converter.c',
+  'video-convertscale-helper.c',
   'video-dither.c',
   'video-event.c',
   'video-format.c',
@@ -45,11 +48,13 @@ video_sources = files([
 video_headers = files([
   'colorbalance.h',
   'colorbalancechannel.h',
+  'gstalphadecodebin.h',
   'gstvideoaffinetransformationmeta.h',
   'gstvideocodecalphameta.h',
   'gstvideodscmeta.h',
   'gstvideoaggregator.h',
   'gstvideodecoder.h',
+  'gstvideodmabufsynchandler.h',
   'gstvideodmabufpool.h',
   'gstvideoencoder.h',
   'gstvideofilter.h',
@@ -66,6 +71,7 @@ video_headers = files([
   'video-chroma.h',
   'video-color.h',
   'video-converter.h',
+  'video-convertscale-helper.h',
   'video-dither.h',
   'video-hdr.h',
   'video-info.h',
@@ -114,6 +120,7 @@ video_mkenum_headers = [
   'gstvideoutils.h',
   'gstvideoencoder.h',
   'gstvideodecoder.h',
+  'gstalphadecodebin.h',
   'colorbalance.h',
   'navigation.h',
 ]
@@ -149,6 +156,9 @@ else
     output : orcsrc + '.c',
     copy : true)
 endif
+
+# Bundled copy of drm_fourcc.h, usable without libdrm
+drm_fourcc_inc = include_directories('.')
 
 gstvideo = library('gstvideo-@0@'.format(api_version),
   video_sources, gstvideo_h, gstvideo_c, orc_c, orc_h,

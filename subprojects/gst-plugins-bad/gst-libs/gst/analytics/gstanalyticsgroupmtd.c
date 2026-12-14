@@ -67,13 +67,16 @@ struct _GstAnalyticsGroupMtdData
 
 static gboolean gst_analytics_group_mtd_transform (GstBuffer * transbuf,
     GstAnalyticsMtd * transmtd, GstBuffer * buffer, GQuark type, gpointer data);
-static void gst_analytics_group_mtd_clear (GstBuffer * buffer,
-    GstAnalyticsMtd * mtd);
+static void gst_analytics_group_mtd_clear (const GstAnalyticsMtd * mtd);
+static void gst_analytics_group_mtd_update_ids (GstBuffer * transbuf,
+    GstAnalyticsMtd * transmtd, guint * matches, guint n_matches);
+
 
 static const GstAnalyticsMtdImpl group_impl = {
-  "grouping-mtd",
+  "group",
   gst_analytics_group_mtd_transform,
-  gst_analytics_group_mtd_clear
+  gst_analytics_group_mtd_clear,
+  gst_analytics_group_mtd_update_ids
 };
 
 /**
@@ -122,7 +125,7 @@ gst_analytics_group_mtd_get_member_count (const GstAnalyticsGroupMtd * handle)
  * Get a member from the group by index. Members are ordered within the group
  * according to the semantic tag meaning.
  *
- * Returns: TRUE if member was retrieved successfully, FALSE otherwise (invalid index or error).
+ * Returns: TRUE if member was retrieved successfully, FALSE otherwise (invalid index, empty member or error).
  *
  * Since: 1.30
  */
@@ -145,6 +148,9 @@ gst_analytics_group_mtd_get_member (const GstAnalyticsGroupMtd * handle,
   if (index >= mtddata->members_count) {
     return FALSE;
   }
+
+  if (mtddata->members[index] == G_MAXUINT)
+    return FALSE;
 
   /* Reconstruct handle from stored ID and group's meta */
   member->id = mtddata->members[index];
@@ -199,6 +205,9 @@ gst_analytics_group_mtd_iterate (const GstAnalyticsGroupMtd * handle,
 
   /* Iterate through members looking for matching type */
   for (; index < mtddata->members_count; index++) {
+    if (mtddata->members[index] == G_MAXUINT)
+      continue;
+
     /* Reconstruct handle from stored ID and group's meta */
     member->id = mtddata->members[index];
     member->meta = handle->meta;
@@ -411,7 +420,7 @@ gst_analytics_group_mtd_transform (GstBuffer * transbuf,
 }
 
 static void
-gst_analytics_group_mtd_clear (GstBuffer * buffer, GstAnalyticsMtd * mtd)
+gst_analytics_group_mtd_clear (const GstAnalyticsMtd * mtd)
 {
   GstAnalyticsGroupMtdData *groupdata;
   groupdata = gst_analytics_relation_meta_get_mtd_data (mtd->meta, mtd->id);
@@ -423,5 +432,34 @@ gst_analytics_group_mtd_clear (GstBuffer * buffer, GstAnalyticsMtd * mtd)
      inplace location. */
   if (groupdata->members_allocated) {
     g_free (groupdata->members);
+  }
+}
+
+static void
+gst_analytics_group_mtd_update_ids (GstBuffer * transbuf,
+    GstAnalyticsMtd * transmtd, guint * matches, guint n_matches)
+{
+  GstAnalyticsGroupMtdData *dst_data;
+  guint i;
+
+  dst_data =
+      gst_analytics_relation_meta_get_mtd_data (transmtd->meta, transmtd->id);
+  g_return_if_fail (dst_data != NULL);
+
+  if (!dst_data->members_allocated)
+    dst_data->members = dst_data->members_inplace;
+
+  for (i = 0; i < dst_data->members_count; i++) {
+    guint member_id = dst_data->members[i];
+
+    if (member_id >= n_matches) {
+      dst_data->members[i] = G_MAXUINT;
+      continue;
+    }
+
+    /* matches[member_id] is G_MAXUINT when the referenced mtd was dropped
+     * during transform (its mtd_meta_transform returned FALSE); this
+     * naturally turns the member into an empty slot. */
+    dst_data->members[i] = matches[member_id];
   }
 }

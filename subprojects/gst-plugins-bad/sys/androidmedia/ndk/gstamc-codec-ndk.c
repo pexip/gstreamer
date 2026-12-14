@@ -58,7 +58,7 @@ struct _GstAmcAImage
 
 struct _GstAmcAImageReader
 {
-  gint refcount;
+  gatomicrefcount refcount;
   AImageReader *reader;
   GMutex lock;
   GCond cond;
@@ -526,6 +526,7 @@ gst_amc_codec_ndk_dequeue_input_buffer (GstAmcCodec * codec, gint64 timeoutUs,
 
   ret = a_media_codec.dequeue_input_buffer (codec->ndk_media_codec, timeoutUs);
 
+  /* AMEDIA_ERROR_* codes are not INFO_* values; callers expect G_MININT. */
   if (ret != AMEDIACODEC_INFO_TRY_AGAIN_LATER
       && gst_amc_codec_ndk_is_dequeue_error (ret)) {
     g_set_error (err, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED,
@@ -555,6 +556,8 @@ gst_amc_codec_ndk_dequeue_output_buffer (GstAmcCodec * codec,
       || ret == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
     return ret;
   } else if (gst_amc_codec_ndk_is_dequeue_error (ret)) {
+    /* AMEDIA_ERROR_* codes (e.g. dequeue cancelled by a concurrent flush)
+     * are not INFO_* values; callers expect G_MININT. */
     g_set_error (err, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED,
         "Failed to dequeue output buffer: %d", ret);
     return G_MININT;
@@ -730,7 +733,7 @@ gst_amc_codec_ndk_new_image_reader (gint width, gint height, guint max_images,
   }
 
   reader = g_new0 (GstAmcAImageReader, 1);
-  reader->refcount = 1;
+  g_atomic_ref_count_init (&reader->refcount);
   g_mutex_init (&reader->lock);
   g_cond_init (&reader->cond);
 
@@ -768,7 +771,7 @@ gst_amc_codec_ndk_image_reader_ref (GstAmcAImageReader * reader)
 {
   g_return_val_if_fail (reader != NULL, NULL);
 
-  g_atomic_int_inc (&reader->refcount);
+  g_atomic_ref_count_inc (&reader->refcount);
   return reader;
 }
 
@@ -777,7 +780,7 @@ gst_amc_codec_ndk_image_reader_unref (GstAmcAImageReader * reader)
 {
   g_return_if_fail (reader != NULL);
 
-  if (g_atomic_int_dec_and_test (&reader->refcount)) {
+  if (g_atomic_ref_count_dec (&reader->refcount)) {
     if (reader->reader) {
       a_media_codec.image_reader_set_image_listener (reader->reader, NULL);
       a_media_codec.image_reader_delete (reader->reader);

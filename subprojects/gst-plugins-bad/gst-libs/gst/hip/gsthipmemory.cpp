@@ -60,6 +60,10 @@ struct _GstHipMemoryPrivate
       gst_memory_unref (external_mem);
   }
 
+  GstHipMemory mem = { };
+
+  GstVideoInfo info = { };
+  gboolean is_video = FALSE;
   GstHipVendor vendor;
   void *data = nullptr;
   void *staging = nullptr;
@@ -68,6 +72,7 @@ struct _GstHipMemoryPrivate
   GstHipStream *stream = nullptr;
   GstHipEvent *event = nullptr;
   GstMemory *external_mem = nullptr;
+  gsize alloc_size = 0;
 
   std::mutex lock;
 };
@@ -126,15 +131,51 @@ gst_hip_allocator_init (GstHipAllocator * allocator)
 }
 
 static GstMemory *
-gst_hip_allocator_alloc_internal (GstHipAllocator * self,
-    GstHipDevice * device, const GstVideoInfo * info, GstHipStream * stream)
+gst_hip_allocator_alloc_bytes_internal (GstHipAllocator * self,
+    GstHipDevice * device, gsize size, GstHipStream * stream)
 {
   hipError_t hip_ret = hipSuccess;
 
-  if (!gst_hip_device_set_current (device))
+  if (!gst_hip_device_set_current (device)) {
+    GST_ERROR_OBJECT (self, "Failed to set device as current");
     return nullptr;
+  }
 
   auto vendor = gst_hip_device_get_vendor (device);
+  void *data;
+  hip_ret = HipMalloc (vendor, &data, size);
+  if (!gst_hip_result (hip_ret, vendor)) {
+    GST_ERROR_OBJECT (self, "Failed to allocate memory");
+    return nullptr;
+  }
+
+  auto priv = new GstHipMemoryPrivate ();
+  auto mem = &priv->mem;
+  mem->device = (GstHipDevice *) gst_object_ref (device);
+  mem->priv = priv;
+
+  priv->data = data;
+  priv->vendor = vendor;
+  priv->alloc_size = size;
+  priv->stream = stream;
+  if (stream)
+    gst_hip_stream_ref (stream);
+
+  gst_memory_init (GST_MEMORY_CAST (mem), (GstMemoryFlags) 0,
+      GST_ALLOCATOR_CAST (self), nullptr, size, 0, 0, size);
+
+  return GST_MEMORY_CAST (mem);
+}
+
+static GstMemory *
+gst_hip_allocator_alloc_internal (GstHipAllocator * self,
+    GstHipDevice * device, const GstVideoInfo * info, GstHipStream * stream)
+{
+  if (!gst_hip_device_set_current (device)) {
+    GST_ERROR_OBJECT (self, "Failed to set device as current");
+    return nullptr;
+  }
+
   GstVideoInfo alloc_info;
   gboolean texture_support = FALSE;
   if (!gst_hip_device_align_video_info_for_texture (device,
@@ -143,34 +184,17 @@ gst_hip_allocator_alloc_internal (GstHipAllocator * self,
     return nullptr;
   }
 
-  void *data;
-  hip_ret = HipMalloc (vendor, &data, alloc_info.size);
-  if (!gst_hip_result (hip_ret, vendor)) {
-    GST_ERROR_OBJECT (self, "Failed to allocate memory");
+  auto mem = gst_hip_allocator_alloc_bytes_internal (self, device,
+      alloc_info.size, stream);
+  if (!mem)
     return nullptr;
-  }
 
-  auto mem = g_new0 (GstHipMemory, 1);
-  mem->device = (GstHipDevice *) gst_object_ref (device);
-  mem->info = alloc_info;
+  auto priv = GST_HIP_MEMORY_CAST (mem)->priv;
+  priv->info = alloc_info;
+  priv->is_video = TRUE;
+  priv->texture_support = texture_support;
 
-  auto priv = new GstHipMemoryPrivate ();
-  mem->priv = priv;
-
-  priv->data = data;
-  priv->vendor = vendor;
-  priv->stream = stream;
-  if (stream)
-    gst_hip_stream_ref (stream);
-
-  if (texture_support)
-    g_object_get (device, "texture2d-support", &priv->texture_support, nullptr);
-
-  gst_memory_init (GST_MEMORY_CAST (mem), (GstMemoryFlags) 0,
-      GST_ALLOCATOR_CAST (self), nullptr, alloc_info.size, 0, 0,
-      alloc_info.size);
-
-  return GST_MEMORY_CAST (mem);
+  return mem;
 }
 
 static void
@@ -207,9 +231,40 @@ gst_hip_allocator_free (GstAllocator * allocator, GstMemory * mem)
 
   gst_object_unref (hmem->device);
 
-  delete hmem->priv;
+  delete priv;
+}
 
-  g_free (mem);
+static gboolean
+gst_hip_memory_prepare_transfer (GstHipAllocator * self, GstHipMemory * mem,
+    hipStream_t stream)
+{
+  auto priv = mem->priv;
+  auto event = priv->event;
+
+  if (event) {
+    auto event_vendor = gst_hip_event_get_vendor (event);
+    if (event_vendor != priv->vendor ||
+        gst_hip_event_get_device_id (event) !=
+        gst_hip_device_get_device_id (mem->device)) {
+      if (!gst_hip_result (gst_hip_event_synchronize (event), event_vendor))
+        return FALSE;
+
+      event = nullptr;
+    }
+  }
+
+  if (!gst_hip_device_set_current (mem->device)) {
+    GST_ERROR_OBJECT (self, "Failed to set device");
+    return FALSE;
+  }
+
+  if (event && gst_hip_event_get_recorded_stream (event) != stream) {
+    auto ret = HipStreamWaitEvent (priv->vendor, stream,
+        gst_hip_event_get_handle (event), 0);
+    return gst_hip_result (ret, priv->vendor);
+  }
+
+  return TRUE;
 }
 
 static gboolean
@@ -222,24 +277,25 @@ gst_hip_memory_upload (GstHipAllocator * self, GstHipMemory * mem)
     return TRUE;
   }
 
-  if (!gst_hip_device_set_current (mem->device)) {
-    GST_ERROR_OBJECT (self, "Failed to set device");
-    return FALSE;
-  }
-
   auto stream = gst_hip_stream_get_handle (priv->stream);
-  auto hip_ret = HipMemcpyHtoDAsync (priv->vendor, priv->data, priv->staging,
-      mem->mem.size, stream);
+  if (!gst_hip_memory_prepare_transfer (self, mem, stream))
+    return FALSE;
 
-  if (gst_hip_result (hip_ret, priv->vendor))
-    hip_ret = HipStreamSynchronize (priv->vendor, stream);
+  auto hip_ret = HipMemcpyHtoDAsync (priv->vendor, priv->data, priv->staging,
+      priv->alloc_size, stream);
+  if (!gst_hip_result (hip_ret, priv->vendor))
+    return FALSE;
+
+  hip_ret = HipStreamSynchronize (priv->vendor, stream);
+  if (!gst_hip_result (hip_ret, priv->vendor))
+    return FALSE;
 
   /* Already synchronized */
   gst_clear_hip_event (&priv->event);
 
   GST_MEMORY_FLAG_UNSET (mem, GST_HIP_MEMORY_TRANSFER_NEED_UPLOAD);
 
-  return gst_hip_result (hip_ret, priv->vendor);
+  return TRUE;
 }
 
 static gboolean
@@ -250,14 +306,13 @@ gst_hip_memory_download (GstHipAllocator * self, GstHipMemory * mem)
   if (!GST_MEMORY_FLAG_IS_SET (mem, GST_HIP_MEMORY_TRANSFER_NEED_DOWNLOAD))
     return TRUE;
 
-  if (!gst_hip_device_set_current (mem->device)) {
-    GST_ERROR_OBJECT (self, "Failed to push cuda context");
+  auto stream = gst_hip_stream_get_handle (priv->stream);
+  if (!gst_hip_memory_prepare_transfer (self, mem, stream))
     return FALSE;
-  }
 
   if (!priv->staging) {
     auto hip_ret = HipHostMalloc (priv->vendor,
-        &priv->staging, GST_MEMORY_CAST (mem)->size, 0);
+        &priv->staging, priv->alloc_size, 0);
 
     if (!gst_hip_result (hip_ret, priv->vendor)) {
       GST_ERROR_OBJECT (self, "Failed to allocate staging memory");
@@ -265,18 +320,21 @@ gst_hip_memory_download (GstHipAllocator * self, GstHipMemory * mem)
     }
   }
 
-  auto stream = gst_hip_stream_get_handle (priv->stream);
   auto hip_ret = HipMemcpyDtoHAsync (priv->vendor, priv->staging, priv->data,
-      mem->mem.size, stream);
-  if (gst_hip_result (hip_ret, priv->vendor))
-    hip_ret = HipStreamSynchronize (priv->vendor, stream);
+      priv->alloc_size, stream);
+  if (!gst_hip_result (hip_ret, priv->vendor))
+    return FALSE;
+
+  hip_ret = HipStreamSynchronize (priv->vendor, stream);
+  if (!gst_hip_result (hip_ret, priv->vendor))
+    return FALSE;
 
   /* Already synchronized */
   gst_clear_hip_event (&priv->event);
 
   GST_MEMORY_FLAG_UNSET (mem, GST_HIP_MEMORY_TRANSFER_NEED_DOWNLOAD);
 
-  return gst_hip_result (hip_ret, priv->vendor);
+  return TRUE;
 }
 
 static gpointer
@@ -340,8 +398,11 @@ hip_mem_copy (GstMemory * mem, gssize offset, gssize size)
   }
 
   if (!copy) {
-    copy = gst_hip_allocator_alloc_internal (self,
-        device, &src_mem->info, stream);
+    GstVideoInfo info;
+    if (gst_hip_memory_get_video_info (src_mem, &info))
+      copy = gst_hip_allocator_alloc_internal (self, device, &info, stream);
+    else
+      copy = gst_hip_allocator_alloc_bytes (self, device, mem->size);
   }
 
   if (!copy) {
@@ -419,6 +480,38 @@ gst_is_hip_memory (GstMemory * mem)
       GST_IS_HIP_ALLOCATOR (mem->allocator);
 }
 
+gpointer
+gst_hip_memory_get_pointer (GstHipMemory * mem)
+{
+  return (guint8 *) mem->priv->data + mem->mem.offset;
+}
+
+/**
+ * gst_hip_memory_get_video_info:
+ * @mem: a #GstHipMemory
+ * @info: (out caller-allocates) (optional): a #GstVideoInfo
+ *
+ * Gets video information associated with @mem
+ *
+ * Returns: %TRUE if @mem contains video data
+ *
+ * Since: 1.30
+ */
+gboolean
+gst_hip_memory_get_video_info (GstHipMemory * mem, GstVideoInfo * info)
+{
+  g_return_val_if_fail (gst_is_hip_memory (GST_MEMORY_CAST (mem)), FALSE);
+
+  auto priv = mem->priv;
+  if (!priv->is_video)
+    return FALSE;
+
+  if (info)
+    *info = priv->info;
+
+  return TRUE;
+}
+
 /**
  * gst_hip_memory_get_texture:
  * @mem: a #GstHipMemory
@@ -439,10 +532,15 @@ gst_hip_memory_get_texture (GstHipMemory * mem, guint plane,
     hipTextureObject_t * texture)
 {
   g_return_val_if_fail (gst_is_hip_memory (GST_MEMORY_CAST (mem)), FALSE);
-  g_return_val_if_fail (GST_VIDEO_INFO_N_PLANES (&mem->info) > plane, FALSE);
   g_return_val_if_fail (texture, FALSE);
 
   auto priv = mem->priv;
+  if (!priv->is_video)
+    return FALSE;
+
+  const auto & info = priv->info;
+  if (GST_VIDEO_INFO_N_PLANES (&info) <= plane)
+    return FALSE;
 
   if (!priv->texture_support) {
     GST_LOG_OBJECT (mem->device, "Texture not supported");
@@ -457,7 +555,7 @@ gst_hip_memory_get_texture (GstHipMemory * mem, guint plane,
 
   GstHipFormat hip_format = { };
   if (!gst_hip_device_get_format (mem->device,
-          GST_VIDEO_INFO_FORMAT (&mem->info), &hip_format)
+          GST_VIDEO_INFO_FORMAT (&info), &hip_format)
       || (hip_format.format_flags & GST_HIP_FORMAT_FLAG_SUPPORT_TEXTURE_2D) !=
       GST_HIP_FORMAT_FLAG_SUPPORT_TEXTURE_2D) {
     /* Must be checked during alloc time already */
@@ -471,7 +569,7 @@ gst_hip_memory_get_texture (GstHipMemory * mem, guint plane,
     return FALSE;
   }
 
-  auto src_ptr = ((guint8 *) priv->data) + mem->info.offset[plane];
+  auto src_ptr = ((guint8 *) priv->data) + info.offset[plane];
 
   HIP_RESOURCE_DESC res_desc = { };
   HIP_TEXTURE_DESC tex_desc = { };
@@ -479,10 +577,10 @@ gst_hip_memory_get_texture (GstHipMemory * mem, guint plane,
   res_desc.resType = HIP_RESOURCE_TYPE_PITCH2D;
   res_desc.res.pitch2D.format = hip_format.array_format[plane];
   res_desc.res.pitch2D.numChannels = hip_format.channels[plane];
-  res_desc.res.pitch2D.width = GST_VIDEO_INFO_COMP_WIDTH (&mem->info, plane);
-  res_desc.res.pitch2D.height = GST_VIDEO_INFO_COMP_HEIGHT (&mem->info, plane);
+  res_desc.res.pitch2D.width = GST_VIDEO_INFO_COMP_WIDTH (&info, plane);
+  res_desc.res.pitch2D.height = GST_VIDEO_INFO_COMP_HEIGHT (&info, plane);
   res_desc.res.pitch2D.pitchInBytes =
-      GST_VIDEO_INFO_PLANE_STRIDE (&mem->info, plane);
+      GST_VIDEO_INFO_PLANE_STRIDE (&info, plane);
   res_desc.res.pitch2D.devPtr = src_ptr;
 
   tex_desc.filterMode = (HIPfilter_mode) filter_mode;
@@ -552,6 +650,36 @@ gst_hip_memory_set_event (GstHipMemory * mem, GstHipEvent * event)
 }
 
 /**
+ * gst_hip_memory_get_event:
+ * @mem: a #GstHipMemory
+ * @event: (out) (transfer full): a #GstHipEvent
+ *
+ * Gets the event associated with @mem
+ *
+ * Returns: %TRUE if @event is available
+ *
+ * Since: 1.30
+ */
+gboolean
+gst_hip_memory_get_event (GstHipMemory * mem, GstHipEvent ** event)
+{
+  g_return_val_if_fail (gst_is_hip_memory (GST_MEMORY_CAST (mem)), FALSE);
+  g_return_val_if_fail (event, FALSE);
+
+  auto priv = mem->priv;
+
+  std::lock_guard < std::mutex > lk (priv->lock);
+  if (priv->event) {
+    gst_hip_event_ref (priv->event);
+    *event = priv->event;
+    return TRUE;
+  }
+
+  *event = nullptr;
+  return FALSE;
+}
+
+/**
  * gst_hip_memory_sync:
  * @mem: a #GstHipMemory
  *
@@ -616,6 +744,37 @@ gst_hip_allocator_alloc (GstHipAllocator * allocator,
     allocator = (GstHipAllocator *) _hip_memory_allocator;
 
   return gst_hip_allocator_alloc_internal (allocator, device, info,
+      gst_hip_device_get_stream (device));
+}
+
+/**
+ * gst_hip_allocator_alloc_bytes:
+ * @allocator: (nullable): a #GstHipAllocator
+ * @device: a #GstHipDevice
+ * @size: allocation size in bytes, greater than zero
+ *
+ * Allocates a new #GstHipMemory without video information
+ *
+ * Returns: (transfer full) (nullable): a newly allocated #GstHipMemory,
+ * or %NULL if allocation failed
+ *
+ * Since: 1.30
+ */
+GstMemory *
+gst_hip_allocator_alloc_bytes (GstHipAllocator * allocator,
+    GstHipDevice * device, gsize size)
+{
+  g_return_val_if_fail (GST_IS_HIP_DEVICE (device), nullptr);
+  g_return_val_if_fail (size > 0, nullptr);
+  g_return_val_if_fail (!allocator ||
+      GST_IS_HIP_ALLOCATOR (allocator), nullptr);
+
+  if (!allocator) {
+    gst_hip_memory_init_once ();
+    allocator = _hip_memory_allocator;
+  }
+
+  return gst_hip_allocator_alloc_bytes_internal (allocator, device, size,
       gst_hip_device_get_stream (device));
 }
 
@@ -709,15 +868,17 @@ gst_hip_allocator_import_external_memory (GstHipAllocator * allocator,
     if (gst_hip_device_is_equal (device, mem_dev)) {
       auto device_ptr = gst_hip_host_memory_get_device_pointer (hmem);
       if (device_ptr) {
-        auto mem = g_new0 (GstHipMemory, 1);
-        mem->device = (GstHipDevice *) gst_object_ref (device);
-        mem->info = *info;
-
         auto priv = new GstHipMemoryPrivate ();
+        auto mem = &priv->mem;
+        mem->device = (GstHipDevice *) gst_object_ref (device);
         mem->priv = priv;
+
+        priv->info = *info;
+        priv->is_video = TRUE;
 
         priv->external_mem = gst_memory_ref (external);
         priv->data = device_ptr;
+        priv->alloc_size = external->size;
         priv->vendor = gst_hip_device_get_vendor (device);
         priv->stream = gst_hip_device_get_stream (device);
         if (priv->stream)
@@ -870,16 +1031,18 @@ gst_hip_allocator_import_external_memory (GstHipAllocator * allocator,
     }
   }
 
-  auto mem = g_new0 (GstHipMemory, 1);
-  mem->device = (GstHipDevice *) gst_object_ref (device);
-  mem->info = *info;
-
   auto priv = new GstHipMemoryPrivate ();
+  auto mem = &priv->mem;
+  mem->device = (GstHipDevice *) gst_object_ref (device);
   mem->priv = priv;
+
+  priv->info = *info;
+  priv->is_video = TRUE;
 
   priv->external_mem = gst_memory_ref (external);
   priv->data = import_cache->mapped_ptr;
   priv->vendor = vendor;
+  priv->alloc_size = external->size;
   priv->stream = gst_hip_device_get_stream (device);
   if (priv->stream)
     gst_hip_stream_ref (priv->stream);
@@ -893,8 +1056,12 @@ gst_hip_allocator_import_external_memory (GstHipAllocator * allocator,
 #endif
 }
 
+/* *INDENT-OFF* */
 struct _GstHipPoolAllocatorPrivate
 {
+  gboolean is_video = TRUE;
+  gsize size = 0;
+
   std::queue < GstMemory * >queue;
 
   std::mutex lock;
@@ -906,6 +1073,7 @@ struct _GstHipPoolAllocatorPrivate
   guint cur_mems = 0;
   gboolean flushing = FALSE;
 };
+/* *INDENT-ON* */
 
 static void gst_hip_pool_allocator_finalize (GObject * object);
 
@@ -1061,6 +1229,9 @@ gst_hip_pool_allocator_release_memory (GstHipPoolAllocator * self,
   GST_MINI_OBJECT_CAST (mem)->dispose = nullptr;
   mem->allocator = (GstAllocator *) gst_object_ref (_hip_memory_allocator);
 
+  mem->offset = 0;
+  mem->size = mem->maxsize;
+
   /* keep it around in our queue */
   priv->queue.push (mem);
   priv->outstanding--;
@@ -1100,8 +1271,16 @@ gst_hip_pool_allocator_alloc (GstHipPoolAllocator * self, GstMemory ** mem)
 {
   auto priv = self->priv;
 
-  auto new_mem = gst_hip_allocator_alloc_internal (_hip_memory_allocator,
-      self->device, &self->info, gst_hip_device_get_stream (self->device));
+  auto stream = gst_hip_device_get_stream (self->device);
+  GstMemory *new_mem = nullptr;
+
+  if (priv->is_video) {
+    new_mem = gst_hip_allocator_alloc_internal (_hip_memory_allocator,
+        self->device, &self->info, stream);
+  } else {
+    new_mem = gst_hip_allocator_alloc_bytes_internal (_hip_memory_allocator,
+        self->device, priv->size, stream);
+  }
 
   if (!new_mem) {
     GST_ERROR_OBJECT (self, "Failed to allocate new memory");
@@ -1174,6 +1353,34 @@ gst_hip_pool_allocator_new (GstHipDevice * device, const GstVideoInfo * info)
 
   self->device = (GstHipDevice *) gst_object_ref (device);
   self->info = *info;
+
+  return self;
+}
+
+/**
+ * gst_hip_pool_allocator_new_for_bytes:
+ * @device: a #GstHipDevice
+ * @size: allocation size in bytes, greater than zero
+ *
+ * Creates a pool of fixed-size #GstHipMemory without video information.
+ *
+ * Returns: (transfer full): a new #GstHipPoolAllocator
+ *
+ * Since: 1.30
+ */
+GstHipPoolAllocator *
+gst_hip_pool_allocator_new_for_bytes (GstHipDevice * device, gsize size)
+{
+  g_return_val_if_fail (GST_IS_HIP_DEVICE (device), nullptr);
+  g_return_val_if_fail (size > 0, nullptr);
+
+  auto self = (GstHipPoolAllocator *) g_object_new (GST_TYPE_HIP_POOL_ALLOCATOR,
+      nullptr);
+  gst_object_ref_sink (self);
+
+  self->device = (GstHipDevice *) gst_object_ref (device);
+  self->priv->is_video = FALSE;
+  self->priv->size = size;
 
   return self;
 }

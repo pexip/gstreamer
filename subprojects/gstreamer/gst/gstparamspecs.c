@@ -140,7 +140,7 @@ gst_param_spec_fraction_get_type (void)
       _gst_param_fraction_values_cmp,   /* values_cmp        */
     };
     pspec_info.value_type = gst_fraction_get_type ();
-    type = g_param_type_register_static ("GstParamFraction", &pspec_info);
+    type = g_param_type_register_static ("GstParamSpecFraction", &pspec_info);
     g_once_init_leave (&gst_faction_type, type);
   }
 
@@ -321,7 +321,7 @@ gst_param_spec_array_get_type (void)
       _gst_param_array_values_cmp,      /* values_cmp        */
     };
     pspec_info.value_type = gst_value_array_get_type ();
-    type = g_param_type_register_static ("GstParamArray", &pspec_info);
+    type = g_param_type_register_static ("GstParamSpecArray", &pspec_info);
     g_once_init_leave (&gst_array_type, type);
   }
 
@@ -511,4 +511,63 @@ gst_param_spec_int_range (const gchar * name, const gchar * nick,
   g_value_unset (&default_val);
 
   return pspec;
+}
+
+/* --- property kind hint --- */
+
+static GQuark
+gst_param_spec_kind_quark (void)
+{
+  return g_quark_from_static_string ("gst-param-spec-kind");
+}
+
+/**
+ * gst_param_spec_set_kind:
+ * @pspec: (transfer none): a #GParamSpec
+ * @kind: (transfer full): the kind description
+ *
+ * Tags @pspec with a semantic kind. The structure name says what the
+ * property *is* (e.g. %GST_PROP_KIND_LOCATION) and its fields refine it,
+ * for example:
+ *
+ * ```
+ * location, subtype=(string)path, mimetypes=(string){image/png,image/jpeg}
+ * ```
+ *
+ * A kind can only be set once: it cannot be replaced or cleared afterwards.
+ * It must be set before @pspec is installed on a class or interface.
+ *
+ * Since: 1.30
+ */
+void
+gst_param_spec_set_kind (GParamSpec * pspec, GstStructure * kind)
+{
+  g_return_if_fail (G_IS_PARAM_SPEC (pspec));
+  g_return_if_fail (GST_IS_STRUCTURE (kind));
+  /* owner_type is only set once the pspec is installed */
+  g_return_if_fail (pspec->owner_type == 0);
+  g_return_if_fail (gst_param_spec_get_kind (pspec) == NULL);
+
+  g_param_spec_set_qdata_full (pspec, gst_param_spec_kind_quark (), kind,
+      (GDestroyNotify) gst_structure_free);
+}
+
+/**
+ * gst_param_spec_get_kind:
+ * @pspec: (transfer none): a #GParamSpec
+ *
+ * Returns the semantic kind previously set on @pspec with
+ * gst_param_spec_set_kind().
+ *
+ * Returns: (nullable) (transfer none): the kind of @pspec, or %NULL if none
+ * was set
+ *
+ * Since: 1.30
+ */
+const GstStructure *
+gst_param_spec_get_kind (GParamSpec * pspec)
+{
+  g_return_val_if_fail (G_IS_PARAM_SPEC (pspec), NULL);
+
+  return g_param_spec_get_qdata (pspec, gst_param_spec_kind_quark ());
 }

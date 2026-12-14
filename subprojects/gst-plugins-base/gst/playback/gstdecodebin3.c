@@ -3378,7 +3378,13 @@ mq_slot_handle_stream_start (MultiQueueSlot * slot, GstEvent * stream_event)
 
   collection =
       find_collection_for_stream (dbin, (gchar *) slot->active_stream_id);
-  g_assert (collection);
+  if (G_UNLIKELY (collection == NULL)) {
+    GST_ELEMENT_ERROR (dbin, STREAM, FAILED,
+        ("Stream %s is not part of any known stream collection",
+            slot->active_stream_id),
+        ("pad %s:%s", GST_DEBUG_PAD_NAME (slot->src_pad)));
+    goto beach;
+  }
 
   /* check if all streams are present for that collection. We do it now since we
    * might just have a single stream in the collection */
@@ -3869,6 +3875,7 @@ db_output_stream_setup_decoder (DecodebinOutputStream * output,
 
   while (next_factory) {
     CandidateDecoder *candidate = NULL;
+    GParamSpec *pspec;
 
     /* If we don't have a decoder yet, instantiate one */
     output->decoder = gst_element_factory_create (
@@ -3894,6 +3901,16 @@ db_output_stream_setup_decoder (DecodebinOutputStream * output,
       goto try_next;
     }
     output->linked = TRUE;
+
+    /* Make sure decoders don't post an ERROR message if they didn't produce any
+     * valid frame before EOS. */
+    pspec = g_object_class_find_property (G_OBJECT_GET_CLASS (output->decoder),
+        "error-no-valid-frames");
+    if (pspec && G_PARAM_SPEC_VALUE_TYPE (pspec) == G_TYPE_BOOLEAN) {
+      GST_DEBUG_OBJECT (dbin, "Disabling `error-no-valid-frames` on element");
+      g_object_set (G_OBJECT (output->decoder), "error-no-valid-frames", FALSE,
+          NULL);
+    }
 
     if (gst_element_set_state (output->decoder, GST_STATE_READY) ==
         GST_STATE_CHANGE_FAILURE) {
@@ -4458,6 +4475,32 @@ ghost_pad_event_probe (GstPad * pad, GstPadProbeInfo * info,
     {
       if (handle_select_streams (dbin, event))
         ret = GST_PAD_PROBE_HANDLED;
+    }
+      break;
+    case GST_EVENT_QOS:
+    {
+      GstStream *output_stream = gst_pad_get_stream (output->src_pad);
+      gboolean drop = FALSE;
+
+      /* If the input of the slot has switched to a new stream which hasn't
+       * reached our output yet, the QoS is about buffers of the previous
+       * stream and is meaningless (in a different running time) for the
+       * new upstream elements */
+      SELECTION_LOCK (dbin);
+      if (output->slot && output->slot->pending_stream &&
+          output->slot->pending_stream != output_stream)
+        drop = TRUE;
+      SELECTION_UNLOCK (dbin);
+
+      if (output_stream)
+        gst_object_unref (output_stream);
+
+      if (drop) {
+        GST_DEBUG_OBJECT (pad, "Dropping QoS event for previous stream");
+        gst_event_unref (event);
+        GST_PAD_PROBE_INFO_DATA (info) = NULL;
+        ret = GST_PAD_PROBE_HANDLED;
+      }
     }
       break;
     default:

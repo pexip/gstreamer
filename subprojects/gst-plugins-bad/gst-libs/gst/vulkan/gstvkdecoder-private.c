@@ -507,6 +507,31 @@ again:
   return ret;
 }
 
+static gboolean
+dpb_caps_is_equal (const GstCaps * a, const GstCaps * b)
+{
+  const GstStructure *sa, *sb;
+  const gchar *afmt, *bfmt;
+  gint aw, ah, bw, bh;
+
+  if (gst_caps_get_size (a) != 1 || gst_caps_get_size (b) != 1)
+    return FALSE;
+
+  sa = gst_caps_get_structure (a, 0);
+  sb = gst_caps_get_structure (b, 0);
+
+  if (!gst_structure_get_int (sa, "width", &aw)
+      || !gst_structure_get_int (sa, "height", &ah)
+      || !gst_structure_get_int (sb, "width", &bw)
+      || !gst_structure_get_int (sb, "height", &bh))
+    return FALSE;
+
+  afmt = gst_structure_get_string (sa, "format");
+  bfmt = gst_structure_get_string (sb, "format");
+
+  return aw == bw && ah == bh && g_strcmp0 (afmt, bfmt) == 0;
+}
+
 /**
  * gst_vulkan_decoder_create_dpb_pool:
  * @self: a #GstVulkanDecoder
@@ -531,8 +556,10 @@ gst_vulkan_decoder_create_dpb_pool (GstVulkanDecoder * self, GstCaps * caps)
 
   priv = gst_vulkan_decoder_get_instance_private (self);
 
-  if (!priv->started)
+  if (!priv->started) {
+    GST_ERROR_OBJECT (self, "Decoder not started");
     return FALSE;
+  }
 
   if (!self->dedicated_dpb)
     return TRUE;
@@ -550,7 +577,7 @@ gst_vulkan_decoder_create_dpb_pool (GstVulkanDecoder * self, GstCaps * caps)
 
     config = gst_buffer_pool_get_config (priv->dpb_pool);
     gst_buffer_pool_config_get_params (config, &old_caps, NULL, NULL, NULL);
-    keep_pool = gst_caps_is_strictly_equal (caps, old_caps);
+    keep_pool = old_caps != NULL && dpb_caps_is_equal (caps, old_caps);
     gst_structure_free (config);
 
     if (keep_pool) {
@@ -578,16 +605,25 @@ gst_vulkan_decoder_create_dpb_pool (GstVulkanDecoder * self, GstCaps * caps)
   gst_vulkan_image_buffer_pool_config_set_decode_caps (config,
       priv->profile_caps);
 
-  if (!gst_buffer_pool_set_config (priv->dpb_pool, config))
+  if (!gst_buffer_pool_set_config (priv->dpb_pool, config)) {
+    GST_ERROR_OBJECT (self, "Failed to set config on DPB pool");
     goto bail;
-  if (!gst_buffer_pool_set_active (priv->dpb_pool, TRUE))
+  }
+  if (!gst_buffer_pool_set_active (priv->dpb_pool, TRUE)) {
+    GST_ERROR_OBJECT (self, "Failed to activate DPB pool");
     goto bail;
+  }
 
   if (self->layered_dpb) {
+    gst_clear_buffer (&self->layered_buffer);
+
     ret = gst_buffer_pool_acquire_buffer (priv->dpb_pool, &self->layered_buffer,
         NULL);
-    if (ret != GST_FLOW_OK)
+    if (ret != GST_FLOW_OK) {
+      GST_ERROR_OBJECT (self, "Failed to acquire layered DPB buffer (%s)",
+          gst_flow_get_name (ret));
       goto bail;
+    }
   }
 
   return TRUE;
@@ -671,6 +707,18 @@ again:
   GstVulkanBarrierState *barriers =
       gst_vulkan_operation_get_barriers (priv->exec);
 
+  /* The bitstream buffer is written by the host, so make the host writes
+   * visible to the video decode stage. */
+  GstVulkanBufferMemory *input_mem = (GstVulkanBufferMemory *) mem;
+
+  gst_vulkan_barrier_state_update_buffer_barrier (barriers, input_mem,
+      VK_PIPELINE_STAGE_2_HOST_BIT_KHR, VK_ACCESS_2_HOST_WRITE_BIT_KHR, NULL);
+  if (!gst_vulkan_barrier_state_add_buffer_barrier (barriers, input_mem,
+          VK_PIPELINE_STAGE_2_HOST_BIT_KHR,
+          VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+          VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR, NULL))
+    goto reset_and_error;
+
   if (!gst_vulkan_operation_add_dependency_frame (priv->exec, pic->out,
           VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
           VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR)) {
@@ -752,7 +800,24 @@ again:
     }
   }
 
-  /* change image layout */
+  /* Internal DPB images are queue-exclusive: one decode-stage memory barrier
+   * per submission orders all prior work, references included, so they need no
+   * semaphores or dependencies, and image barriers only for initial layout
+   * transitions. */
+  if (self->layered_dpb && self->dedicated_dpb) {
+    VkMemoryBarrier2KHR mem_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR,
+      .srcStageMask = VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+      .srcAccessMask = VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR,
+      .dstStageMask = VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+      .dstAccessMask = VK_ACCESS_2_VIDEO_DECODE_READ_BIT_KHR |
+          VK_ACCESS_2_VIDEO_DECODE_WRITE_BIT_KHR,
+    };
+
+    gst_vulkan_barrier_state_add_raw_barrier (barriers, &mem_bar, 0, 0);
+  }
+
+  /* change image layout, and synchronize the internal DPB if in use */
   gst_vulkan_barrier_state_pipeline_barrier (barriers, cmd_buf,
       VK_DEPENDENCY_BY_REGION_BIT);
 
@@ -762,6 +827,33 @@ again:
   priv->vk.CmdDecodeVideo (cmd_buf->cmd, &pic->decode_info);
   gst_vulkan_operation_end_query (priv->exec, 0);
   priv->vk.CmdEndVideoCoding (cmd_buf->cmd, &decode_end);
+
+  /* Release the video access of the output picture as consumers outside of
+   * the decoder do not use video stages. */
+  if (!gst_vulkan_operation_add_frame_barrier (priv->exec, pic->out,
+          VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+          VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+          VK_ACCESS_2_MEMORY_READ_BIT, new_layout, NULL))
+    goto reset_and_error;
+
+  /* Output pictures used as references got video access again: release it
+   * too, since they are already pushed downstream. */
+  if (!self->layered_buffer) {
+    for (i = 0; i < pic->decode_info.referenceSlotCount; i++) {
+      GstVulkanDecoderPicture *ref_pic = pic->refs[i];
+
+      if (!ref_pic->dpb
+          && !gst_vulkan_operation_add_frame_barrier (priv->exec, ref_pic->out,
+              VK_PIPELINE_STAGE_2_VIDEO_DECODE_BIT_KHR,
+              VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+              VK_ACCESS_2_MEMORY_READ_BIT,
+              VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR, NULL))
+        goto reset_and_error;
+    }
+  }
+
+  if (!gst_vulkan_barrier_state_pipeline_barrier (barriers, cmd_buf, 0))
+    goto reset_and_error;
 
   GError *error_internal = NULL;
   if (!(ret = gst_vulkan_operation_end (priv->exec, &error_internal))) {
@@ -1176,10 +1268,13 @@ gst_vulkan_decoder_append_slice (GstVulkanDecoder * self,
     if (!new_buf)
       goto error;
 
-    if (self->input_buffer) {
-      if (!gst_buffer_copy_into (new_buf, self->input_buffer,
-              GST_BUFFER_COPY_MEMORY | GST_BUFFER_COPY_DEEP, 0, -1))
+    if (self->input_buffer && cur_size > 0) {
+      GstMapInfo mapinfo;
+
+      if (!gst_buffer_map (new_buf, &mapinfo, GST_MAP_WRITE))
         goto error;
+      gst_buffer_extract (self->input_buffer, 0, mapinfo.data, cur_size);
+      gst_buffer_unmap (new_buf, &mapinfo);
     }
 
     gst_clear_buffer (&self->input_buffer);

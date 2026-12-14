@@ -5,13 +5,19 @@ analytics_sources = files( 'gstanalyticsmeta.c',
                               'gstanalyticssegmentationmtd.c',
                               'gstanalyticsgroupmtd.c',
                               'gstanalyticskeypointmtd.c',
+                              'gstanalyticsorientationmtd.c',
                               'gstanalyticsbatchmeta.c',
+                              'gstanalyticstensorprovenancemtd.c',
                               'gstanalyticstensormtd.c',
                               'gsttensormeta.c',
+                              'gsttensorlistmeta.c',
                               'gstanalyticstextmtd.c',
+                              'gstanalyticspropertiesmtd.c',
                               'gsttensor.c',
                               'gstanalytics_image_util.c',
-                              'modelinfo.c')
+                              'modelinfo.c',
+                              'gstanalyticsvideoutils.c',
+                              'gstanalyticsinferenceutils.c')
 
 analytics_headers = files(    'analytics.h',
                               'gstanalyticsmeta.h',
@@ -22,13 +28,19 @@ analytics_headers = files(    'analytics.h',
                               'gstanalyticssegmentationmtd.h',
                               'gstanalyticsgroupmtd.h',
                               'gstanalyticskeypointmtd.h',
+                              'gstanalyticstensorprovenancemtd.h',
+                              'gstanalyticsorientationmtd.h',
                               'gstanalyticstensormtd.h',
                               'gstanalyticsbatchmeta.h',
                               'gstanalyticstextmtd.h',
+                              'gstanalyticspropertiesmtd.h',
                               'gsttensormeta.h',
+                              'gsttensorlistmeta.h',
                               'gsttensor.h',
                               'gstanalytics_image_util.h',
-                              'modelinfo.h')
+                              'modelinfo.h',
+                              'gstanalyticsvideoutils.h',
+                              'gstanalyticsinferenceutils.h')
 
 install_headers(analytics_headers, subdir : 'gstreamer-1.0/gst/analytics')
 

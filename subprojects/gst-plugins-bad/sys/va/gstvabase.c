@@ -31,90 +31,15 @@
 
 #define GST_CAT_DEFAULT (importer->debug_category)
 
-/* big bad mutex to exclusive access to shared stream buffers, such as
- * DMABuf after a tee */
-static GRecMutex GST_VA_SHARED_LOCK = { 0, };
-
-static gboolean
-_try_import_dmabuf_unlocked (GstVaBufferImporter * importer, GstBuffer * inbuf)
-{
-  GstVideoMeta *meta;
-  GstVideoInfoDmaDrm drm_info = *importer->in_drm_info;
-  GstMemory *mems[GST_VIDEO_MAX_PLANES];
-  guint i, n_planes, usage_hint;
-  gsize offset[GST_VIDEO_MAX_PLANES];
-  uintptr_t fd[GST_VIDEO_MAX_PLANES];
-
-  /* This will eliminate most non-dmabuf out there */
-  if (!gst_is_dmabuf_memory (gst_buffer_peek_memory (inbuf, 0)))
-    return FALSE;
-
-  n_planes = GST_VIDEO_INFO_N_PLANES (&drm_info.vinfo);
-
-  meta = gst_buffer_get_video_meta (inbuf);
-
-  /* Update video info importerd on video meta */
-  if (meta) {
-    GST_VIDEO_INFO_WIDTH (&drm_info.vinfo) = meta->width;
-    GST_VIDEO_INFO_HEIGHT (&drm_info.vinfo) = meta->height;
-
-    g_assert (n_planes == meta->n_planes);
-
-    for (i = 0; i < n_planes; i++) {
-      GST_VIDEO_INFO_PLANE_OFFSET (&drm_info.vinfo, i) = meta->offset[i];
-      GST_VIDEO_INFO_PLANE_STRIDE (&drm_info.vinfo, i) = meta->stride[i];
-    }
-  }
-
-  /* Find and validate all memories */
-  for (i = 0; i < n_planes; i++) {
-    guint length;
-    guint mem_idx;
-    gsize mem_skip;
-
-    if (!gst_buffer_find_memory (inbuf,
-            GST_VIDEO_INFO_PLANE_OFFSET (&drm_info.vinfo, i), 1, &mem_idx,
-            &length, &mem_skip))
-      return FALSE;
-
-    /* We can't have more then one dmabuf per plane */
-    if (length != 1)
-      return FALSE;
-
-    mems[i] = gst_buffer_peek_memory (inbuf, mem_idx);
-
-    /* And all memory found must be dmabuf */
-    if (!gst_is_dmabuf_memory (mems[i]))
-      return FALSE;
-
-    offset[i] = mems[i]->offset + mem_skip;
-    fd[i] = gst_dmabuf_memory_get_fd (mems[i]);
-  }
-
-  usage_hint = va_get_surface_usage_hint (importer->display,
-      importer->entrypoint, GST_PAD_SINK, TRUE);
-
-  /* Now create a VASurfaceID for the buffer */
-  return gst_va_dmabuf_memories_setup (importer->display, &drm_info, mems, fd,
-      offset, usage_hint);
-}
-
 static gboolean
 _try_import_buffer (GstVaBufferImporter * importer, GstBuffer * inbuf)
 {
-  VASurfaceID surface;
-  gboolean ret;
+  guint usage_hint;
 
-  surface = gst_va_buffer_get_surface (inbuf);
-  if (surface != VA_INVALID_ID &&
-      (gst_va_buffer_peek_display (inbuf) == importer->display))
-    return TRUE;
+  usage_hint = va_get_surface_usage_hint (importer->entrypoint, GST_PAD_SINK);
 
-  g_rec_mutex_lock (&GST_VA_SHARED_LOCK);
-  ret = _try_import_dmabuf_unlocked (importer, inbuf);
-  g_rec_mutex_unlock (&GST_VA_SHARED_LOCK);
-
-  return ret;
+  return gst_va_display_import_buffer (importer->display, inbuf,
+      importer->in_drm_info, usage_hint) != VA_INVALID_ID;
 }
 
 GstFlowReturn
@@ -125,10 +50,9 @@ gst_va_buffer_importer_import (GstVaBufferImporter * importer,
   GstBufferPool *pool;
   GstFlowReturn ret;
   GstVideoFrame in_frame, out_frame;
-  gboolean imported, copied;
+  gboolean copied;
 
-  imported = _try_import_buffer (importer, inbuf);
-  if (imported) {
+  if (_try_import_buffer (importer, inbuf)) {
     *outbuf = gst_buffer_ref (inbuf);
     return GST_FLOW_OK;
   }
@@ -213,4 +137,98 @@ gst_va_base_convert_caps_to_va (GstCaps * caps)
       gst_caps_features_new_single_static_str (GST_CAPS_FEATURE_MEMORY_VA));
 
   return TRUE;
+}
+
+/**
+ * gst_va_base_propose_allocation:
+ * @element: the element answering the query
+ * @cat: debug category for logging
+ * @display: a #GstVaDisplay
+ * @entrypoint: the VA entrypoint consuming the surfaces
+ * @surface_formats: (nullable): surface formats supported by @entrypoint
+ * @min_buffers: buffers needed by @element
+ * @query: the ALLOCATION query to answer
+ *
+ * Answers an upstream ALLOCATION query. If upstream wants system memory and
+ * udmabuf is available, a dmabuf pool is proposed so buffers can be imported
+ * without copy. Otherwise a VA pool is proposed.
+ *
+ * Returns: %TRUE if the query was answered.
+ */
+gboolean
+gst_va_base_propose_allocation (GstElement * element, GstDebugCategory * cat,
+    GstVaDisplay * display, VAEntrypoint entrypoint, GArray * surface_formats,
+    guint min_buffers, GstQuery * query)
+{
+  GstAllocator *allocator;
+  GstAllocationParams params;
+  GstBufferPool *pool;
+  GstCaps *caps;
+  gboolean need_pool;
+  gboolean ret = FALSE;
+  guint size, usage_hint;
+
+  gst_query_parse_allocation (query, &caps, &need_pool);
+  if (!caps)
+    return FALSE;
+
+  gst_query_add_allocation_meta (query, GST_VIDEO_META_API_TYPE, NULL);
+
+  if (!need_pool)
+    return TRUE;
+
+  /* Testing showed that we need at least 3 buffers for good performance */
+  min_buffers = MAX (min_buffers, 3);
+
+  /* Prefer udmabuf allocator if available and upstream wants system memory */
+  if (gst_caps_features_contains (gst_caps_get_features (caps, 0),
+          GST_CAPS_FEATURE_MEMORY_SYSTEM_MEMORY)) {
+    GstVideoInfo vinfo;
+
+    if (!gst_video_info_from_caps (&vinfo, caps))
+      return FALSE;
+
+    allocator = gst_udmabuf_allocator_get ();
+    if (allocator) {
+      pool = gst_video_dmabuf_pool_new ();
+      gst_query_add_allocation_pool (query, pool, vinfo.size, min_buffers, 0);
+      GST_CAT_DEBUG_OBJECT (cat, element,
+          "proposing %" GST_PTR_FORMAT " with allocator %" GST_PTR_FORMAT,
+          pool, allocator);
+      gst_object_unref (pool);
+      gst_object_unref (allocator);
+      return TRUE;
+    }
+  }
+
+  if (gst_video_is_dma_drm_caps (caps))
+    allocator = gst_va_dmabuf_allocator_new (display);
+  else
+    allocator = gst_va_allocator_new (display, surface_formats);
+  if (!allocator)
+    return FALSE;
+
+  gst_allocation_params_init (&params);
+  usage_hint = va_get_surface_usage_hint (entrypoint, GST_PAD_SINK);
+
+  pool = gst_va_pool_new_with_config (caps, min_buffers, 0, usage_hint,
+      GST_VA_FEATURE_AUTO, allocator, &params);
+  if (!pool || !gst_va_pool_get_buffer_size (pool, &size)) {
+    GST_CAT_WARNING_OBJECT (cat, element, "failed to set config");
+    goto done;
+  }
+
+  gst_query_add_allocation_param (query, allocator, &params);
+  gst_query_add_allocation_pool (query, pool, size, min_buffers, 0);
+  ret = TRUE;
+
+  GST_CAT_DEBUG_OBJECT (cat, element,
+      "proposing %" GST_PTR_FORMAT " with allocator %" GST_PTR_FORMAT,
+      pool, allocator);
+
+done:
+  gst_clear_object (&pool);
+  gst_object_unref (allocator);
+
+  return ret;
 }

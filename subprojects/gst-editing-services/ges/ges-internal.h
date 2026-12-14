@@ -436,6 +436,10 @@ G_GNUC_INTERNAL void ges_base_xml_formatter_add_control_binding (GESBaseXmlForma
                                                                   gint mode,
                                                                   const gchar *track_id,
                                                                   GSList * timed_values);
+G_GNUC_INTERNAL void ges_base_xml_formatter_add_indexed_children_properties (GESBaseXmlFormatter * self,
+                                                                  const gchar * track_id,
+                                                                  GstStructure * children_properties,
+                                                                  GError ** error);
 
 G_GNUC_INTERNAL void ges_base_xml_formatter_set_timeline_properties(GESBaseXmlFormatter * self,
                                                                     GESTimeline *timeline,
@@ -566,6 +570,17 @@ G_GNUC_INTERNAL GstStructure *
 ges_video_element_selector_describe                       (const GESVideoElementSelector * self);
 
 G_GNUC_INTERNAL void
+ges_frame_composition_meta_take_extra_properties          (GESFrameCompositionMeta * meta,
+                                                           GstBuffer * buffer,
+                                                           GstStructure * properties);
+
+G_GNUC_INTERNAL GstPad *
+ges_compositor_pad_new                                    (void);
+
+G_GNUC_INTERNAL void
+ges_compositor_pad_reset                                  (void);
+
+G_GNUC_INTERNAL void
 ges_callback_add (GSourceFunc func, gpointer udata, GDestroyNotify notify);
 G_GNUC_INTERNAL void
 ges_timeout_add (guint interval, GSourceFunc func, gpointer udata, GDestroyNotify notify);
@@ -574,8 +589,11 @@ G_GNUC_INTERNAL gboolean
 ges_util_structure_get_clocktime (GstStructure *structure, const gchar *name,
                                   GstClockTime *val, GESFrameNumber *frames);
 
-G_GNUC_INTERNAL gboolean /* From ges-xml-formatter.c */
+G_GNUC_INTERNAL gboolean
 ges_util_can_serialize_spec (GParamSpec * spec);
+
+G_GNUC_INTERNAL GstStructure*
+ges_util_object_properties_to_structure (GObject *object, const  gchar **ignored_fields);
 
 /****************************************************
  *              GESContainer                        *
@@ -622,6 +640,12 @@ G_GNUC_INTERNAL void ges_track_element_copy_properties          (GESTimelineElem
                                                                  GESTimelineElement * elementcopy);
 G_GNUC_INTERNAL void ges_track_element_set_layer_active         (GESTrackElement *element, gboolean active);
 
+G_GNUC_INTERNAL gboolean ges_track_element_set_control_source_for_child (GESTrackElement * object,
+                                                                         GstControlSource * source,
+                                                                         const gchar * property_name,
+                                                                         GstElement * element,
+                                                                         GParamSpec * pspec,
+                                                                         const gchar * binding_type);
 G_GNUC_INTERNAL void ges_track_element_copy_bindings (GESTrackElement *element,
                                                       GESTrackElement *new_element,
                                                       guint64 position);
@@ -637,6 +661,11 @@ ges_track_element_get_creator_asset                    (GESTrackElement * self);
 
 G_GNUC_INTERNAL void
 ges_track_element_set_has_internal_source_is_forbidden (GESTrackElement * element);
+
+G_GNUC_INTERNAL void ges_track_element_add_all_child_properties (GESTrackElement * self,
+                                                                 GObject *child,
+                                                                 const gchar ** blacklist,
+                                                                 const gchar ** whitelist);
 
 G_GNUC_INTERNAL GstElement* ges_source_create_topbin  (GESSource *source,
                                                        const gchar* bin_name,
@@ -730,6 +759,9 @@ G_GNUC_INTERNAL gboolean            ges_timeline_element_add_child_property_full
 G_GNUC_INTERNAL GList *           ges_timeline_element_get_children_from_child_property (GESTimelineElement * self,
                                                                                          GParamSpec * pspec);
 G_GNUC_INTERNAL GParamSpec **       ges_timeline_element_get_children_properties (GESTimelineElement * self,
+                                                                                  guint * n_properties);
+G_GNUC_INTERNAL GParamSpec **       ges_timeline_element_get_children_properties_with_children (GESTimelineElement * self,
+                                                                                  GObject *** children,
                                                                                   guint * n_properties);
 G_GNUC_INTERNAL gboolean            ges_timeline_element_remove_child_property_full  (GESTimelineElement * self,
                                                                                       GParamSpec * pspec,

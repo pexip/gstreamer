@@ -80,8 +80,9 @@ struct _GstVulkanOperationPrivate
     GArray *signal_semaphores;
     GPtrArray *semaphores;
 
-    /* if sync2 isn't supported but timeline is */
+    /* Used by legacy vkQueueSubmit, with or without timeline semaphores. */
     GArray *wait_dst_stage_mask;
+    /* Timeline values for legacy vkQueueSubmit. */
     GArray *wait_semaphore_values;
     GArray *signal_semaphore_values;
   } deps;
@@ -214,6 +215,8 @@ gst_vulkan_operation_constructed (GObject * object)
         g_array_new (FALSE, FALSE, sizeof (VkSemaphore));
     priv->deps.wait_semaphores =
         g_array_new (FALSE, FALSE, sizeof (VkSemaphore));
+    priv->deps.wait_dst_stage_mask =
+        g_array_new (FALSE, FALSE, sizeof (VkPipelineStageFlags));
   }
 
   G_OBJECT_CLASS (parent_class)->constructed (object);
@@ -362,6 +365,10 @@ gst_vulkan_operation_get_barriers (GstVulkanOperation * self)
  * @self: a #GstVulkanOperation
  *
  * Resets the operation to a clean state.
+ *
+ * If it is called between gst_vulkan_operation_begin() and
+ * gst_vulkan_operation_end(), the command buffer lock, taken by the former,
+ * is released.
  */
 void
 gst_vulkan_operation_reset (GstVulkanOperation * self)
@@ -374,7 +381,10 @@ gst_vulkan_operation_reset (GstVulkanOperation * self)
 
   priv->op_submitted = FALSE;
 
-  gst_clear_vulkan_command_buffer (&self->cmd_buf);
+  if (self->cmd_buf) {
+    gst_vulkan_command_buffer_unlock (self->cmd_buf);
+    gst_clear_vulkan_command_buffer (&self->cmd_buf);
+  }
 
   gst_vulkan_operation_discard_dependencies (self);
 
@@ -392,6 +402,11 @@ gst_vulkan_operation_reset (GstVulkanOperation * self)
  *
  * Attempts to set the operation ready to work. It instantiates the common
  * command buffer in @self and calls vkBeginCommandBuffer.
+ *
+ * The command buffer is locked for recording when this function succeeds, and
+ * it is unlocked by gst_vulkan_operation_end() or gst_vulkan_operation_reset(),
+ * therefore every successful call to this function must be followed by either
+ * of them.
  *
  * After calling this function you can register commands in the command buffer,
  * and finally call gst_vulkan_operation_end(). gst_vulkan_operation_reset() is
@@ -415,6 +430,7 @@ gst_vulkan_operation_begin (GstVulkanOperation * self, GError ** error)
 
   GST_OBJECT_LOCK (self);
   if (self->cmd_buf) {
+    /* already locked for recording */
     GST_OBJECT_UNLOCK (self);
     return TRUE;
   }
@@ -436,13 +452,10 @@ gst_vulkan_operation_begin (GstVulkanOperation * self, GError ** error)
   if (priv->query_pool)
     vkCmdResetQueryPool (self->cmd_buf->cmd, priv->query_pool, 0, 1);
 
-  gst_vulkan_command_buffer_unlock (self->cmd_buf);
-
   return TRUE;
 
 error:
   {
-    gst_vulkan_command_buffer_unlock (self->cmd_buf);
     gst_vulkan_operation_reset (self);
     return FALSE;
   }
@@ -544,6 +557,19 @@ gst_vulkan_operation_submit1 (GstVulkanOperation * self, GstVulkanFence * fence,
   };
   /* *INDENT-ON* */
 
+  g_assert (submit_info.waitSemaphoreCount ==
+      (priv->deps.wait_dst_stage_mask ? priv->deps.
+          wait_dst_stage_mask->len : 0));
+
+#if defined(VK_KHR_timeline_semaphore)
+  if (priv->has_timeline) {
+    g_assert (submit_info.waitSemaphoreCount ==
+        semaphore_submit_info.waitSemaphoreValueCount);
+    g_assert (submit_info.signalSemaphoreCount ==
+        semaphore_submit_info.signalSemaphoreValueCount);
+  }
+#endif
+
   gst_vulkan_queue_submit_lock (priv->cmd_pool->queue);
   err = vkQueueSubmit (priv->cmd_pool->queue->queue, 1, &submit_info,
       GST_VULKAN_FENCE_FENCE (fence));
@@ -584,6 +610,9 @@ add_mini_object_to_trash_list (GstMiniObject * obj,
  * You have called gst_vulkan_operation_begin() before.
  * gst_vulkan_operation_reset() is called internally if something fails
  *
+ * If it succeeds, the command buffer is unlocked and handed to the trash list
+ * of @self, when the associated fence is signalled.
+ *
  * Returns: whether the operation failed. It might fill @error.
  */
 gboolean
@@ -606,15 +635,13 @@ gst_vulkan_operation_end (GstVulkanOperation * self, GError ** error)
   device = priv->cmd_pool->queue->device;
   fence = gst_vulkan_device_create_fence (device, error);
   if (!fence)
-    return FALSE;
+    goto error;
 
-  gst_vulkan_command_buffer_lock (self->cmd_buf);
+  /* the command buffer is locked since gst_vulkan_operation_begin(); it is
+   * unlocked when it is handed to the trash list, below */
   err = vkEndCommandBuffer (self->cmd_buf->cmd);
-  gst_vulkan_command_buffer_unlock (self->cmd_buf);
-  if (gst_vulkan_error_to_g_error (err, error, "vkEndCommandBuffer") < 0) {
-    gst_vulkan_fence_unref (fence);
-    return FALSE;
-  }
+  if (gst_vulkan_error_to_g_error (err, error, "vkEndCommandBuffer") < 0)
+    goto error;
 
   GST_OBJECT_LOCK (self);
 
@@ -654,6 +681,7 @@ gst_vulkan_operation_end (GstVulkanOperation * self, GError ** error)
       gst_vulkan_trash_list_acquire (priv->trash_list, fence,
           gst_vulkan_trash_mini_object_unref,
           GST_MINI_OBJECT_CAST (self->cmd_buf)));
+  gst_vulkan_command_buffer_unlock (self->cmd_buf);
   self->cmd_buf = NULL;
 
   for (gsize i = 0; i < priv->deps.semaphores->len; i++) {
@@ -684,6 +712,14 @@ bail:
   gst_vulkan_fence_unref (fence);
   gst_vulkan_operation_reset (self);
   return FALSE;
+
+error:
+  {
+    if (fence)
+      gst_vulkan_fence_unref (fence);
+    gst_vulkan_operation_reset (self);
+    return FALSE;
+  }
 }
 
 /**
@@ -866,6 +902,10 @@ gst_vulkan_operation_add_dependency_frame (GstVulkanOperation * self,
     for (i = 0; i < n_mems; i++) {
       GstMemory *mem = gst_buffer_peek_memory (frame, i);
       GstVulkanImageMemory *vkmem = (GstVulkanImageMemory *) mem;
+
+      if (!vkmem->timeline_semaphore)
+        break;
+
       /* *INDENT-OFF* */
       g_array_append_vals (priv->deps.wait_semaphores, &(VkSemaphoreSubmitInfoKHR) {
           .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO_KHR,
@@ -987,15 +1027,22 @@ gst_vulkan_operation_add_wait_semaphore (GstVulkanOperation * self,
         , 1);
   } else
 #endif /* synchronization2 */
-  if (priv->has_timeline && stage <= G_MAXUINT32) {
-    // value is required to be present but ignored for non-timeline semaphores
-    guint64 value = 0;
-    g_array_append_val (priv->deps.wait_semaphores, semaphore->handle);
-    g_array_append_val (priv->deps.wait_semaphore_values, value);
-  } else
 #endif /* timeline semaphore */
   {
+    /* Legacy submission cannot represent stage2-only bits. Waiting at all
+     * commands is a conservative fallback for those stages. */
+    VkPipelineStageFlags stage1 = stage <= G_MAXUINT32 ?
+        (VkPipelineStageFlags) stage : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+
     g_array_append_val (priv->deps.wait_semaphores, semaphore->handle);
+    g_array_append_val (priv->deps.wait_dst_stage_mask, stage1);
+#if defined(VK_KHR_timeline_semaphore)
+    if (priv->has_timeline) {
+      /* Required in the array, but ignored for binary semaphores. */
+      guint64 value = 0;
+      g_array_append_val (priv->deps.wait_semaphore_values, value);
+    }
+#endif
   }
 
   g_ptr_array_add (priv->deps.semaphores, semaphore);
@@ -1036,8 +1083,8 @@ gst_vulkan_operation_add_signal_semaphore (GstVulkanOperation * self,
         , 1);
   } else
 #endif /* synchronization2 */
-  if (priv->has_timeline && stage <= G_MAXUINT32) {
-    // value is required to be present but ignored for non-timeline semaphores
+  if (priv->has_timeline) {
+    /* Keep values aligned with handles; binary semaphore values are ignored. */
     guint64 value = 0;
     g_array_append_val (priv->deps.signal_semaphores, semaphore->handle);
     g_array_append_val (priv->deps.signal_semaphore_values, value);
@@ -1284,12 +1331,22 @@ gst_vulkan_operation_begin_query (GstVulkanOperation * self,
 
 #if defined(VK_KHR_video_maintenance1)
   if (priv->use_inline_query) {
+    const void *next;
+
     g_return_val_if_fail (base, FALSE);
+
+    /* A retry calls this again with the same base, whose pNext already points
+     * at the inline query: keep the rest of the chain instead of linking the
+     * inline query to itself. */
+    if (base->pNext == (const VkBaseInStructure *) &priv->inline_query)
+      next = priv->inline_query.pNext;
+    else
+      next = base->pNext;
 
     /* *INDENT-OFF* */
     priv->inline_query = (VkVideoInlineQueryInfoKHR) {
       .sType = VK_STRUCTURE_TYPE_VIDEO_INLINE_QUERY_INFO_KHR,
-      .pNext = base->pNext,
+      .pNext = next,
       .queryPool = priv->query_pool,
       .firstQuery = id,
       .queryCount = 1,
