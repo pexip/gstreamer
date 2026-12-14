@@ -3888,9 +3888,9 @@ GST_START_TEST (test_change_state_during_eos_drain)
 
     gst_object_ref_sink (GST_OBJECT (clock));
 
-    /* seqnum-base makes the first packet start the stream immediately.
+    /* seqnum-offset makes the first packet start the stream immediately.
      * Without it the first buffer is held until the DEADLINE timer fires. */
-    gst_caps_set_simple (caps, "seqnum-base", G_TYPE_UINT, 0, NULL);
+    gst_caps_set_simple (caps, "seqnum-offset", G_TYPE_UINT, 0, NULL);
     g_object_set (h->element, "latency", 60000, NULL);
     fail_unless (gst_element_set_clock (h->element, GST_CLOCK_CAST (clock)));
     gst_harness_set_src_caps (h, caps);
