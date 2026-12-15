@@ -2312,6 +2312,63 @@ GST_START_TEST (rtp_base_payload_extensions_shrink_ext_data)
 
 GST_END_TEST;
 
+/* The input memory, which can be read-only or shared with other packets, must
+ * end up in the RTP packet as is when the header extension is written */
+GST_START_TEST (rtp_base_payload_extension_keeps_payload_memory)
+{
+  GstRTPHeaderExtension *ext;
+  GstBuffer *input;
+  GstMemory *mem;
+  State *state;
+  guint8 *data;
+  guint i;
+
+  state = create_payloader ("application/x-rtp", &sinktmpl, NULL);
+  ext = rtp_dummy_hdr_ext_new ();
+  gst_rtp_header_extension_set_id (ext, 1);
+
+  g_signal_emit_by_name (state->element, "add-extension", ext);
+
+  data = g_malloc (100);
+  for (i = 0; i < 100; i++)
+    data[i] = i;
+  input = gst_buffer_new_wrapped_full (GST_MEMORY_FLAG_READONLY, data, 100, 0,
+      100, data, g_free);
+  mem = gst_buffer_peek_memory (input, 0);
+
+  set_state (state, GST_STATE_PLAYING);
+
+  /* pushed as a buffer, then as a buffer list */
+  for (i = 0; i < 2; i++) {
+    GstBuffer *buf = gst_buffer_copy (input);
+
+    GST_BUFFER_PTS (buf) = i * GST_SECOND;
+    fail_unless_equals_int (gst_pad_push (state->srcpad, buf), GST_FLOW_OK);
+  }
+
+  set_state (state, GST_STATE_NULL);
+
+  validate_buffers_received (2);
+
+  for (i = 0; i < 2; i++) {
+    GstBuffer *buf = GST_BUFFER (g_list_nth_data (buffers, i));
+
+    validate_buffer (i, "pts", i * GST_SECOND, "size", (gsize) 120,
+        "ext-data", (guint) 0xBEDE, (gsize) 4, NULL);
+    fail_unless_equals_int (gst_buffer_n_memory (buf), 3);
+    fail_unless (gst_buffer_peek_memory (buf, 2) == mem);
+    fail_unless_equals_int (gst_buffer_memcmp (buf, 20, data, 100), 0);
+  }
+
+  fail_unless_equals_int (GST_RTP_DUMMY_HDR_EXT (ext)->write_count, 2);
+
+  gst_buffer_unref (input);
+  gst_object_unref (ext);
+  destroy_payloader (state);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (rtp_base_payload_extensions_get_enabled)
 {
   GstElement *pay = GST_ELEMENT (rtp_dummy_pay_new ());
@@ -2414,6 +2471,7 @@ rtp_basepayloading_suite (void)
   tcase_add_test (tc_chain, rtp_base_payload_caps_request_ignored);
   tcase_add_test (tc_chain, rtp_base_payload_extensions_in_output_caps);
   tcase_add_test (tc_chain, rtp_base_payload_extensions_shrink_ext_data);
+  tcase_add_test (tc_chain, rtp_base_payload_extension_keeps_payload_memory);
   tcase_add_test (tc_chain, rtp_base_payload_extensions_get_enabled);
   tcase_add_test (tc_chain, rtp_base_payload_extensions_notify_on_change);
 
