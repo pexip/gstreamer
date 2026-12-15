@@ -260,6 +260,8 @@ gboolean gst_rtp_buffer_get_extension_onebyte_header_from_bytes (GBytes * bytes,
 typedef enum {
   GST_RTP_BUFFER_FLAG_RETRANSMISSION = (GST_BUFFER_FLAG_LAST << 0),
   GST_RTP_BUFFER_FLAG_REDUNDANT      = (GST_BUFFER_FLAG_LAST << 1),
+  GST_RTP_BUFFER_FLAG_MEDIA_AUDIO    = (GST_BUFFER_FLAG_LAST << 2),
+  GST_RTP_BUFFER_FLAG_MEDIA_VIDEO    = (GST_BUFFER_FLAG_LAST << 3),
   GST_RTP_BUFFER_FLAG_LAST           = (GST_BUFFER_FLAG_LAST << 8)
 } GstRTPBufferFlags;
 
