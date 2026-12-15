@@ -707,8 +707,10 @@ rewrite_header_extensions (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp,
 
 /* Restores the original packet from the RTX packet @rtp: a new memory with
  * the header and extension of @rtp, rewritten for the original stream,
- * followed by the payload of @rtp, without the OSN, and its padding, if any.
- * The payload and padding are shared with @rtp, not copied. */
+ * followed by the payload of @rtp, without the OSN, which is shared with
+ * @rtp, not copied. The padding of @rtp is dropped: it is that of the RTX
+ * packet, as the padding of the original packet is not retransmitted
+ * (RFC 4588 section 4). */
 static GstBuffer *
 _gst_rtp_buffer_new_from_rtx (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp,
     guint32 ssrc1, guint16 orign_seqnum, guint8 origin_payload_type)
@@ -718,7 +720,7 @@ _gst_rtp_buffer_new_from_rtx (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp,
   GstBuffer *new_buffer = gst_buffer_new ();
   GstMapInfo map;
   gsize hdrlen, extlen, ext_room;
-  guint payload_offset, payload_len, pad_len;
+  guint payload_offset, payload_len;
 
   /* copy fixed header and extension, if any, in one memory that has room for
    * the extension to grow when rewritten */
@@ -751,20 +753,14 @@ _gst_rtp_buffer_new_from_rtx (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp,
           GST_BUFFER_COPY_MEMORY, payload_offset, payload_len))
     goto share_failed;
 
-  /* keep the padding, which the sender may add to RTX packets, in its own
-   * memory: mapping it writable then doesn't copy the payload */
-  pad_len = rtp->size[3];
-  if (pad_len && !gst_buffer_copy_into (new_buffer, rtp->buffer,
-          GST_BUFFER_COPY_MEMORY, payload_offset + payload_len, pad_len))
-    goto share_failed;
-
-  /* set ssrc, seq num and payload type. Skip the padding check, which would
-   * map the shared padding writable */
+  /* set ssrc, seq num and payload type, and clear the padding bit. Skip the
+   * padding check: the padding bit is still that of @rtp */
   gst_rtp_buffer_map (new_buffer,
       GST_MAP_WRITE | GST_RTP_BUFFER_MAP_FLAG_SKIP_PADDING, &new_rtp);
   gst_rtp_buffer_set_ssrc (&new_rtp, ssrc1);
   gst_rtp_buffer_set_seq (&new_rtp, orign_seqnum);
   gst_rtp_buffer_set_payload_type (&new_rtp, origin_payload_type);
+  gst_rtp_buffer_set_padding (&new_rtp, FALSE);
   gst_rtp_buffer_unmap (&new_rtp);
 
   gst_buffer_copy_into (new_buffer, rtp->buffer,
