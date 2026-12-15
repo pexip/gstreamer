@@ -33,6 +33,10 @@
 #include "iosglmemory.h"
 #endif
 
+#if TARGET_OS_IOS
+#include "avaudiodeviceprovider.h"
+#endif
+
 #include "avfassetsrc.h"
 #include "avsamplevideosink.h"
 #if !TARGET_OS_WATCH && !TARGET_OS_TV
@@ -51,7 +55,7 @@
 static void
 enable_mt_mode (void)
 {
-  NSThread * th = [[NSThread alloc] init];
+  NSThread *th =[[NSThread alloc] init];
   [th start];
   g_assert ([NSThread isMultiThreaded]);
 }
@@ -70,6 +74,7 @@ plugin_init (GstPlugin * plugin)
 
 #if TARGET_OS_IOS
   res |= GST_ELEMENT_REGISTER (iosassetsrc, plugin);
+  res |= GST_DEVICE_PROVIDER_REGISTER (avaudiodeviceprovider, plugin);
 #endif
 
 #if TARGET_OS_OSX

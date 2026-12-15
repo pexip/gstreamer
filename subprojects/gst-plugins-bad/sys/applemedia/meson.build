@@ -15,6 +15,7 @@ applemedia_sources = [
 applemedia_headers = [
   'avfassetsrc.h',
   'avfdeviceprovider.h',
+  'avaudiodeviceprovider.h',
   'avfvideosrc.h',
   'avsamplevideosink.h',
   'coremediabuffer.h',
@@ -44,6 +45,7 @@ avcapturedevice_sources = [
 
 ios_deprecated_sources = [
   'iosassetsrc.m',
+  'avaudiodeviceprovider.m',
 ]
 
 gl_sources = [
