@@ -1265,8 +1265,29 @@ GST_START_TEST (test_container_type_marker)
   fail_unless (g_strcmp0 (expected, res) == 0);
 
   gst_structure_free (s);
-
   g_free (res);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_get_string_winpath)
+{
+  GstStructure *s;
+  const gchar *path = "C:\\Windows\\System32\\drivers\\etc";
+  const gchar *s_path;
+  gchar *s_str = g_strdup_printf ("test-struct, path=(string)\"%s\"", path);
+
+  s = gst_structure_from_string (s_str, NULL);
+  fail_unless (s);
+
+  s_path = gst_structure_get_string (s, "path");
+  fail_unless_equals_string (path, s_path);
+
+  g_free (s_str);
+  gst_structure_free (s);
+}
+
+GST_END_TEST;
 }
 
 GST_END_TEST;
@@ -1308,6 +1329,7 @@ gst_structure_suite (void)
   tcase_add_test (tc_chain, test_strict);
   tcase_add_test (tc_chain, test_strv);
   tcase_add_test (tc_chain, test_container_type_marker);
+  tcase_add_test (tc_chain, test_get_string_winpath);
   return s;
 }
 
