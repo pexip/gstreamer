@@ -506,6 +506,16 @@ gst_amc_codec_ndk_get_input_buffer (GstAmcCodec * codec, gint index,
   return ret;
 }
 
+/* Java's MediaCodec throws on failure, which the JNI backend reports as
+ * G_MININT with err set. AMediaCodec returns a media_status_t instead, and
+ * two of those (INSUFFICIENT_RESOURCE, RECLAIMED) are positive. */
+static gboolean
+gst_amc_codec_ndk_is_dequeue_error (gint ret)
+{
+  return ret < 0 || ret == AMEDIACODEC_ERROR_INSUFFICIENT_RESOURCE
+      || ret == AMEDIACODEC_ERROR_RECLAIMED;
+}
+
 static gint
 gst_amc_codec_ndk_dequeue_input_buffer (GstAmcCodec * codec, gint64 timeoutUs,
     GError ** err)
@@ -516,8 +526,8 @@ gst_amc_codec_ndk_dequeue_input_buffer (GstAmcCodec * codec, gint64 timeoutUs,
 
   ret = a_media_codec.dequeue_input_buffer (codec->ndk_media_codec, timeoutUs);
 
-  /* AMEDIA_ERROR_* codes are not INFO_* values; callers expect G_MININT. */
-  if (ret < 0 && ret != AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
+  if (ret != AMEDIACODEC_INFO_TRY_AGAIN_LATER
+      && gst_amc_codec_ndk_is_dequeue_error (ret)) {
     g_set_error (err, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED,
         "Failed to dequeue input buffer: %d", ret);
     return G_MININT;
@@ -544,9 +554,7 @@ gst_amc_codec_ndk_dequeue_output_buffer (GstAmcCodec * codec,
   } else if (ret == AMEDIACODEC_INFO_TRY_AGAIN_LATER
       || ret == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
     return ret;
-  } else if (ret < 0) {
-    /* AMEDIA_ERROR_* codes (e.g. dequeue cancelled by a concurrent flush)
-     * are not INFO_* values; callers expect G_MININT. */
+  } else if (gst_amc_codec_ndk_is_dequeue_error (ret)) {
     g_set_error (err, GST_LIBRARY_ERROR, GST_LIBRARY_ERROR_FAILED,
         "Failed to dequeue output buffer: %d", ret);
     return G_MININT;
