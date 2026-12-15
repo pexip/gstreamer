@@ -1600,13 +1600,34 @@ rtp_twcc_stats_set_sock_ts (TWCCStatsManager * statsman,
   }
 }
 
+/* The send history is contiguous in TWCC seqnums: every stamped packet is
+   pushed at the tail and evictions only happen at the head. */
+gboolean
+rtp_twcc_stats_history_seqnum_range (TWCCStatsManager * statsman,
+    TWCCSeqnumRange * range)
+{
+  gboolean ret = FALSE;
+
+  SENT_PKT_LOCK (statsman);
+  if (!gst_vec_deque_is_empty (statsman->sent_packets)) {
+    SentPacket *head = gst_vec_deque_peek_head_struct (statsman->sent_packets);
+    SentPacket *tail = gst_vec_deque_peek_tail_struct (statsman->sent_packets);
+    range->first = head->seqnum;
+    range->last = tail->seqnum;
+    ret = TRUE;
+  }
+  SENT_PKT_UNLOCK (statsman);
+
+  return ret;
+}
+
 void
 rtp_twcc_manager_tx_start_feedback (TWCCStatsManager * statsman)
 {
   statsman->rtt = GST_CLOCK_TIME_NONE;
 }
 
-void
+gboolean
 rtp_twcc_stats_pkt_feedback (TWCCStatsManager * statsman,
     guint16 seqnum, GstClockTime remote_ts, GstClockTime current_time,
     TWCCPktState status)
@@ -1639,9 +1660,9 @@ rtp_twcc_stats_pkt_feedback (TWCCStatsManager * statsman,
         "received fb: %s", seqnum, _pkt_status_s (found->status),
         _pkt_status_s (status));
   } else {
-    GST_WARNING_OBJECT (statsman->parent, "Feedback on unknown packet #%u",
-        seqnum);
+    return FALSE;
   }
+  return TRUE;
 }
 
 void
@@ -1719,17 +1740,29 @@ rtp_twcc_stats_do_stats (TWCCStatsManager * statsman,
   return ret;
 }
 
+/* A feedback covering none of our packets says nothing about the packets
+ * before it: don't infer losses from it nor move the seqnum expectation.
+ * Still count it, so that the next feedback is seen as consecutive.
+ */
+void
+rtp_twcc_stats_skip_feedback (TWCCStatsManager * statsman, guint8 fb_pkt_count)
+{
+  if (!statsman->first_fci_parse &&
+      fb_pkt_count == statsman->expected_parsed_fb_pkt_count)
+    statsman->expected_parsed_fb_pkt_count = fb_pkt_count + 1;
+}
+
 /* If TWCC packets are coming in a row, but there is a gap in between
  * the regions of the packets they are covering, the packets in the gap
  * are lost.
  */
 void
 rtp_twcc_stats_check_for_lost_packets (TWCCStatsManager * statsman,
-    guint16 base_seqnum, guint16 packet_count, guint8 fb_pkt_count)
+    guint16 base_seqnum, guint16 trusted_count, guint8 fb_pkt_count,
+    const TWCCSeqnumRange * history)
 {
-  guint packets_lost;
   gint8 fb_pkt_count_diff;
-  guint i;
+  gint from, to, history_len, i;
 
   /* first packet */
   if (statsman->first_fci_parse) {
@@ -1767,9 +1800,20 @@ rtp_twcc_stats_check_for_lost_packets (TWCCStatsManager * statsman,
     goto done;
   }
 
-  packets_lost = (guint) seqnum_diff;
-  for (i = 0; i < packets_lost; i++) {
-    const guint16 seqnum = statsman->expected_parsed_seqnum + i;
+  if (history == NULL)
+    goto done;
+
+  /* Only walk the part of the gap that is still in the send history,
+     anything outside it can't be found anyway. */
+  history_len = (guint16) (history->last - history->first) + 1;
+  from = gst_rtp_buffer_compare_seqnum (history->first,
+      statsman->expected_parsed_seqnum);
+  to = from + seqnum_diff;
+  from = CLAMP (from, 0, history_len);
+  to = CLAMP (to, 0, history_len);
+
+  for (i = from; i < to; i++) {
+    const guint16 seqnum = history->first + i;
     SentPacket *found;
     gboolean updated = FALSE;
 
@@ -1794,7 +1838,7 @@ rtp_twcc_stats_check_for_lost_packets (TWCCStatsManager * statsman,
   }
 
 done:
-  statsman->expected_parsed_seqnum = base_seqnum + packet_count;
+  statsman->expected_parsed_seqnum = base_seqnum + trusted_count;
   statsman->expected_parsed_fb_pkt_count = fb_pkt_count + 1;
   return;
 }
@@ -1806,4 +1850,10 @@ rtp_twcc_stats_queue_len (TWCCStatsManager * stats_manager)
   guint len = gst_vec_deque_get_length (stats_manager->sent_packets);
   SENT_PKT_UNLOCK (stats_manager);
   return len;
+}
+
+gboolean
+rtp_twcc_stats_seqnum_in_range (guint16 seqnum, guint16 first, guint16 last)
+{
+  return (guint16) (seqnum - first) <= (guint16) (last - first);
 }
