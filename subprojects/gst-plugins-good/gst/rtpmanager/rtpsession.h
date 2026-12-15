@@ -365,8 +365,6 @@ struct _RTPSession {
 
   /* Congestion Control Feedback (RFC8888) */
   RTPCCFBManager *ccfb;
-  GstStructure *rtx_ssrc_map;
-  GHashTable *rtx_ssrc_to_ssrc;
 };
 
 /**

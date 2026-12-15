@@ -131,7 +131,7 @@ enum
   PROP_MAX_CSRCS,
   PROP_MAX_SOURCES,
   PROP_CCFB_FEEDBACK_INTERVAL,
-  PROP_RTX_SSRC_MAP,
+  PROP_TWCC_BASE_SEQNUM,
   PROP_LAST,
 };
 
@@ -906,16 +906,17 @@ rtp_session_class_init (RTPSessionClass * klass)
       G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | G_PARAM_CONSTRUCT);
 
   /**
-   * RTPSession:rtx-ssrc-map:
+   * RTPSession::set_twcc_base_seqnum:
    *
-   * Mapping from SSRC to RTX ssrcs.
-   *
-   * Since: 1.24
+   * Set initial twcc sequence number for  outgoing packets.
+   * Serves only testing puproses. Must be set before sending
+   * any packets.
    */
-  properties[PROP_RTX_SSRC_MAP] =
-      g_param_spec_boxed ("rtx-ssrc-map", "RTX SSRC Map",
-      "Map of SSRCs to their retransmission SSRCs",
-      GST_TYPE_STRUCTURE, G_PARAM_WRITABLE | G_PARAM_STATIC_STRINGS);
+  properties[PROP_TWCC_BASE_SEQNUM] =
+      g_param_spec_uint ("twcc-base-seqnum", "TWCC Base Seqnum",
+      "Set initial twcc sequence number for outgoing packets",
+      0, G_MAXUINT16, 0, G_PARAM_WRITABLE | G_PARAM_STATIC_STRINGS);
+
 
   g_object_class_install_properties (gobject_class, PROP_LAST, properties);
 
@@ -1028,7 +1029,6 @@ rtp_session_init (RTPSession * sess)
   sess->max_sources = DEFAULT_MAX_SOURCES;
 
   sess->ccfb = rtp_ccfb_manager_new (sess->mtu);
-  sess->rtx_ssrc_to_ssrc = g_hash_table_new (NULL, NULL);
   sess->timedout_ssrcs = g_hash_table_new (NULL, NULL);
 }
 
@@ -1055,9 +1055,6 @@ rtp_session_finalize (GObject * object)
 
   g_object_unref (sess->twcc);
   g_clear_object (&sess->ccfb);
-  if (sess->rtx_ssrc_map)
-    gst_structure_free (sess->rtx_ssrc_map);
-  g_hash_table_destroy (sess->rtx_ssrc_to_ssrc);
   g_hash_table_destroy (sess->timedout_ssrcs);
 
   g_mutex_clear (&sess->lock);
@@ -1280,17 +1277,12 @@ rtp_session_set_property (GObject * object, guint prop_id,
       rtp_ccfb_manager_set_feedback_interval (sess->ccfb,
           g_value_get_uint64 (value));
       break;
-    case PROP_RTX_SSRC_MAP:
+    case PROP_TWCC_BASE_SEQNUM:
       RTP_SESSION_LOCK (sess);
-      if (sess->rtx_ssrc_map)
-        gst_structure_free (sess->rtx_ssrc_map);
-      sess->rtx_ssrc_map = g_value_dup_boxed (value);
-      g_hash_table_remove_all (sess->rtx_ssrc_to_ssrc);
-      gst_structure_foreach (sess->rtx_ssrc_map,
-          structure_to_hash_table_reverse, sess->rtx_ssrc_to_ssrc);
+      rtp_twcc_manager_set_base_seqnum (sess->twcc,
+          (guint16) g_value_get_uint (value));
       RTP_SESSION_UNLOCK (sess);
       break;
-
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -2707,13 +2699,6 @@ update_packet (GstBuffer ** buffer, guint idx, RTPPacketInfo * pinfo)
         }
       }
 #endif
-      /* if RTX, store the original seqnum (OSN) and SSRC */
-      if (GST_BUFFER_FLAG_IS_SET (*buffer, GST_RTP_BUFFER_FLAG_RETRANSMISSION)) {
-        guint8 *payload = gst_rtp_buffer_get_payload (&rtp);
-        if (payload) {
-          pinfo->rtx_osn = GST_READ_UINT16_BE (payload);
-        }
-      }
     }
 
     if (pinfo->ntp64_ext_id != 0 && pinfo->send && !pinfo->have_ntp64_ext) {
@@ -2784,8 +2769,6 @@ update_packet_info (RTPSession * sess, RTPPacketInfo * pinfo,
   pinfo->marker = FALSE;
   pinfo->ntp64_ext_id = send ? sess->send_ntp64_ext_id : 0;
   pinfo->have_ntp64_ext = FALSE;
-  pinfo->rtx_osn = -1;
-  pinfo->rtx_ssrc = 0;
 
   if (is_list) {
     GstBufferList *list = GST_BUFFER_LIST_CAST (data);
@@ -2798,11 +2781,6 @@ update_packet_info (RTPSession * sess, RTPPacketInfo * pinfo,
     res = update_packet (&buffer, 0, pinfo);
     pinfo->arrival_time = GST_BUFFER_DTS (buffer);
   }
-
-  if (pinfo->rtx_osn != -1)
-    pinfo->rtx_ssrc =
-        GPOINTER_TO_UINT (g_hash_table_lookup (sess->rtx_ssrc_to_ssrc,
-            GUINT_TO_POINTER (pinfo->ssrc)));
 
   return res;
 }
