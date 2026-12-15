@@ -440,7 +440,8 @@ GstFlowReturn rtp_session_process_rtcp (RTPSession * sess, GstBuffer * buffer,
 void rtp_session_update_send_caps (RTPSession * sess, GstCaps * caps);
 GstFlowReturn rtp_session_send_rtp (RTPSession * sess, gpointer data,
     gboolean is_list, GstClockTime current_time, GstClockTime running_time,
-    guint64 ntpnstime);
+    guint64 ntpnstime, const GstSegment * segment, GstClockTime latency,
+    GstClockTimeDiff ntp_offset);
 
 /* scheduling bye */
 void rtp_session_mark_all_bye (RTPSession * sess, const gchar * reason);

@@ -37,6 +37,7 @@
 #include <gst/rtp/gstrtpbuffer.h>
 #include <gst/rtp/gstrtcpbuffer.h>
 #include <gst/rtp/gstrtprepairmeta.h>
+#include <gst/rtp/gstrtphdrext.h>
 #include <gst/net/gstnet.h>
 #include <gst/net/gstnetaddressmeta.h>
 #include <gst/video/video.h>
@@ -8389,6 +8390,505 @@ GST_START_TEST (test_twcc_sent_packets_wrap)
 
 GST_END_TEST;
 
+/* A buffer list on the send path must give every buffer its own
+ * GstTxFeedbackMeta. The meta used to be attached to the list itself, which
+ * wrote into memory the list does not own. */
+GST_START_TEST (test_twcc_send_rtp_list_meta_per_buffer)
+{
+  SessionHarness *h;
+  GstBufferList *list;
+  guint64 first_id = 0;
+  guint i;
+  const guint num_buffers = 3;
+
+  h = session_harness_new ();
+  session_harness_add_twcc_caps_for_pt (h, TEST_BUF_PT);
+  gst_element_send_event (h->session, gst_event_new_latency (10 * GST_MSECOND));
+
+  list = gst_buffer_list_new_sized (num_buffers);
+  for (i = 0; i < num_buffers; i++)
+    gst_buffer_list_add (list,
+        generate_twcc_send_buffer (i, i == num_buffers - 1));
+
+  fail_unless_equals_int (gst_harness_push_list (h->send_rtp_h, list),
+      GST_FLOW_OK);
+
+  for (i = 0; i < num_buffers; i++) {
+    GstBuffer *buf = session_harness_pull_send_rtp (h);
+    GstTxFeedbackMeta *meta = gst_buffer_get_tx_feedback_meta (buf);
+
+    fail_unless (meta != NULL);
+    if (i == 0)
+      first_id = meta->buffer_id;
+    fail_unless_equals_uint64 (meta->buffer_id, first_id + i);
+    gst_buffer_unref (buf);
+  }
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+static void
+check_sent_packets (SessionHarness * h, guint32 ssrc, guint64 expected)
+{
+  GObject *source = NULL;
+  GstStructure *stats;
+  guint64 packets_sent = 0;
+  gboolean is_sender = FALSE;
+
+  g_signal_emit_by_name (h->internal_session, "get-source-by-ssrc", ssrc,
+      &source);
+  fail_unless (source != NULL);
+  g_object_get (source, "stats", &stats, NULL);
+  fail_unless (gst_structure_get (stats,
+          "packets-sent", G_TYPE_UINT64, &packets_sent,
+          "is-sender", G_TYPE_BOOLEAN, &is_sender, NULL));
+  fail_unless (is_sender);
+  fail_unless_equals_uint64 (packets_sent, expected);
+  gst_structure_free (stats);
+  g_object_unref (source);
+}
+
+/* A pacer merges the packets of several streams due at one moment into one
+ * list. Each packet must be counted for its own SSRC, not for the SSRC of the
+ * first buffer, and the list must still be sent whole and in order. */
+GST_START_TEST (test_send_rtp_mixed_ssrc_list_per_source_stats)
+{
+  const guint32 ssrc_a = 0x0000aaaa;
+  const guint32 ssrc_b = 0x0000bbbb;
+  /* SSRC of each list entry: two runs of A, two runs of B. */
+  const guint32 order[] = { ssrc_a, ssrc_a, ssrc_b, ssrc_a, ssrc_b, ssrc_b };
+  guint16 seq_a = 100, seq_b = 200;
+  SessionHarness *h = session_harness_new ();
+  GstBufferList *list = gst_buffer_list_new ();
+  guint i;
+
+  for (i = 0; i < G_N_ELEMENTS (order); i++) {
+    guint16 seq = order[i] == ssrc_a ? seq_a++ : seq_b++;
+
+    gst_buffer_list_add (list, generate_test_buffer_full (0, seq, 0,
+            order[i], FALSE, TEST_BUF_PT, 0, 0, -1, -1, 0, NULL, NULL, 0));
+  }
+  fail_unless_equals_int (gst_harness_push_list (h->send_rtp_h, list),
+      GST_FLOW_OK);
+
+  for (i = 0; i < G_N_ELEMENTS (order); i++) {
+    GstBuffer *buf = session_harness_pull_send_rtp (h);
+    GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+
+    fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+    fail_unless_equals_int (gst_rtp_buffer_get_ssrc (&rtp), order[i]);
+    gst_rtp_buffer_unmap (&rtp);
+    gst_buffer_unref (buf);
+  }
+
+  check_sent_packets (h, ssrc_a, 3);
+  check_sent_packets (h, ssrc_b, 3);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* Receives 4 packets of @ssrc from an address, so that @ssrc becomes a
+ * validated remote source and sending with it is a collision. */
+static void
+receive_remote_source (SessionHarness * h, guint32 ssrc)
+{
+  guint i;
+
+  for (i = 0; i < 4; i++) {
+    GstBuffer *buf = generate_test_buffer (i, ssrc);
+    GSocketAddress *saddr =
+        g_inet_socket_address_new_from_string ("127.0.0.1", 8080);
+
+    gst_buffer_add_net_address_meta (buf, saddr);
+    g_object_unref (saddr);
+    fail_unless_equals_int (session_harness_recv_rtp (h, buf), GST_FLOW_OK);
+  }
+}
+
+static GstBufferList *
+mixed_ssrc_list (const guint32 * order, guint len)
+{
+  GstBufferList *list = gst_buffer_list_new ();
+  guint i;
+
+  for (i = 0; i < len; i++)
+    gst_buffer_list_add (list, generate_test_buffer_full (0, 100 + i, 0,
+            order[i], FALSE, TEST_BUF_PT, 0, 0, -1, -1, 0, NULL, NULL, 0));
+  return list;
+}
+
+/* The runs of an SSRC that collides with a remote source are dropped from a
+ * mixed list; the other runs still go out, whole and in order. */
+GST_START_TEST (test_send_rtp_mixed_ssrc_list_drops_colliding_runs)
+{
+  const guint32 ssrc_a = 0x0000aaaa;
+  const guint32 ssrc_x = 0x0000cccc;
+  const guint32 order[] = { ssrc_a, ssrc_x, ssrc_x, ssrc_a, ssrc_x };
+  SessionHarness *h = session_harness_new ();
+  guint i;
+
+  receive_remote_source (h, ssrc_x);
+  fail_unless_equals_int (gst_harness_push_list (h->send_rtp_h,
+          mixed_ssrc_list (order, G_N_ELEMENTS (order))), GST_FLOW_OK);
+
+  /* entries 0 and 3 of order[] are the A packets, seqnums 100 and 103 */
+  for (i = 0; i < 2; i++) {
+    GstBuffer *buf = session_harness_pull_send_rtp (h);
+    GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+
+    fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+    fail_unless_equals_int (gst_rtp_buffer_get_ssrc (&rtp), ssrc_a);
+    fail_unless_equals_int (gst_rtp_buffer_get_seq (&rtp), 100 + 3 * i);
+    gst_rtp_buffer_unmap (&rtp);
+    gst_buffer_unref (buf);
+  }
+  fail_unless_equals_int (gst_harness_buffers_in_queue (h->send_rtp_h), 0);
+  check_sent_packets (h, ssrc_a, 2);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* A mixed list whose every run collides sends nothing and frees the list. */
+GST_START_TEST (test_send_rtp_mixed_ssrc_list_all_runs_collide)
+{
+  const guint32 ssrc_x = 0x0000cccc;
+  const guint32 ssrc_y = 0x0000dddd;
+  const guint32 order[] = { ssrc_x, ssrc_y, ssrc_x };
+  SessionHarness *h = session_harness_new ();
+
+  receive_remote_source (h, ssrc_x);
+  receive_remote_source (h, ssrc_y);
+  fail_unless_equals_int (gst_harness_push_list (h->send_rtp_h,
+          mixed_ssrc_list (order, G_N_ELEMENTS (order))), GST_FLOW_OK);
+  fail_unless_equals_int (gst_harness_buffers_in_queue (h->send_rtp_h), 0);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+#define TEST_NTP64_EXT_ID 1
+
+/* Sets up a harness whose NTP time is the running time, whose send caps
+ * announce the NTP-64 header extension, and whose send segment plays at
+ * @rate. */
+static SessionHarness *
+ntp64_session_harness_new (gdouble rate)
+{
+  SessionHarness *h = session_harness_new ();
+  GstCaps *caps = gst_caps_copy (h->caps);
+  GstSegment segment;
+
+  gst_util_set_object_arg (G_OBJECT (h->session), "ntp-time-source",
+      "running-time");
+  gst_caps_set_simple (caps, "extmap-" G_STRINGIFY (TEST_NTP64_EXT_ID),
+      G_TYPE_STRING, GST_RTP_HDREXT_BASE GST_RTP_HDREXT_NTP_64, NULL);
+  gst_harness_set_src_caps (h->send_rtp_h, caps);
+
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.rate = rate;
+  fail_unless (gst_harness_push_event (h->send_rtp_h,
+          gst_event_new_segment (&segment)));
+  return h;
+}
+
+static GstBuffer *
+generate_ntp64_buffer (GstClockTime pts, guint16 seqnum, guint32 ssrc)
+{
+  GstBuffer *buf = generate_test_buffer_full (pts, seqnum, 0, ssrc, FALSE,
+      TEST_BUF_PT, 0, 0, -1, -1, 0, NULL, NULL, 0);
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  guint8 zero[8] = { 0, };
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READWRITE, &rtp));
+  fail_unless (gst_rtp_buffer_add_extension_onebyte_header (&rtp,
+          TEST_NTP64_EXT_ID, zero, sizeof (zero)));
+  gst_rtp_buffer_unmap (&rtp);
+  return buf;
+}
+
+/* Pulls the next sent buffer and checks its SSRC and its NTP-64 time:
+ * @ntpnstime in nanoseconds, or GST_CLOCK_TIME_NONE when the extension must
+ * have been replaced with padding. */
+static void
+pull_ntp64_buffer (SessionHarness * h, guint32 ssrc, guint64 ntpnstime)
+{
+  GstBuffer *buf = session_harness_pull_send_rtp (h);
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  gpointer data;
+  guint size;
+  gboolean have_ext;
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+  fail_unless_equals_int (gst_rtp_buffer_get_ssrc (&rtp), ssrc);
+  have_ext = gst_rtp_buffer_get_extension_onebyte_header (&rtp,
+      TEST_NTP64_EXT_ID, 0, &data, &size);
+  if (ntpnstime == GST_CLOCK_TIME_NONE) {
+    fail_if (have_ext);
+  } else {
+    fail_unless (have_ext);
+    fail_unless_equals_int (size, 8);
+    fail_unless_equals_uint64 (GST_READ_UINT64_BE (data),
+        gst_util_uint64_scale (ntpnstime, G_GUINT64_CONSTANT (1) << 32,
+            GST_SECOND));
+  }
+  gst_rtp_buffer_unmap (&rtp);
+  gst_buffer_unref (buf);
+}
+
+/* Each buffer of a mixed list carries the NTP time of its own PTS, converted
+ * through the send segment: at rate 2, PTS 2 s, 4 s and 6 s are the running
+ * times 1 s, 2 s and 3 s. The first buffer's time must not be copied to the
+ * rest, and the raw PTS distance must not be added to it. */
+GST_START_TEST (test_send_rtp_mixed_ssrc_list_ntp64_per_buffer)
+{
+  const guint32 ssrc_a = 0x0000aaaa;
+  const guint32 ssrc_b = 0x0000bbbb;
+  SessionHarness *h = ntp64_session_harness_new (2.0);
+  GstBufferList *list = gst_buffer_list_new ();
+
+  gst_buffer_list_add (list, generate_ntp64_buffer (2 * GST_SECOND, 1, ssrc_a));
+  gst_buffer_list_add (list, generate_ntp64_buffer (4 * GST_SECOND, 1, ssrc_b));
+  gst_buffer_list_add (list, generate_ntp64_buffer (6 * GST_SECOND, 2, ssrc_a));
+  fail_unless_equals_int (gst_harness_push_list (h->send_rtp_h, list),
+      GST_FLOW_OK);
+
+  pull_ntp64_buffer (h, ssrc_a, 1 * GST_SECOND);
+  pull_ntp64_buffer (h, ssrc_b, 2 * GST_SECOND);
+  pull_ntp64_buffer (h, ssrc_a, 3 * GST_SECOND);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* A run without PTS has no running time and no NTP time. It must not
+ * inherit the first buffer's time: its NTP-64 extension becomes padding. */
+GST_START_TEST (test_send_rtp_mixed_ssrc_list_run_without_pts)
+{
+  const guint32 ssrc_a = 0x0000aaaa;
+  const guint32 ssrc_b = 0x0000bbbb;
+  SessionHarness *h = ntp64_session_harness_new (1.0);
+  GstBufferList *list = gst_buffer_list_new ();
+
+  gst_buffer_list_add (list, generate_ntp64_buffer (GST_SECOND, 1, ssrc_a));
+  gst_buffer_list_add (list, generate_ntp64_buffer (GST_CLOCK_TIME_NONE, 1,
+          ssrc_b));
+  fail_unless_equals_int (gst_harness_push_list (h->send_rtp_h, list),
+      GST_FLOW_OK);
+
+  pull_ntp64_buffer (h, ssrc_a, GST_SECOND);
+  pull_ntp64_buffer (h, ssrc_b, GST_CLOCK_TIME_NONE);
+  check_sent_packets (h, ssrc_b, 1);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* The NTP time of a mixed list does not depend on its first buffer: when
+ * that buffer has no PTS, a later run still gets the send latency and an
+ * NTP time from its own PTS, 1 s plus the latency of 10 ms. */
+GST_START_TEST (test_send_rtp_mixed_ssrc_list_first_without_pts)
+{
+  const guint32 ssrc_a = 0x0000aaaa;
+  const guint32 ssrc_b = 0x0000bbbb;
+  SessionHarness *h = ntp64_session_harness_new (1.0);
+  GstBufferList *list = gst_buffer_list_new ();
+
+  gst_element_send_event (h->session, gst_event_new_latency (10 * GST_MSECOND));
+  gst_buffer_list_add (list, generate_ntp64_buffer (GST_CLOCK_TIME_NONE, 1,
+          ssrc_a));
+  gst_buffer_list_add (list, generate_ntp64_buffer (GST_SECOND, 1, ssrc_b));
+  fail_unless_equals_int (gst_harness_push_list (h->send_rtp_h, list),
+      GST_FLOW_OK);
+
+  pull_ntp64_buffer (h, ssrc_a, GST_CLOCK_TIME_NONE);
+  pull_ntp64_buffer (h, ssrc_b, GST_SECOND + 10 * GST_MSECOND);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* The runs of a colliding SSRC are not sent, so they must not take TWCC
+ * sequence numbers: the receiver would report the gap as lost packets. */
+GST_START_TEST (test_twcc_send_rtp_mixed_list_colliding_run)
+{
+  const guint32 ssrc_x = 0x0000cccc;
+  SessionHarness *h = session_harness_new ();
+  GstBufferList *list = gst_buffer_list_new ();
+  GstBuffer *buf;
+  guint16 twcc_first;
+
+  session_harness_add_twcc_caps_for_pt (h, TEST_BUF_PT);
+  receive_remote_source (h, ssrc_x);
+
+  gst_buffer_list_add (list, generate_twcc_send_buffer_full (0, FALSE,
+          TEST_BUF_SSRC, TEST_BUF_PT));
+  gst_buffer_list_add (list, generate_twcc_send_buffer_full (0, FALSE,
+          ssrc_x, TEST_BUF_PT));
+  gst_buffer_list_add (list, generate_twcc_send_buffer_full (1, TRUE,
+          TEST_BUF_SSRC, TEST_BUF_PT));
+  fail_unless_equals_int (gst_harness_push_list (h->send_rtp_h, list),
+      GST_FLOW_OK);
+
+  buf = session_harness_pull_send_rtp (h);
+  twcc_first = read_twcc_seqnum (buf, TEST_TWCC_EXT_ID);
+  gst_buffer_unref (buf);
+  buf = session_harness_pull_send_rtp (h);
+  fail_unless_equals_int (read_twcc_seqnum (buf, TEST_TWCC_EXT_ID),
+      (guint16) (twcc_first + 1));
+  gst_buffer_unref (buf);
+  fail_unless_equals_int (gst_harness_buffers_in_queue (h->send_rtp_h), 0);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+/* Sends rounds of a full-size packet of TEST_BUF_SSRC, which is lost, and a
+ * smaller packet of another SSRC, which arrives, followed by an RTX of the
+ * lost packet, which arrives. The two packets go either as one buffer list
+ * or as two buffers. Returns the TWCC stats of the sender. */
+static GstStructure *
+twcc_stats_mixed_ssrc_send (gboolean as_list)
+{
+  SessionHarness *h_send = session_harness_new ();
+  SessionHarness *h_recv = session_harness_new ();
+  const guint32 other_ssrc = 0xbeefcafe;
+  GstStructure *stats;
+  guint i, next_seqnum;
+
+  session_harness_add_twcc_caps_for_pt (h_send, TEST_BUF_PT);
+  session_harness_add_twcc_caps_for_pt (h_send, TEST_RTX_BUF_PT);
+  session_harness_set_twcc_recv_ext_id (h_recv, TEST_TWCC_EXT_ID);
+
+  next_seqnum = construct_initial_state_for_rtx (h_send, h_recv);
+
+  for (i = 0; i < 3; i++) {
+    GstBuffer *lost = generate_twcc_send_buffer (next_seqnum++, FALSE);
+    /* a different RTP seqnum than the lost packet, so that registering it
+     * under the first packet's SSRC and seqnum would be visible */
+    GstBuffer *other = generate_twcc_send_buffer_full (1000 + i, FALSE,
+        other_ssrc, TEST_BUF_PT);
+    GstBuffer *rtx_buf = generate_rtx_buffer (i, lost);
+
+    gst_buffer_resize (other, 0, gst_buffer_get_size (other) / 2);
+
+    if (as_list) {
+      GstBufferList *list = gst_buffer_list_new ();
+
+      gst_buffer_list_add (list, lost);
+      gst_buffer_list_add (list, other);
+      fail_unless_equals_int (gst_harness_push_list (h_send->send_rtp_h,
+              list), GST_FLOW_OK);
+    } else {
+      fail_unless_equals_int (session_harness_send_rtp (h_send, lost),
+          GST_FLOW_OK);
+      fail_unless_equals_int (session_harness_send_rtp (h_send, other),
+          GST_FLOW_OK);
+    }
+    session_harness_advance_and_crank (h_send, TEST_BUF_DURATION);
+
+    gst_buffer_unref (session_harness_pull_send_rtp (h_send));
+    fail_unless_equals_int (session_harness_recv_rtp (h_recv,
+            session_harness_pull_send_rtp (h_send)), GST_FLOW_OK);
+    session_harness_advance_and_crank (h_recv, TEST_BUF_DURATION);
+
+    send_recv_buffer (h_send, h_recv, rtx_buf, TRUE);
+  }
+
+  /* push a last buffer with the marker bit to trigger the report */
+  send_recv_buffer (h_send, h_recv,
+      generate_twcc_send_buffer (next_seqnum++, TRUE), TRUE);
+  fail_unless_equals_int (session_harness_recv_rtcp (h_send,
+          session_harness_produce_twcc (h_recv)), GST_FLOW_OK);
+
+  stats = session_harness_get_twcc_stats_full (h_send,
+      300 * GST_MSECOND, 100 * GST_MSECOND);
+
+  session_harness_free (h_send);
+  session_harness_free (h_recv);
+  return stats;
+}
+
+GST_START_TEST (test_twcc_stats_mixed_ssrc_list)
+{
+  GstStructure *list_stats = twcc_stats_mixed_ssrc_send (TRUE);
+  GstStructure *single_stats = twcc_stats_mixed_ssrc_send (FALSE);
+  /* bitrate-recv is left out because it depends on timing */
+  const gchar *fields[] = { "bitrate-sent", "packets-sent", "packets-recv" };
+  gdouble list_recovery, single_recovery;
+  guint i;
+
+  /* every packet of the list is counted with its own size */
+  for (i = 0; i < G_N_ELEMENTS (fields); i++) {
+    guint list_value, single_value;
+
+    fail_unless (gst_structure_get_uint (list_stats, fields[i], &list_value));
+    fail_unless (gst_structure_get_uint (single_stats, fields[i],
+            &single_value));
+    GST_INFO ("%s: list %u, single %u", fields[i], list_value, single_value);
+    fail_unless_equals_int (list_value, single_value);
+  }
+
+  /* the RTX finds the lost packet under its own SSRC and seqnum */
+  fail_unless (gst_structure_get_double (list_stats, "recovery-pct",
+          &list_recovery));
+  fail_unless (gst_structure_get_double (single_stats, "recovery-pct",
+          &single_recovery));
+  fail_unless_equals_float (single_recovery, 100.0);
+  fail_unless_equals_float (list_recovery, 100.0);
+
+  gst_structure_free (list_stats);
+  gst_structure_free (single_stats);
+}
+
+GST_END_TEST;
+
+/* The payload type of the first buffer must not decide TWCC for a whole list:
+ * a video packet behind an audio packet without TWCC still needs its
+ * sequence number, and the audio packet must stay untouched. */
+GST_START_TEST (test_twcc_send_rtp_list_mixed_pt)
+{
+  const guint8 audio_pt = TEST_BUF_PT + 1;
+  SessionHarness *h = session_harness_new ();
+  GstBufferList *list = gst_buffer_list_new ();
+  GstBuffer *buf;
+
+  session_harness_add_twcc_caps_for_pt (h, TEST_BUF_PT);
+  /* Without its own caps the harness would answer the audio pt with the caps
+   * of TEST_BUF_PT, and the session would cache them over the TWCC ones. */
+  session_harness_add_caps_for_pt (h, generate_caps (audio_pt), audio_pt);
+
+  gst_buffer_list_add (list, generate_test_buffer_full (0, 1, 0, 0x0000a0d0,
+          FALSE, audio_pt, 0, 0, -1, -1, 0, NULL, NULL, 0));
+  gst_buffer_list_add (list, generate_test_buffer_full (0, 1, 0,
+          TEST_BUF_SSRC, TRUE, TEST_BUF_PT, TEST_TWCC_EXT_ID, 0, -1, -1, 0,
+          NULL, NULL, 0));
+  fail_unless_equals_int (gst_harness_push_list (h->send_rtp_h, list),
+      GST_FLOW_OK);
+
+  buf = session_harness_pull_send_rtp (h);
+  fail_unless (gst_buffer_get_tx_feedback_meta (buf) == NULL);
+  gst_buffer_unref (buf);
+
+  buf = session_harness_pull_send_rtp (h);
+  fail_unless (gst_buffer_get_tx_feedback_meta (buf) != NULL);
+  gst_buffer_unref (buf);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
 /* Tests scenario when network connection is lost for a long period of time
   such that sender is not recieiving any feedback for longer than internal queue
   size.
@@ -9802,6 +10302,16 @@ rtpsession_suite (void)
   tcase_add_test (tc_chain, test_twcc_non_twcc_pt_no_twcc_seqnum);
   tcase_add_test (tc_chain, test_twcc_overwrites_exthdr_seqnum_if_present);
   tcase_add_test (tc_chain, test_twcc_sent_packets_wrap);
+  tcase_add_test (tc_chain, test_twcc_send_rtp_list_meta_per_buffer);
+  tcase_add_test (tc_chain, test_send_rtp_mixed_ssrc_list_per_source_stats);
+  tcase_add_test (tc_chain, test_send_rtp_mixed_ssrc_list_drops_colliding_runs);
+  tcase_add_test (tc_chain, test_send_rtp_mixed_ssrc_list_all_runs_collide);
+  tcase_add_test (tc_chain, test_send_rtp_mixed_ssrc_list_ntp64_per_buffer);
+  tcase_add_test (tc_chain, test_send_rtp_mixed_ssrc_list_run_without_pts);
+  tcase_add_test (tc_chain, test_send_rtp_mixed_ssrc_list_first_without_pts);
+  tcase_add_test (tc_chain, test_twcc_send_rtp_mixed_list_colliding_run);
+  tcase_add_test (tc_chain, test_twcc_stats_mixed_ssrc_list);
+  tcase_add_test (tc_chain, test_twcc_send_rtp_list_mixed_pt);
   tcase_add_test (tc_chain, test_twcc_keep_queue_size);
   tcase_add_test (tc_chain, test_twcc_seqnum_wrap_gap_detection);
   tcase_add_test (tc_chain, test_twcc_feedback_beyond_sent);

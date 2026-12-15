@@ -377,6 +377,9 @@ _set_twcc_seqnum_data (RTPTWCCManager * twcc, RTPPacketInfo * pinfo,
     GstBuffer * buf, guint8 ext_id)
 {
   guint16 seqnum;
+  /* Measured before the TWCC extension may be added, as the session counted
+   * it; pinfo->bytes cannot be used because for a list it is the total. */
+  guint size = gst_buffer_get_size (buf) + pinfo->header_len;
 
   GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
   gpointer data;
@@ -395,33 +398,9 @@ _set_twcc_seqnum_data (RTPTWCCManager * twcc, RTPPacketInfo * pinfo,
   seqnum = twcc->send_seqnum++;
   GST_WRITE_UINT16_BE (data, seqnum);
 
-  rtp_twcc_stats_sent_pkt (twcc->stats_manager, pinfo, &rtp, seqnum);
+  rtp_twcc_stats_sent_pkt (twcc->stats_manager, pinfo, &rtp, seqnum, size);
   gst_rtp_buffer_unmap (&rtp);
-  gst_buffer_add_tx_feedback_meta (pinfo->data, seqnum,
-      GST_TX_FEEDBACK_CAST (twcc));
-}
-
-static void
-rtp_twcc_manager_set_send_twcc_seqnum (RTPTWCCManager * twcc,
-    RTPPacketInfo * pinfo)
-{
-  if (GST_IS_BUFFER_LIST (pinfo->data)) {
-    GstBufferList *list;
-    guint i = 0;
-
-    pinfo->data = gst_buffer_list_make_writable (pinfo->data);
-
-    list = GST_BUFFER_LIST (pinfo->data);
-
-    for (i = 0; i < gst_buffer_list_length (list); i++) {
-      GstBuffer *buffer = gst_buffer_list_get_writable (list, i);
-
-      _set_twcc_seqnum_data (twcc, pinfo, buffer, twcc->send_ext_id);
-    }
-  } else {
-    pinfo->data = gst_buffer_make_writable (pinfo->data);
-    _set_twcc_seqnum_data (twcc, pinfo, pinfo->data, twcc->send_ext_id);
-  }
+  gst_buffer_add_tx_feedback_meta (buf, seqnum, GST_TX_FEEDBACK_CAST (twcc));
 }
 
 static gint32
@@ -1079,28 +1058,58 @@ get_twcc_ext_id_for_pt (RTPTWCCManager * twcc, guint8 pt)
   return twcc_ext_id;
 }
 
-void
-rtp_twcc_manager_send_packet (RTPTWCCManager * twcc, RTPPacketInfo * pinfo)
+/* Whether a packet with payload type @pt gets a TWCC sequence number. The
+ * first payload type mapped to the TWCC extension fixes its id. */
+static gboolean
+twcc_applies_to_pt (RTPTWCCManager * twcc, guint8 pt)
 {
-  guint8 pinfo_twcc_ext_id;
-
-  pinfo_twcc_ext_id = get_twcc_ext_id_for_pt (twcc, pinfo->pt);
+  guint8 ext_id = get_twcc_ext_id_for_pt (twcc, pt);
 
   /* save the first valid twcc extid we get from pt */
-  if (pinfo_twcc_ext_id > 0 && twcc->send_ext_id == 0) {
-    twcc->send_ext_id = pinfo_twcc_ext_id;
+  if (ext_id > 0 && twcc->send_ext_id == 0) {
+    twcc->send_ext_id = ext_id;
     GST_INFO ("TWCC enabled for send using extension id: %u",
         twcc->send_ext_id);
   }
 
-  if (twcc->send_ext_id == 0)
+  /* the packet's twcc_ext_id should match the parsed one */
+  return twcc->send_ext_id != 0 && ext_id == twcc->send_ext_id;
+}
+
+void
+rtp_twcc_manager_send_packet (RTPTWCCManager * twcc, RTPPacketInfo * pinfo)
+{
+  if (GST_IS_BUFFER_LIST (pinfo->data)) {
+    /* A list can mix payload types (a pacer merges audio, video, FEC and
+     * RTX into one list), so decide for each buffer, and copy the list only
+     * when a buffer needs its sequence number written. */
+    gboolean writable = FALSE;
+    guint i;
+
+    for (i = 0; i < gst_buffer_list_length (pinfo->data); i++) {
+      GstBuffer *buffer = gst_buffer_list_get (pinfo->data, i);
+      guint8 byte1;
+
+      if (gst_buffer_extract (buffer, 1, &byte1, 1) != 1)
+        continue;
+      if (!twcc_applies_to_pt (twcc, byte1 & 0x7f))
+        continue;
+
+      if (!writable) {
+        pinfo->data = gst_buffer_list_make_writable (pinfo->data);
+        writable = TRUE;
+      }
+      buffer = gst_buffer_list_get_writable (pinfo->data, i);
+      _set_twcc_seqnum_data (twcc, pinfo, buffer, twcc->send_ext_id);
+    }
+    return;
+  }
+
+  if (!twcc_applies_to_pt (twcc, pinfo->pt))
     return;
 
-  /* the packet info twcc_ext_id should match the parsed one */
-  if (pinfo_twcc_ext_id != twcc->send_ext_id)
-    return;
-
-  rtp_twcc_manager_set_send_twcc_seqnum (twcc, pinfo);
+  pinfo->data = gst_buffer_make_writable (pinfo->data);
+  _set_twcc_seqnum_data (twcc, pinfo, pinfo->data, twcc->send_ext_id);
 }
 
 static void
