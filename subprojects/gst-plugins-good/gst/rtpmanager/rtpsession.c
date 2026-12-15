@@ -40,6 +40,7 @@ GST_DEBUG_CATEGORY (rtp_session_debug);
 enum
 {
   SIGNAL_GET_SOURCE_BY_SSRC,
+  SIGNAL_GET_TWCC_WINDOWED_STATS,
   SIGNAL_ON_NEW_SSRC,
   SIGNAL_ON_SSRC_COLLISION,
   SIGNAL_ON_SSRC_VALIDATED,
@@ -130,6 +131,7 @@ enum
   PROP_MAX_CSRCS,
   PROP_MAX_SOURCES,
   PROP_CCFB_FEEDBACK_INTERVAL,
+  PROP_RTX_SSRC_MAP,
   PROP_LAST,
 };
 
@@ -150,6 +152,9 @@ static void rtp_session_set_property (GObject * object, guint prop_id,
     const GValue * value, GParamSpec * pspec);
 static void rtp_session_get_property (GObject * object, guint prop_id,
     GValue * value, GParamSpec * pspec);
+
+static GstStructure *rtp_session_get_twcc_windowed_stats (RTPSession * sess,
+    GstClockTime stats_window_size, GstClockTime stats_window_delay);
 
 static gboolean rtp_session_send_rtcp (RTPSession * sess,
     GstClockTime max_delay);
@@ -229,6 +234,33 @@ rtp_session_class_init (RTPSessionClass * klass)
       G_SIGNAL_RUN_LAST | G_SIGNAL_ACTION, G_STRUCT_OFFSET (RTPSessionClass,
           get_source_by_ssrc), NULL, NULL, NULL,
       RTP_TYPE_SOURCE, 1, G_TYPE_UINT);
+
+  /**
+   * RTPSession::get_twcc_windowed_stats:
+   * @session: the object which received the signal
+   * @stats_window_size: The size (in nanoseconds) of the stats window
+   * @stats_window_delay: The delay (in nanoseconds) from the current time
+   *                      until the start of the stats window.
+   *
+   * While the size of the stats window is the time to consider stats over,
+   * the delay is in effect a "jitterbuffer latency" for the send-side, allowing
+   * effects such as reordering and recovery to affect the stats, potentially
+   * reporting a much prettier picture of the network conditions.
+   *
+   * As an example, if the current time was 50ms,
+   * this would be a window size of 20ms, and a window
+   * delay of 10ms:
+   *
+   * timeline (ms): 0    10    20    30    40    50
+   *        window:            [------------]
+   *
+   * Since: 1.24
+   */
+  rtp_session_signals[SIGNAL_GET_TWCC_WINDOWED_STATS] =
+      g_signal_new ("get-twcc-windowed-stats", G_TYPE_FROM_CLASS (klass),
+      G_SIGNAL_RUN_LAST | G_SIGNAL_ACTION, G_STRUCT_OFFSET (RTPSessionClass,
+          get_twcc_windowed_stats), NULL, NULL, NULL,
+      GST_TYPE_STRUCTURE, 2, GST_TYPE_CLOCK_TIME, GST_TYPE_CLOCK_TIME);
 
   /**
    * RTPSession::on-new-ssrc:
@@ -873,8 +905,22 @@ rtp_session_class_init (RTPSessionClass * klass)
       DEFAULT_CCFB_FEEDBACK_INTERVAL,
       G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | G_PARAM_CONSTRUCT);
 
+  /**
+   * RTPSession:rtx-ssrc-map:
+   *
+   * Mapping from SSRC to RTX ssrcs.
+   *
+   * Since: 1.24
+   */
+  properties[PROP_RTX_SSRC_MAP] =
+      g_param_spec_boxed ("rtx-ssrc-map", "RTX SSRC Map",
+      "Map of SSRCs to their retransmission SSRCs",
+      GST_TYPE_STRUCTURE, G_PARAM_WRITABLE | G_PARAM_STATIC_STRINGS);
+
   g_object_class_install_properties (gobject_class, PROP_LAST, properties);
 
+  klass->get_twcc_windowed_stats =
+      GST_DEBUG_FUNCPTR (rtp_session_get_twcc_windowed_stats);
   klass->get_source_by_ssrc =
       GST_DEBUG_FUNCPTR (rtp_session_get_source_by_ssrc);
   klass->send_rtcp = GST_DEBUG_FUNCPTR (rtp_session_send_rtcp);
@@ -973,7 +1019,6 @@ rtp_session_init (RTPSession * sess)
   sess->is_doing_ptp = TRUE;
 
   sess->twcc = rtp_twcc_manager_new (sess->mtu);
-  sess->twcc_stats = rtp_twcc_stats_new ();
 
   sess->rtx_percentage = DEFAULT_RTX_PERCENTAGE;
   sess->rtx_bitrate = 0;
@@ -1009,7 +1054,6 @@ rtp_session_finalize (GObject * object)
   g_queue_clear (&sess->ssrc_queue);
 
   g_object_unref (sess->twcc);
-  rtp_twcc_stats_free (sess->twcc_stats);
   g_clear_object (&sess->ccfb);
   if (sess->rtx_ssrc_map)
     gst_structure_free (sess->rtx_ssrc_map);
@@ -1090,6 +1134,23 @@ rtp_session_create_stats (RTPSession * sess)
   gst_structure_id_take_value (s, quark_source_stats, &source_stats_v);
 
   return s;
+}
+
+static gboolean
+structure_to_hash_table_reverse (GQuark field_id, const GValue * value,
+    gpointer hash)
+{
+  const gchar *field_str;
+  guint field_uint;
+  guint value_uint;
+
+  field_str = g_quark_to_string (field_id);
+  field_uint = atoi (field_str);
+  value_uint = g_value_get_uint (value);
+  g_hash_table_insert ((GHashTable *) hash, GUINT_TO_POINTER (value_uint),
+      GUINT_TO_POINTER (field_uint));
+
+  return TRUE;
 }
 
 static void
@@ -1219,6 +1280,17 @@ rtp_session_set_property (GObject * object, guint prop_id,
       rtp_ccfb_manager_set_feedback_interval (sess->ccfb,
           g_value_get_uint64 (value));
       break;
+    case PROP_RTX_SSRC_MAP:
+      RTP_SESSION_LOCK (sess);
+      if (sess->rtx_ssrc_map)
+        gst_structure_free (sess->rtx_ssrc_map);
+      sess->rtx_ssrc_map = g_value_dup_boxed (value);
+      g_hash_table_remove_all (sess->rtx_ssrc_to_ssrc);
+      gst_structure_foreach (sess->rtx_ssrc_map,
+          structure_to_hash_table_reverse, sess->rtx_ssrc_to_ssrc);
+      RTP_SESSION_UNLOCK (sess);
+      break;
+
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -1523,6 +1595,29 @@ rtp_session_reset (RTPSession * sess)
   RTP_SESSION_UNLOCK (sess);
 }
 
+/* must be called with RTP_SESSION_LOCK held */
+static GstCaps *
+rtp_session_get_caps_unlocked (RTPSession * sess, guint8 pt)
+{
+  GstCaps *ret = NULL;
+
+  RTP_SESSION_UNLOCK (sess);
+
+  if (sess->callbacks.caps)
+    ret = sess->callbacks.caps (sess, pt, sess->caps_user_data);
+
+  RTP_SESSION_LOCK (sess);
+
+  return ret;
+}
+
+static GstCaps *
+rtp_session_twcc_caps_cb (guint8 payload, gpointer user_data)
+{
+  RTPSession *sess = user_data;
+  return rtp_session_get_caps_unlocked (sess, payload);
+}
+
 /**
  * rtp_session_set_callbacks:
  * @sess: an #RTPSession
@@ -1556,6 +1651,7 @@ rtp_session_set_callbacks (RTPSession * sess, RTPSessionCallbacks * callbacks,
   if (callbacks->caps) {
     sess->callbacks.caps = callbacks->caps;
     sess->caps_user_data = user_data;
+    rtp_twcc_manager_set_callback (sess->twcc, rtp_session_twcc_caps_cb, sess);
   }
   if (callbacks->reconsider) {
     sess->callbacks.reconsider = callbacks->reconsider;
@@ -1887,12 +1983,7 @@ source_caps (RTPSource * source, guint8 pt, RTPSession * session)
 {
   GstCaps *result = NULL;
 
-  RTP_SESSION_UNLOCK (session);
-
-  if (session->callbacks.caps)
-    result = session->callbacks.caps (session, pt, session->caps_user_data);
-
-  RTP_SESSION_LOCK (session);
+  result = rtp_session_get_caps_unlocked (session, pt);
 
   GST_DEBUG ("got caps %" GST_PTR_FORMAT " for pt %d", result, pt);
 
@@ -2530,6 +2621,22 @@ rtp_session_get_source_by_ssrc (RTPSession * sess, guint32 ssrc)
   return result;
 }
 
+static GstStructure *
+rtp_session_get_twcc_windowed_stats (RTPSession * sess,
+    GstClockTime stats_window_size, GstClockTime stats_window_delay)
+{
+  GstStructure *ret;
+
+  g_return_val_if_fail (RTP_IS_SESSION (sess), NULL);
+
+  RTP_SESSION_LOCK (sess);
+  ret = rtp_twcc_manager_get_windowed_stats (sess->twcc,
+      stats_window_size, stats_window_delay);
+  RTP_SESSION_UNLOCK (sess);
+
+  return ret;
+}
+
 /* should be called with the SESSION lock */
 static guint32
 rtp_session_create_new_ssrc (RTPSession * sess)
@@ -2600,6 +2707,13 @@ update_packet (GstBuffer ** buffer, guint idx, RTPPacketInfo * pinfo)
         }
       }
 #endif
+      /* if RTX, store the original seqnum (OSN) and SSRC */
+      if (GST_BUFFER_FLAG_IS_SET (*buffer, GST_RTP_BUFFER_FLAG_RETRANSMISSION)) {
+        guint8 *payload = gst_rtp_buffer_get_payload (&rtp);
+        if (payload) {
+          pinfo->rtx_osn = GST_READ_UINT16_BE (payload);
+        }
+      }
     }
 
     if (pinfo->ntp64_ext_id != 0 && pinfo->send && !pinfo->have_ntp64_ext) {
@@ -2670,6 +2784,8 @@ update_packet_info (RTPSession * sess, RTPPacketInfo * pinfo,
   pinfo->marker = FALSE;
   pinfo->ntp64_ext_id = send ? sess->send_ntp64_ext_id : 0;
   pinfo->have_ntp64_ext = FALSE;
+  pinfo->rtx_osn = -1;
+  pinfo->rtx_ssrc = 0;
 
   if (is_list) {
     GstBufferList *list = GST_BUFFER_LIST_CAST (data);
@@ -2682,6 +2798,11 @@ update_packet_info (RTPSession * sess, RTPPacketInfo * pinfo,
     res = update_packet (&buffer, 0, pinfo);
     pinfo->arrival_time = GST_BUFFER_DTS (buffer);
   }
+
+  if (pinfo->rtx_osn != -1)
+    pinfo->rtx_ssrc =
+        GPOINTER_TO_UINT (g_hash_table_lookup (sess->rtx_ssrc_to_ssrc,
+            GUINT_TO_POINTER (pinfo->ssrc)));
 
   return res;
 }
@@ -3585,25 +3706,22 @@ rtp_session_process_sr_req (RTPSession * sess, guint32 sender_ssrc,
 
 static void
 rtp_session_process_twcc (RTPSession * sess, guint32 sender_ssrc,
-    guint32 media_ssrc, guint8 * fci_data, guint fci_length)
+    guint32 media_ssrc, guint8 * fci_data, guint fci_length,
+    GstClockTime current_time)
 {
-  GArray *twcc_packets;
   GstStructure *twcc_packets_s;
   GstStructure *twcc_stats_s;
 
-  twcc_packets = rtp_twcc_manager_parse_fci (sess->twcc,
-      fci_data, fci_length);
-  if (twcc_packets == NULL)
+  twcc_packets_s = rtp_twcc_manager_parse_fci (sess->twcc,
+      fci_data, fci_length, current_time);
+  if (twcc_packets_s == NULL)
     return;
 
-  twcc_packets_s = rtp_twcc_stats_get_packets_structure (twcc_packets);
-  twcc_stats_s =
-      rtp_twcc_stats_process_packets (sess->twcc_stats, twcc_packets);
+  twcc_stats_s = rtp_twcc_manager_get_windowed_stats (sess->twcc,
+      300 * GST_MSECOND, 200 * GST_MSECOND);
 
   GST_DEBUG_OBJECT (sess, "Parsed TWCC: %" GST_PTR_FORMAT, twcc_packets_s);
   GST_INFO_OBJECT (sess, "Current TWCC stats %" GST_PTR_FORMAT, twcc_stats_s);
-
-  g_array_unref (twcc_packets);
 
   RTP_SESSION_UNLOCK (sess);
   if (sess->callbacks.notify_twcc)
@@ -3752,7 +3870,7 @@ rtp_session_process_feedback (RTPSession * sess, GstRTCPPacket * packet,
             break;
           case GST_RTCP_RTPFB_TYPE_TWCC:
             rtp_session_process_twcc (sess, sender_ssrc, media_ssrc,
-                fci_data, fci_length);
+                fci_data, fci_length, current_time);
             break;
           case GST_RTCP_RTPFB_TYPE_CCFB:
             rtp_session_process_ccfb (sess, sender_ssrc, media_ssrc,
