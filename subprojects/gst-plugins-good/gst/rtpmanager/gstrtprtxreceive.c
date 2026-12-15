@@ -555,19 +555,16 @@ gst_rtp_rtx_receive_src_event (GstPad * pad, GstObject * parent,
   return res;
 }
 
-static GstMemory *
-rewrite_header_extensions (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp)
+/* Writes the header extension of @rtp, including its 4 byte header, to @dest,
+ * which has room for @size bytes, with the repaired-stream-id rewritten into
+ * an rtp-stream-id. Returns the number of bytes written. */
+static gsize
+rewrite_header_extensions (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp,
+    guint8 * dest, gsize size)
 {
-  gsize out_size = rtp->size[1] + 32;
   guint16 bit_pattern;
   guint8 *pdata;
   guint wordlen;
-  GstMemory *mem;
-  GstMapInfo map;
-
-  mem = gst_allocator_alloc (NULL, out_size, NULL);
-
-  gst_memory_map (mem, &map, GST_MAP_READWRITE);
 
   if (gst_rtp_buffer_get_extension_data (rtp, &bit_pattern, (gpointer) & pdata,
           &wordlen)) {
@@ -590,7 +587,7 @@ rewrite_header_extensions (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp)
       goto copy_as_is;
     }
 
-    GST_WRITE_UINT16_BE (map.data, bit_pattern);
+    GST_WRITE_UINT16_BE (dest, bit_pattern);
 
     while (TRUE) {
       guint8 read_id, read_len;
@@ -653,8 +650,8 @@ rewrite_header_extensions (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp)
           written =
               gst_rtp_header_extension_write (rtx->rid_stream, rtp->buffer,
               ext_flags, rtx->dummy_writable,
-              &map.data[write_offset + hdr_unit_bytes],
-              map.size - write_offset - hdr_unit_bytes);
+              &dest[write_offset + hdr_unit_bytes],
+              size - write_offset - hdr_unit_bytes);
           GST_TRACE_OBJECT (rtx->rid_repaired, "wrote %" G_GSIZE_FORMAT,
               written);
           if (written <= 0) {
@@ -662,11 +659,11 @@ rewrite_header_extensions (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp)
             goto copy_as_is;
           } else {
             if (ext_flags & GST_RTP_HEADER_EXTENSION_ONE_BYTE) {
-              map.data[write_offset] =
+              dest[write_offset] =
                   ((write_id & 0x0F) << 4) | ((written - 1) & 0x0F);
             } else if (ext_flags & GST_RTP_HEADER_EXTENSION_TWO_BYTE) {
-              map.data[write_offset] = write_id & 0xFF;
-              map.data[write_offset + 1] = written & 0xFF;
+              dest[write_offset] = write_id & 0xFF;
+              dest[write_offset + 1] = written & 0xFF;
             } else {
               g_assert_not_reached ();
               goto copy_as_is;
@@ -680,7 +677,7 @@ rewrite_header_extensions (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp)
          * of the rtx ssrc from the original ssrc.  This may add extra data to
          * the header extension space that needs to be accounted for.
          */
-        memcpy (&map.data[write_offset],
+        memcpy (&dest[write_offset],
             &pdata[read_offset - hdr_unit_bytes], read_len + hdr_unit_bytes);
         write_offset += read_len + hdr_unit_bytes;
       }
@@ -692,29 +689,26 @@ rewrite_header_extensions (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp)
     wordlen = write_offset / 4 + ((write_offset % 4) ? 1 : 0);
 
     /* wordlen in the ext data doesn't include the 4-byte header */
-    GST_WRITE_UINT16_BE (map.data + 2, wordlen - 1);
+    GST_WRITE_UINT16_BE (dest + 2, wordlen - 1);
 
     if (wordlen * 4 > write_offset)
-      memset (&map.data[write_offset], 0, wordlen * 4 - write_offset);
+      memset (&dest[write_offset], 0, wordlen * 4 - write_offset);
 
-    GST_MEMDUMP_OBJECT (rtx, "generated ext data", map.data, wordlen * 4);
+    GST_MEMDUMP_OBJECT (rtx, "generated ext data", dest, wordlen * 4);
   } else {
   copy_as_is:
     wordlen = rtp->size[1] / 4;
-    memcpy (map.data, rtp->data[1], rtp->size[1]);
+    memcpy (dest, rtp->data[1], rtp->size[1]);
     GST_LOG_OBJECT (rtx, "copying data as-is");
   }
 
-  gst_memory_unmap (mem, &map);
-  gst_memory_resize (mem, 0, wordlen * 4);
-
-  return mem;
+  return wordlen * 4;
 }
 
-/* Copy fixed header and extension. Replace current ssrc by ssrc1,
- * remove OSN and replace current seq num by OSN.
- * Copy memory to avoid to manually copy each rtp buffer field.
- */
+/* Restores the original packet from the RTX packet @rtp: a new memory with
+ * the header and extension of @rtp, rewritten for the original stream,
+ * followed by the payload of @rtp, without the OSN, and its padding, if any.
+ * The payload and padding are shared with @rtp, not copied. */
 static GstBuffer *
 _gst_rtp_buffer_new_from_rtx (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp,
     guint32 ssrc1, guint16 orign_seqnum, guint8 origin_payload_type)
@@ -723,52 +717,51 @@ _gst_rtp_buffer_new_from_rtx (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp,
   GstRTPBuffer new_rtp = GST_RTP_BUFFER_INIT;
   GstBuffer *new_buffer = gst_buffer_new ();
   GstMapInfo map;
-  guint payload_len = 0;
+  gsize hdrlen, extlen, ext_room;
+  guint payload_offset, payload_len, pad_len;
 
-  /* copy fixed header */
-  mem = gst_memory_copy (rtp->map[0].memory,
-      (guint8 *) rtp->data[0] - rtp->map[0].data, rtp->size[0]);
-  gst_buffer_append_memory (new_buffer, mem);
-
-  /* copy extension if any */
-  if (rtp->size[1]) {
-    if (rtx->rid_stream) {
-      mem = rewrite_header_extensions (rtx, rtp);
-    } else {
-      mem = gst_memory_copy (rtp->map[1].memory,
-          (guint8 *) rtp->data[1] - rtp->map[1].data, rtp->size[1]);
-    }
-    gst_buffer_append_memory (new_buffer, mem);
-  }
-
-  /* copy payload and remove OSN */
-  g_assert_cmpint (rtp->size[2], >, 1);
-  payload_len = rtp->size[2] - 2;
-  mem = gst_allocator_alloc (NULL, payload_len, NULL);
+  /* copy fixed header and extension, if any, in one memory that has room for
+   * the extension to grow when rewritten */
+  hdrlen = rtp->size[0];
+  extlen = rtp->size[1];
+  ext_room = (extlen && rtx->rid_stream) ? extlen + 32 : extlen;
+  mem = gst_allocator_alloc (NULL, hdrlen + ext_room, NULL);
 
   gst_memory_map (mem, &map, GST_MAP_WRITE);
-  memcpy (map.data, (guint8 *) rtp->data[2] + 2, payload_len);
+  memcpy (map.data, rtp->data[0], hdrlen);
+  if (extlen) {
+    if (rtx->rid_stream)
+      extlen = rewrite_header_extensions (rtx, rtp, map.data + hdrlen,
+          ext_room);
+    else
+      memcpy (map.data + hdrlen, rtp->data[1], extlen);
+  }
   gst_memory_unmap (mem, &map);
+  gst_memory_resize (mem, 0, hdrlen + extlen);
   gst_buffer_append_memory (new_buffer, mem);
 
-  /* the sender always constructs rtx packets without padding,
-   * But the receiver can still receive rtx packets with padding.
-   * So just copy it.
-   */
-  if (rtp->size[3]) {
-    guint pad_len = rtp->size[3];
+  /* share the payload, without the OSN. gst_buffer_copy_into() only copies
+   * memory that can't be shared */
+  payload_offset = gst_rtp_buffer_get_header_len (rtp);
+  payload_len = gst_rtp_buffer_get_payload_len (rtp);
+  g_assert_cmpint (payload_len, >, 1);
+  payload_offset += 2;
+  payload_len -= 2;
+  if (payload_len && !gst_buffer_copy_into (new_buffer, rtp->buffer,
+          GST_BUFFER_COPY_MEMORY, payload_offset, payload_len))
+    goto share_failed;
 
-    mem = gst_allocator_alloc (NULL, pad_len, NULL);
+  /* keep the padding, which the sender may add to RTX packets, in its own
+   * memory: mapping it writable then doesn't copy the payload */
+  pad_len = rtp->size[3];
+  if (pad_len && !gst_buffer_copy_into (new_buffer, rtp->buffer,
+          GST_BUFFER_COPY_MEMORY, payload_offset + payload_len, pad_len))
+    goto share_failed;
 
-    gst_memory_map (mem, &map, GST_MAP_WRITE);
-    map.data[pad_len - 1] = pad_len;
-    gst_memory_unmap (mem, &map);
-
-    gst_buffer_append_memory (new_buffer, mem);
-  }
-
-  /* set ssrc and seq num */
-  gst_rtp_buffer_map (new_buffer, GST_MAP_WRITE, &new_rtp);
+  /* set ssrc, seq num and payload type. Skip the padding check, which would
+   * map the shared padding writable */
+  gst_rtp_buffer_map (new_buffer,
+      GST_MAP_WRITE | GST_RTP_BUFFER_MAP_FLAG_SKIP_PADDING, &new_rtp);
   gst_rtp_buffer_set_ssrc (&new_rtp, ssrc1);
   gst_rtp_buffer_set_seq (&new_rtp, orign_seqnum);
   gst_rtp_buffer_set_payload_type (&new_rtp, origin_payload_type);
@@ -779,6 +772,14 @@ _gst_rtp_buffer_new_from_rtx (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp,
   GST_BUFFER_FLAG_SET (new_buffer, GST_RTP_BUFFER_FLAG_RETRANSMISSION);
 
   return new_buffer;
+
+share_failed:
+  {
+    GST_WARNING_OBJECT (rtx, "Could not add the payload of packet #%u",
+        orign_seqnum);
+    gst_buffer_unref (new_buffer);
+    return NULL;
+  }
 }
 
 /* Process a single buffer through RTX receive logic.
@@ -800,7 +801,6 @@ gst_rtp_rtx_receive_process_buffer (GstRtpRtxReceive * rtx,
   guint16 seqnum = 0;
   guint16 orign_seqnum = 0;
   guint8 payload_type = 0;
-  gpointer payload = NULL;
   guint8 origin_payload_type = 0;
   gboolean is_rtx;
   gboolean drop = FALSE;
@@ -836,9 +836,7 @@ gst_rtp_rtx_receive_process_buffer (GstRtpRtxReceive * rtx,
       GUINT_TO_POINTER (payload_type), NULL, NULL);
 
   if (is_rtx) {
-    payload = gst_rtp_buffer_get_payload (&rtp);
-
-    if (!payload || gst_rtp_buffer_get_payload_len (&rtp) < 2) {
+    if (gst_rtp_buffer_get_payload_len (&rtp) < 2) {
       GST_OBJECT_UNLOCK (rtx);
       gst_rtp_buffer_unmap (&rtp);
       GST_INFO_OBJECT (rtx, "Received invalid RTP payload, dropping");
@@ -875,8 +873,12 @@ gst_rtp_rtx_receive_process_buffer (GstRtpRtxReceive * rtx,
        we need at least two bytes
      */
     if (gst_rtp_buffer_get_payload_len (&rtp) > 1) {
-      /* read OSN in the rtx payload */
-      orign_seqnum = GST_READ_UINT16_BE (gst_rtp_buffer_get_payload (&rtp));
+      guint8 osn[2];
+
+      /* read OSN in the rtx payload, without mapping the payload, which
+       * would merge it into one memory if it is in more than one */
+      gst_buffer_extract (buffer, gst_rtp_buffer_get_header_len (&rtp), osn, 2);
+      orign_seqnum = GST_READ_UINT16_BE (osn);
       origin_payload_type =
           GPOINTER_TO_UINT (g_hash_table_lookup (rtx->rtx_pt_map,
               GUINT_TO_POINTER (payload_type)));
