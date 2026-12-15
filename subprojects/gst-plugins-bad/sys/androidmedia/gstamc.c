@@ -33,6 +33,7 @@
 #include "gstaassetsrc.h"
 #include "gstahcsrc.h"
 #include "gstahssrc.h"
+#include "gstamdeviceprovider.h"
 #include "gstjniutils.h"
 #endif
 
@@ -2232,6 +2233,14 @@ plugin_init (GstPlugin * plugin)
     init_ok = TRUE;
   } else {
     GST_ERROR ("Failed to register android camera device provider");
+  }
+#endif
+
+#ifdef HAVE_JNI_H
+  if (GST_DEVICE_PROVIDER_REGISTER (amdeviceprovider, plugin)) {
+    init_ok = TRUE;
+  } else {
+    GST_ERROR ("Failed to register android AudioManager device provider");
   }
 #endif
 
