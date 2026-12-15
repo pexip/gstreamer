@@ -97,6 +97,7 @@ good_tests = [
 if not get_option('rtp').disabled() and not get_option('rtpmanager').disabled()
   good_tests += [
     [ 'elements/rtphdrext-colorspace' ],
+    [ 'elements/rtphdrext-roi' ],
     [ 'elements/rtph261', ],
     [ 'elements/rtph263' ],
     [ 'elements/rtph264' ],
