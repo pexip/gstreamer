@@ -1183,17 +1183,15 @@ rtp_twcc_manager_parse_fci (RTPTWCCManager * twcc,
     GstClockTimeDiff delta_ts;
 
     if (pkt->status == RTP_TWCC_PACKET_STATUS_SMALL_DELTA) {
+      if (fci_parsed >= fci_length)
+        goto malformed;
       delta = fci_data[fci_parsed];
       fci_parsed += 1;
     } else if (pkt->status == RTP_TWCC_PACKET_STATUS_LARGE_NEGATIVE_DELTA) {
+      if (fci_length < fci_parsed + 2)
+        goto malformed;
       delta = GST_READ_UINT16_BE (&fci_data[fci_parsed]);
       fci_parsed += 2;
-    }
-
-    if (fci_parsed > fci_length) {
-      GST_WARNING ("Malformed TWCC RTCP feedback packet");
-      g_array_set_size (twcc_packets, 0);
-      break;
     }
 
     if (pkt->status != RTP_TWCC_PACKET_STATUS_NOT_RECV) {
@@ -1231,4 +1229,9 @@ rtp_twcc_manager_parse_fci (RTPTWCCManager * twcc,
   _prune_sent_packets (twcc, twcc_packets);
 
   return twcc_packets;
+
+malformed:
+  GST_WARNING ("Malformed TWCC RTCP feedback packet");
+  g_array_unref (twcc_packets);
+  return NULL;
 }

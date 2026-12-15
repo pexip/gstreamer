@@ -4284,13 +4284,15 @@ generate_twcc_feedback_rtcp (guint8 * fci_data, guint16 fci_length)
   GstRTCPBuffer rtcp = GST_RTCP_BUFFER_INIT;
   GstBuffer *buffer = gst_rtcp_buffer_new (1000);
   guint8 *fci;
+  guint16 fci_words = (fci_length + 3) / 4;
 
   fail_unless (gst_rtcp_buffer_map (buffer, GST_MAP_READWRITE, &rtcp));
   fail_unless (gst_rtcp_buffer_add_packet (&rtcp, GST_RTCP_TYPE_RTPFB,
           &packet));
   gst_rtcp_packet_fb_set_type (&packet, GST_RTCP_RTPFB_TYPE_TWCC);
-  gst_rtcp_packet_fb_set_fci_length (&packet, fci_length);
+  gst_rtcp_packet_fb_set_fci_length (&packet, fci_words);
   fci = gst_rtcp_packet_fb_get_fci (&packet);
+  memset (fci, 0, fci_words * sizeof (guint32));
   memcpy (fci, fci_data, fci_length);
   gst_rtcp_packet_fb_set_sender_ssrc (&packet, TEST_BUF_SSRC);
   gst_rtcp_packet_fb_set_media_ssrc (&packet, 0);
@@ -4329,6 +4331,39 @@ GST_START_TEST (test_twcc_bad_rtcp)
           (event), "packets"));
 
   /* this ends up with 0 packets, due to completely invalid data */
+  fail_unless_equals_int (packets_array->n_values, 0);
+
+  gst_event_unref (event);
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_twcc_truncated_delta)
+{
+  SessionHarness *h = session_harness_new ();
+  GstBuffer *buf;
+  GstEvent *event;
+  GValueArray *packets_array;
+  guint i;
+  guint8 fci[] = {
+    0x00, 0x00,                 /* base sequence number */
+    0x00, 0x03,                 /* packet status count */
+    0x00, 0x00, 0x00,           /* reference time */
+    0x00,                       /* feedback packet count */
+    0x94, 0x00,                 /* three small-delta statuses */
+  };
+
+  buf = generate_twcc_feedback_rtcp (fci, sizeof (fci));
+  session_harness_recv_rtcp (h, buf);
+
+  for (i = 0; i < 2; i++)
+    gst_event_unref (gst_harness_pull_upstream_event (h->send_rtp_h));
+
+  event = gst_harness_pull_upstream_event (h->send_rtp_h);
+  packets_array =
+      g_value_get_boxed (gst_structure_get_value (gst_event_get_structure
+          (event), "packets"));
   fail_unless_equals_int (packets_array->n_values, 0);
 
   gst_event_unref (event);
@@ -6206,6 +6241,7 @@ rtpsession_suite (void)
   tcase_add_test (tc_chain, test_twcc_multiple_markers);
   tcase_add_test (tc_chain, test_twcc_no_marker_and_gaps);
   tcase_add_test (tc_chain, test_twcc_bad_rtcp);
+  tcase_add_test (tc_chain, test_twcc_truncated_delta);
   tcase_add_test (tc_chain, test_twcc_delta_ts_rounding);
   tcase_add_test (tc_chain, test_twcc_double_gap);
   tcase_add_test (tc_chain, test_twcc_recv_packets_reordered);
