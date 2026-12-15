@@ -47,7 +47,7 @@ TWCCStatsManager *rtp_twcc_stats_manager_new (GObject * parent);
 void rtp_twcc_stats_manager_free (TWCCStatsManager * stats_manager);
 
 void rtp_twcc_stats_sent_pkt (TWCCStatsManager * stats_manager,
-    RTPPacketInfo * pinfo, GstRTPBuffer * rtp, guint16 twcc_seqnum);
+    RTPPacketInfo * pinfo, GstRTPBuffer * rtp, guint16 twcc_seqnum, guint size);
 
 void rtp_twcc_stats_set_sock_ts (TWCCStatsManager * stats_manager,
     guint16 seqnum, GstClockTime sock_ts);

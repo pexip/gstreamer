@@ -2559,6 +2559,8 @@ gst_rtp_session_chain_send_rtp_common (GstRtpSession * rtpsession,
   GstFlowReturn ret;
   GstClockTime timestamp, running_time;
   GstClockTime current_time;
+  GstClockTime latency = GST_CLOCK_TIME_NONE;
+  GstClockTimeDiff ntp_offset = GST_CLOCK_STIME_NONE;
   guint64 ntpnstime;
   GstClock *clock;
 
@@ -2570,8 +2572,9 @@ gst_rtp_session_chain_send_rtp_common (GstRtpSession * rtpsession,
   if (is_list) {
     GstBuffer *buffer = NULL;
 
-    /* All buffers in a list have the same timestamp.
-     * So, just take it from the first buffer. */
+    /* Take the running time of the first buffer. A list mixing SSRCs may
+     * carry other timestamps; rtp_session_send_rtp() converts the PTS of
+     * each other buffer with the same segment, latency and NTP offset. */
     buffer = gst_buffer_list_get (GST_BUFFER_LIST_CAST (data), 0);
     if (buffer)
       timestamp = GST_BUFFER_PTS (buffer);
@@ -2581,14 +2584,19 @@ gst_rtp_session_chain_send_rtp_common (GstRtpSession * rtpsession,
     timestamp = GST_BUFFER_PTS (GST_BUFFER_CAST (data));
   }
 
+  /* The latency does not depend on the first buffer: the other buffers of
+   * a mixed list need it too when the first one has no PTS. */
+  if (priv->rtcp_sync_send_time)
+    latency = priv->send_latency;
+
   if (GST_CLOCK_TIME_IS_VALID (timestamp)) {
     /* convert to running time using the segment start value. */
     running_time =
         gst_segment_to_running_time (&rtpsession->send_rtp_seg, GST_FORMAT_TIME,
         timestamp);
     if (priv->rtcp_sync_send_time) {
-      if (priv->send_latency != GST_CLOCK_TIME_NONE) {
-        running_time += priv->send_latency;
+      if (latency != GST_CLOCK_TIME_NONE) {
+        running_time += latency;
       } else {
         if (!priv->warned_latency_once) {
           priv->warned_latency_once = TRUE;
@@ -2609,64 +2617,47 @@ gst_rtp_session_chain_send_rtp_common (GstRtpSession * rtpsession,
   current_time = gst_clock_get_time (priv->sysclock);
 
   /* Calculate the NTP time of this packet based on the session configuration
-   * and the running time from above */
+   * and the running time from above. The NTP time is the running time plus
+   * an offset that is the same for every packet of this push, so compute
+   * the offset even without a running time: a mixed list applies it to the
+   * PTS of its other buffers. */
   GST_OBJECT_LOCK (rtpsession);
-  if (running_time != -1 && (clock = GST_ELEMENT_CLOCK (rtpsession))) {
+  if ((clock = GST_ELEMENT_CLOCK (rtpsession))) {
     GstClockTime base_time;
     base_time = GST_ELEMENT_CAST (rtpsession)->base_time;
     gst_object_ref (clock);
     GST_OBJECT_UNLOCK (rtpsession);
 
     if (rtpsession->priv->use_pipeline_clock) {
-      ntpnstime = running_time;
       /* add constant to convert from 1970 based time to 1900 based time */
-      ntpnstime += (GST_RTP_NTP_UNIX_OFFSET * GST_SECOND);
+      ntp_offset = GST_RTP_NTP_UNIX_OFFSET * GST_SECOND;
     } else {
       switch (rtpsession->priv->ntp_time_source) {
         case GST_RTP_NTP_TIME_SOURCE_NTP:
         case GST_RTP_NTP_TIME_SOURCE_UNIX:{
           GstClockTime wallclock_now, pipeline_now;
 
-          /* pipeline clock time for this packet */
-          ntpnstime = running_time + base_time;
-
           /* get current wallclock and pipeline clock time */
           wallclock_now = g_get_real_time () * GST_USECOND;
           pipeline_now = gst_clock_get_time (clock);
 
-          /* adjust pipeline clock time by the current diff.
-           * Note that this will include some jitter for each packet */
-          if (wallclock_now > pipeline_now) {
-            GstClockTime diff = wallclock_now - pipeline_now;
-
-            ntpnstime += diff;
-          } else {
-            GstClockTime diff = pipeline_now - wallclock_now;
-
-            if (diff > ntpnstime) {
-              /* This can't really happen unless the clock configuration is
-               * broken */
-              ntpnstime = GST_CLOCK_TIME_NONE;
-            } else {
-              ntpnstime -= diff;
-            }
-          }
+          /* pipeline clock time for this packet, adjusted by the current
+           * diff. Note that this will include some jitter for each packet */
+          ntp_offset = (GstClockTimeDiff) base_time +
+              GST_CLOCK_DIFF (pipeline_now, wallclock_now);
 
           /* add constant to convert from 1970 based time to 1900 based time */
-          if (ntpnstime != GST_CLOCK_TIME_NONE
-              && rtpsession->priv->ntp_time_source ==
-              GST_RTP_NTP_TIME_SOURCE_NTP)
-            ntpnstime += (GST_RTP_NTP_UNIX_OFFSET * GST_SECOND);
+          if (rtpsession->priv->ntp_time_source == GST_RTP_NTP_TIME_SOURCE_NTP)
+            ntp_offset += GST_RTP_NTP_UNIX_OFFSET * GST_SECOND;
           break;
         }
         case GST_RTP_NTP_TIME_SOURCE_RUNNING_TIME:
-          ntpnstime = running_time;
+          ntp_offset = 0;
           break;
         case GST_RTP_NTP_TIME_SOURCE_CLOCK_TIME:
-          ntpnstime = running_time + base_time;
+          ntp_offset = base_time;
           break;
         default:
-          ntpnstime = -1;
           g_assert_not_reached ();
           break;
       }
@@ -2674,16 +2665,21 @@ gst_rtp_session_chain_send_rtp_common (GstRtpSession * rtpsession,
 
     gst_object_unref (clock);
   } else {
-    if (!GST_ELEMENT_CLOCK (rtpsession)) {
-      GST_WARNING_OBJECT (rtpsession,
-          "Don't have a clock yet and can't determine NTP time for this packet");
-    }
+    GST_WARNING_OBJECT (rtpsession,
+        "Don't have a clock yet and can't determine NTP time for this packet");
     GST_OBJECT_UNLOCK (rtpsession);
-    ntpnstime = GST_CLOCK_TIME_NONE;
   }
 
+  /* A negative result can't really happen unless the clock configuration
+   * is broken */
+  if (running_time != -1 && ntp_offset != GST_CLOCK_STIME_NONE
+      && (ntp_offset >= 0 || running_time >= (GstClockTime) - ntp_offset))
+    ntpnstime = running_time + ntp_offset;
+  else
+    ntpnstime = GST_CLOCK_TIME_NONE;
+
   ret = rtp_session_send_rtp (priv->session, data, is_list, current_time,
-      running_time, ntpnstime);
+      running_time, ntpnstime, &rtpsession->send_rtp_seg, latency, ntp_offset);
   if (ret != GST_FLOW_OK)
     goto push_error;
 

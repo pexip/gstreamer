@@ -256,7 +256,7 @@ _register_seqnum (TWCCStatsManager * statsman,
 
 static void
 _sent_packet_init (SentPacket * packet, guint16 seqnum, RTPPacketInfo * pinfo,
-    GstRTPBuffer * rtp, gint redundant_idx, gint redundant_num,
+    GstRTPBuffer * rtp, guint size, gint redundant_idx, gint redundant_num,
     guint32 protect_ssrc, GArray * protect_seqnums_array,
     GArray * protects_timestamps, GArray * protect_twcc_seqnums_array)
 {
@@ -265,7 +265,7 @@ _sent_packet_init (SentPacket * packet, guint16 seqnum, RTPPacketInfo * pinfo,
   packet->ssrc = gst_rtp_buffer_get_ssrc (rtp);
   packet->timestamp = gst_rtp_buffer_get_timestamp (rtp);
   packet->local_ts = pinfo->current_time;
-  packet->size = pinfo->bytes + 12;     /* the reported wireshark size */
+  packet->size = size + 12;     /* the reported wireshark size */
   packet->pt = gst_rtp_buffer_get_payload_type (rtp);
   packet->remote_ts = GST_CLOCK_TIME_NONE;
   packet->socket_ts = GST_CLOCK_TIME_NONE;
@@ -1470,7 +1470,7 @@ rtp_twcc_stats_manager_free (TWCCStatsManager * statsman)
 
 void
 rtp_twcc_stats_sent_pkt (TWCCStatsManager * statsman,
-    RTPPacketInfo * pinfo, GstRTPBuffer * rtp, guint16 twcc_seqnum)
+    RTPPacketInfo * pinfo, GstRTPBuffer * rtp, guint16 twcc_seqnum, guint size)
 {
   GstBuffer *buf = rtp->buffer;
   SentPacket packet;
@@ -1483,7 +1483,8 @@ rtp_twcc_stats_sent_pkt (TWCCStatsManager * statsman,
   /* In oreder to be able to map rtp seqnum to twcc seqnum in future, we
      store it in certain hash tables (e.g. it might be needed to process
      received feedback on a FEC packet) */
-  _register_seqnum (statsman, pinfo->ssrc, pinfo->seqnum, twcc_seqnum);
+  _register_seqnum (statsman, gst_rtp_buffer_get_ssrc (rtp),
+      gst_rtp_buffer_get_seq (rtp), twcc_seqnum);
 
   /* If this packet is RTX/FEC packet, keep track of its meta */
   GstRTPRepairMeta *repair_meta = NULL;
@@ -1535,7 +1536,7 @@ rtp_twcc_stats_sent_pkt (TWCCStatsManager * statsman,
     }
   }
 
-  _sent_packet_init (&packet, twcc_seqnum, pinfo, rtp,
+  _sent_packet_init (&packet, twcc_seqnum, pinfo, rtp, size,
       redundant_pkt_idx, redundant_pkt_num,
       protect_ssrc, protect_seqnums_array, protects_timestamps_array,
       protect_twcc_seqnums_array);
@@ -1564,8 +1565,9 @@ rtp_twcc_stats_sent_pkt (TWCCStatsManager * statsman,
       "redundant_idx: %d, redundant_num: %d, protected_seqnums(rtp): %u, "
       "protected_seqnums(twcc): %u, "
       "size: %u, ts: %" GST_TIME_FORMAT ", pts: %" GST_TIME_FORMAT,
-      packet.seqnum, pinfo->seqnum,
-      packet.timestamp, packet.pt, pinfo->marker, packet.redundant_idx,
+      packet.seqnum, packet.orig_seqnum,
+      packet.timestamp, packet.pt, gst_rtp_buffer_get_marker (rtp),
+      packet.redundant_idx,
       packet.redundant_num,
       packet.protects_seqnums ? packet.protects_seqnums->len : 0,
       packet.protects_twcc_seqnums ? packet.protects_twcc_seqnums->len : 0,

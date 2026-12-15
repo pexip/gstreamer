@@ -1704,33 +1704,33 @@ rtp_source_mark_bye (RTPSource * src, const gchar * reason)
 }
 
 /**
- * rtp_source_send_rtp:
+ * rtp_source_update_send_stats:
  * @src: an #RTPSource
- * @pinfo: an #RTPPacketInfo
+ * @pinfo: an #RTPPacketInfo describing packets of @src only
  *
- * Send data (an RTP buffer or buffer list from @pinfo) originating from @src.
- * This will make @src a sender. This function takes ownership of the data and
- * modifies the SSRC in the RTP packet to that of @src when needed.
+ * Account the packets described by @pinfo as sent by @src, without pushing
+ * them. This will make @src a sender. The data in @pinfo is not used, so a
+ * caller can account the per-SSRC parts of a mixed buffer list one at a time
+ * and push the list once.
  *
- * Returns: a #GstFlowReturn.
+ * Returns: %FALSE if the packets are not to be sent.
  */
-GstFlowReturn
-rtp_source_send_rtp (RTPSource * src, RTPPacketInfo * pinfo)
+gboolean
+rtp_source_update_send_stats (RTPSource * src, RTPPacketInfo * pinfo)
 {
-  GstFlowReturn result;
   GstClockTime running_time;
   guint32 rtptime;
   guint64 ext_rtptime;
   guint64 rt_diff, rtp_diff;
 
-  g_return_val_if_fail (RTP_IS_SOURCE (src), GST_FLOW_ERROR);
+  g_return_val_if_fail (RTP_IS_SOURCE (src), FALSE);
 
   /* we are a sender now */
   src->is_sender = TRUE;
 
   /* we are also a receiver of our packets */
   if (!update_receiver_stats (src, pinfo, FALSE))
-    return GST_FLOW_OK;
+    return FALSE;
 
   if (src->pt_set && src->pt != pinfo->pt) {
     GST_DEBUG ("Changing pt from %u to %u for SSRC %u", src->pt, pinfo->pt,
@@ -1780,24 +1780,67 @@ rtp_source_send_rtp (RTPSource * src, RTPPacketInfo * pinfo)
     do_bitrate_estimation (src, running_time, &src->bytes_sent);
   }
 
-  /* push packet */
+  return TRUE;
+}
+
+/**
+ * rtp_source_push_rtp:
+ * @src: an internal #RTPSource
+ * @data: an RTP buffer or buffer list
+ * @is_list: %TRUE when @data is a buffer list
+ *
+ * Push @data, already accounted with rtp_source_update_send_stats(), to the
+ * network. This function takes ownership of @data.
+ *
+ * Returns: a #GstFlowReturn.
+ */
+GstFlowReturn
+rtp_source_push_rtp (RTPSource * src, gpointer data, gboolean is_list)
+{
+  g_return_val_if_fail (RTP_IS_SOURCE (src), GST_FLOW_ERROR);
+
   if (!src->callbacks.push_rtp)
     goto no_callback;
 
   GST_LOG ("pushing RTP %s %" G_GUINT64_FORMAT,
-      pinfo->is_list ? "list" : "packet", src->stats.packets_sent);
+      is_list ? "list" : "packet", src->stats.packets_sent);
 
-  result = src->callbacks.push_rtp (src, pinfo->data, src->user_data);
-  pinfo->data = NULL;
-
-  return result;
+  return src->callbacks.push_rtp (src, data, src->user_data);
 
   /* ERRORS */
 no_callback:
   {
     GST_WARNING ("no callback installed, dropping packet");
+    gst_mini_object_unref (GST_MINI_OBJECT_CAST (data));
     return GST_FLOW_OK;
   }
+}
+
+/**
+ * rtp_source_send_rtp:
+ * @src: an #RTPSource
+ * @pinfo: an #RTPPacketInfo
+ *
+ * Send data (an RTP buffer or buffer list from @pinfo) originating from @src.
+ * This will make @src a sender. This function takes ownership of the data and
+ * modifies the SSRC in the RTP packet to that of @src when needed.
+ *
+ * Returns: a #GstFlowReturn.
+ */
+GstFlowReturn
+rtp_source_send_rtp (RTPSource * src, RTPPacketInfo * pinfo)
+{
+  GstFlowReturn result;
+
+  g_return_val_if_fail (RTP_IS_SOURCE (src), GST_FLOW_ERROR);
+
+  if (!rtp_source_update_send_stats (src, pinfo))
+    return GST_FLOW_OK;
+
+  result = rtp_source_push_rtp (src, pinfo->data, pinfo->is_list);
+  pinfo->data = NULL;
+
+  return result;
 }
 
 /**

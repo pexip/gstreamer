@@ -3859,6 +3859,230 @@ update_ntp64_header_ext (RTPPacketInfo * pinfo)
   }
 }
 
+/* Returns TRUE when @source, the source of sent packets with @ssrc, is ours.
+ * Otherwise the SSRC collides with a remote source: handle the conflict, and
+ * the caller must drop the packets.
+ * Must be called with the session lock. */
+static gboolean
+check_send_source (RTPSession * sess, RTPSource * source, guint32 ssrc,
+    GstClockTime current_time)
+{
+  GSocketAddress *from;
+
+  if (source->internal)
+    return TRUE;
+
+  if (source->rtp_from)
+    from = source->rtp_from;
+  else
+    from = source->rtcp_from;
+  if (from) {
+    if (rtp_session_find_conflicting_address (sess, from, current_time)) {
+      /* Its a known conflict, its probably a loop, not a collision
+       * lets just drop the incoming packet
+       */
+      GST_LOG ("Our packets are being looped back to us, ignoring collision");
+    } else {
+      GST_DEBUG ("Collision for SSRC %x, change our sender ssrc", ssrc);
+
+      rtp_session_have_conflict (sess, source, from, current_time);
+    }
+  } else {
+    GST_LOG ("Ignoring collision on sent SSRC %x because remote source"
+        " doesn't have an address", ssrc);
+  }
+  return FALSE;
+}
+
+/* The buffers of @list are already validated as RTP. */
+static guint32
+list_buffer_ssrc (GstBufferList * list, guint idx)
+{
+  guint8 data[4] = { 0, };
+
+  gst_buffer_extract (gst_buffer_list_get (list, idx), 8, data, 4);
+  return GST_READ_UINT32_BE (data);
+}
+
+static gboolean
+list_has_mixed_ssrc (GstBufferList * list)
+{
+  guint len = gst_buffer_list_length (list);
+  guint32 first;
+  guint i;
+
+  if (len < 2)
+    return FALSE;
+
+  first = list_buffer_ssrc (list, 0);
+  for (i = 1; i < len; i++) {
+    if (list_buffer_ssrc (list, i) != first)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+/* The running time of the buffer at @idx of a list, computed the way
+ * gstrtpsession computes it for a single buffer: the PTS converted through
+ * the send @segment, plus @latency. GST_CLOCK_TIME_NONE when the buffer has
+ * no PTS or the PTS is outside the segment. */
+static GstClockTime
+list_buffer_running_time (GstBufferList * list, guint idx,
+    const GstSegment * segment, GstClockTime latency)
+{
+  GstClockTime pts = GST_BUFFER_PTS (gst_buffer_list_get (list, idx));
+  GstClockTime running_time;
+
+  if (segment == NULL || !GST_CLOCK_TIME_IS_VALID (pts))
+    return GST_CLOCK_TIME_NONE;
+
+  running_time = gst_segment_to_running_time (segment, GST_FORMAT_TIME, pts);
+  if (GST_CLOCK_TIME_IS_VALID (running_time)
+      && GST_CLOCK_TIME_IS_VALID (latency))
+    running_time += latency;
+  return running_time;
+}
+
+/* The NTP time of a packet is its running time plus @ntp_offset, which is
+ * the same for every packet of one push. GST_CLOCK_TIME_NONE when either is
+ * unknown or the sum is negative. */
+static guint64
+list_buffer_ntpnstime (GstClockTime running_time, GstClockTimeDiff ntp_offset)
+{
+  if (!GST_CLOCK_TIME_IS_VALID (running_time)
+      || ntp_offset == GST_CLOCK_STIME_NONE)
+    return GST_CLOCK_TIME_NONE;
+  if (ntp_offset < 0 && running_time < (GstClockTime) - ntp_offset)
+    return GST_CLOCK_TIME_NONE;
+  return running_time + ntp_offset;
+}
+
+typedef struct
+{
+  guint start;
+  guint len;
+} ListRange;
+
+/* A list can mix SSRCs: a pacer merges the audio, video, FEC and RTX packets
+ * due at one moment into one list, and their PTS differ. Account each run of
+ * consecutive buffers of one SSRC to its own source, as if the run had been
+ * sent alone, so that sender reports and per-source counters stay right.
+ * Rewrite the NTP-64 header extension of each buffer with its own NTP time.
+ * Then give TWCC sequence numbers to the packets that are left, so that
+ * the runs of a colliding SSRC, which are not sent, take none, and push the
+ * list once.
+ * @segment, @latency and @ntp_offset give the running time and NTP time of
+ * each buffer, see rtp_session_send_rtp().
+ * Must be called with the session lock. Pushes pinfo->data and sets it to
+ * NULL, or leaves it for the caller to free when no run is left to send. */
+static GstFlowReturn
+send_rtp_mixed_list (RTPSession * sess, RTPPacketInfo * pinfo,
+    const GstSegment * segment, GstClockTime latency,
+    GstClockTimeDiff ntp_offset)
+{
+  GstBufferList *list = GST_BUFFER_LIST_CAST (pinfo->data);
+  guint len = gst_buffer_list_length (list);
+  GArray *dropped = NULL;
+  RTPSource *pusher = NULL;
+  GstFlowReturn result = GST_FLOW_OK;
+  gboolean update_ntp64 = sess->update_ntp64_header_ext
+      && pinfo->ntp64_ext_id != 0 && pinfo->have_ntp64_ext;
+  guint start, end, i;
+
+  if (update_ntp64) {
+    list = gst_buffer_list_make_writable (list);
+    pinfo->data = list;
+  }
+
+  for (start = 0; start < len; start = end) {
+    guint32 ssrc = list_buffer_ssrc (list, start);
+    RTPPacketInfo run = { 0, };
+    RTPSource *source;
+    gboolean created, sent = FALSE;
+
+    for (end = start + 1;
+        end < len && list_buffer_ssrc (list, end) == ssrc; end++);
+
+    run.send = TRUE;
+    run.rtp = TRUE;
+    run.is_list = TRUE;
+    run.current_time = pinfo->current_time;
+    run.running_time = start == 0 ? pinfo->running_time :
+        list_buffer_running_time (list, start, segment, latency);
+    run.ntpnstime = start == 0 ? pinfo->ntpnstime :
+        list_buffer_ntpnstime (run.running_time, ntp_offset);
+    run.arrival_time = GST_CLOCK_TIME_NONE;
+    run.header_len = pinfo->header_len;
+    for (i = start; i < end; i++) {
+      GstBuffer *buffer = gst_buffer_list_get (list, i);
+
+      update_packet (&buffer, i - start, &run);
+    }
+
+    if (update_ntp64) {
+      for (i = start; i < end; i++) {
+        RTPPacketInfo ntp = { 0, };
+
+        ntp.ntp64_ext_id = pinfo->ntp64_ext_id;
+        ntp.ntpnstime = list_buffer_ntpnstime (list_buffer_running_time (list,
+                i, segment, latency), ntp_offset);
+        update_ntp64_header_ext_data (&ntp,
+            gst_buffer_list_get_writable (list, i));
+      }
+    }
+
+    source = obtain_internal_source (sess, ssrc, &created, run.current_time);
+    if (created)
+      on_new_sender_ssrc (sess, source);
+
+    if (check_send_source (sess, source, ssrc, run.current_time)) {
+      gboolean prevsender = RTP_SOURCE_IS_SENDER (source);
+      guint64 oldrate = source->bitrate;
+
+      sent = rtp_source_update_send_stats (source, &run);
+      source_update_sender (sess, source, prevsender);
+      if (oldrate != source->bitrate)
+        sess->recalc_bandwidth = TRUE;
+    } else {
+      GST_WARNING ("non-internal source with same ssrc %08x, drop its packets",
+          ssrc);
+    }
+
+    if (sent && pusher == NULL)
+      pusher = g_object_ref (source);
+    if (!sent) {
+      ListRange range = { start, end - start };
+
+      if (dropped == NULL)
+        dropped = g_array_new (FALSE, FALSE, sizeof (ListRange));
+      g_array_append_val (dropped, range);
+    }
+
+    g_object_unref (source);
+    clean_packet_info (&run);
+  }
+
+  if (dropped != NULL) {
+    list = gst_buffer_list_make_writable (list);
+    pinfo->data = list;
+    for (i = dropped->len; i > 0; i--) {
+      ListRange *range = &g_array_index (dropped, ListRange, i - 1);
+
+      gst_buffer_list_remove (list, range->start, range->len);
+    }
+    g_array_unref (dropped);
+  }
+
+  if (pusher != NULL) {
+    rtp_twcc_manager_send_packet (sess->twcc, pinfo);
+    result = rtp_source_push_rtp (pusher, pinfo->data, TRUE);
+    pinfo->data = NULL;
+    g_object_unref (pusher);
+  }
+
+  return result;
+}
+
 /**
  * rtp_session_send_rtp:
  * @sess: an #RTPSession
@@ -3866,19 +4090,33 @@ update_ntp64_header_ext (RTPPacketInfo * pinfo)
  * @is_list: TRUE when @data is a buffer list
  * @current_time: the current system time
  * @running_time: the running time of @data
+ * @ntpnstime: the NTP time of @data
+ * @segment: (nullable): the send segment, used for a list that mixes SSRCs
+ * @latency: the latency added to the running time, or GST_CLOCK_TIME_NONE
+ * @ntp_offset: the NTP time minus the running time, the same for every
+ *   buffer of @data, or GST_CLOCK_STIME_NONE when it is unknown
  *
  * Send the RTP data (a buffer or buffer list) in the session manager. This
  * function takes ownership of @data.
+ *
+ * @running_time and @ntpnstime belong to the first buffer of a list. When
+ * the list mixes SSRCs, the running time of every other buffer is its PTS
+ * converted through @segment plus @latency, and its NTP time is that
+ * running time plus @ntp_offset. A mixed list gets TWCC sequence numbers
+ * only for the packets that are sent.
  *
  * Returns: a #GstFlowReturn.
  */
 GstFlowReturn
 rtp_session_send_rtp (RTPSession * sess, gpointer data, gboolean is_list,
-    GstClockTime current_time, GstClockTime running_time, guint64 ntpnstime)
+    GstClockTime current_time, GstClockTime running_time, guint64 ntpnstime,
+    const GstSegment * segment, GstClockTime latency,
+    GstClockTimeDiff ntp_offset)
 {
   GstFlowReturn result;
   RTPSource *source;
   gboolean prevsender;
+  gboolean mixed;
   guint64 oldrate;
   RTPPacketInfo pinfo = { 0, };
   gboolean created;
@@ -3893,9 +4131,19 @@ rtp_session_send_rtp (RTPSession * sess, gpointer data, gboolean is_list,
           current_time, running_time, ntpnstime))
     goto invalid_packet;
 
-  /* Update any 64-bit NTP header extensions with the actual NTP time here */
-  if (sess->update_ntp64_header_ext)
+  mixed = is_list && list_has_mixed_ssrc (GST_BUFFER_LIST_CAST (pinfo.data));
+
+  /* Update any 64-bit NTP header extensions with the actual NTP time here.
+   * A mixed list does it per buffer in send_rtp_mixed_list(). */
+  if (sess->update_ntp64_header_ext && !mixed)
     update_ntp64_header_ext (&pinfo);
+
+  if (mixed) {
+    result = send_rtp_mixed_list (sess, &pinfo, segment, latency, ntp_offset);
+    RTP_SESSION_UNLOCK (sess);
+    clean_packet_info (&pinfo);
+    return result;
+  }
 
   rtp_twcc_manager_send_packet (sess->twcc, &pinfo);
 
@@ -3903,33 +4151,10 @@ rtp_session_send_rtp (RTPSession * sess, gpointer data, gboolean is_list,
   if (created)
     on_new_sender_ssrc (sess, source);
 
-  if (!source->internal) {
-    GSocketAddress *from;
-
-    if (source->rtp_from)
-      from = source->rtp_from;
-    else
-      from = source->rtcp_from;
-    if (from) {
-      if (rtp_session_find_conflicting_address (sess, from, current_time)) {
-        /* Its a known conflict, its probably a loop, not a collision
-         * lets just drop the incoming packet
-         */
-        GST_LOG ("Our packets are being looped back to us, ignoring collision");
-      } else {
-        GST_DEBUG ("Collision for SSRC %x, change our sender ssrc", pinfo.ssrc);
-
-        rtp_session_have_conflict (sess, source, from, current_time);
-      }
-    } else {
-      GST_LOG ("Ignoring collision on sent SSRC %x because remote source"
-          " doesn't have an address", pinfo.ssrc);
-    }
-
-    /* the the sending source is not internal, we have to drop the packet,
-       or else we will end up receving it ourselves! */
+  /* the the sending source is not internal, we have to drop the packet,
+     or else we will end up receving it ourselves! */
+  if (!check_send_source (sess, source, pinfo.ssrc, current_time))
     goto collision;
-  }
 
   prevsender = RTP_SOURCE_IS_SENDER (source);
   oldrate = source->bitrate;

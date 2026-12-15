@@ -256,6 +256,8 @@ void            rtp_source_set_rtcp_from       (RTPSource *src, GSocketAddress *
 GstFlowReturn   rtp_source_process_rtp         (RTPSource *src, RTPPacketInfo *pinfo);
 
 GstFlowReturn   rtp_source_send_rtp            (RTPSource *src, RTPPacketInfo *pinfo);
+gboolean        rtp_source_update_send_stats   (RTPSource *src, RTPPacketInfo *pinfo);
+GstFlowReturn   rtp_source_push_rtp            (RTPSource *src, gpointer data, gboolean is_list);
 
 /* RTCP messages */
 void            rtp_source_process_sr          (RTPSource *src, GstClockTime time, guint64 ntptime,
