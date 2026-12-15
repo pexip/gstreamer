@@ -36,6 +36,10 @@
 #include "gstjniutils.h"
 #endif
 
+#ifdef HAVE_NDKCAMERA
+#include "gstahc2src.h"
+#endif
+
 #include "gstamc.h"
 #include "gstamc-constants.h"
 
@@ -2213,6 +2217,15 @@ plugin_init (GstPlugin * plugin)
 
   if (ahs_init (plugin))
     init_ok = TRUE;
+#endif
+
+#ifdef HAVE_NDKCAMERA
+  if (gst_element_register (plugin, "ahc2src", GST_RANK_NONE,
+          GST_TYPE_AHC2_SRC)) {
+    init_ok = TRUE;
+  } else {
+    GST_ERROR ("Failed to register android camera2 source");
+  }
 #endif
 
   return init_ok;

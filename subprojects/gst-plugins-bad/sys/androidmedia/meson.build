@@ -28,6 +28,7 @@ ndk_sources = [
 androidmedia_headers = [
   'gstaassetsrc.h',
   'gstahcsrc.h',
+  'gstahc2src.h',
   'gstahssrc.h',
   'gstamcaudiodec.h',
   'gstamc-codec.h',
@@ -95,6 +96,16 @@ endif
 
 androidmedia_sources += ndk_sources
 extra_deps = [cc.find_library('android')]
+
+have_ndkcamera = cc.has_header('camera/NdkCameraError.h', required : false)
+if have_ndkcamera
+  androidmedia_sources += ['gstahc2src.c']
+  extra_cargs += ['-DHAVE_NDKCAMERA']
+  foreach lib : ['camera2ndk', 'mediandk']
+    dep = cc.find_library(lib, required : true)
+    extra_deps += [dep]
+  endforeach
+endif
 
 gstandroidmedia = library('gstandroidmedia',
   androidmedia_sources,
