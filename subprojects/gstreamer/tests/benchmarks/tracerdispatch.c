@@ -235,6 +235,7 @@ main (int argc, char **argv)
     return 2;
   }
 
+  g_unsetenv ("GST_TRACERS");
   gst_init (NULL, NULL);
 
   if (g_str_equal (mode, "none")) {
