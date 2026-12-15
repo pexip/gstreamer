@@ -38,6 +38,7 @@
 
 #ifdef HAVE_NDKCAMERA
 #include "gstahc2src.h"
+#include "gstacamdeviceprovider.h"
 #endif
 
 #include "gstamc.h"
@@ -2225,6 +2226,12 @@ plugin_init (GstPlugin * plugin)
     init_ok = TRUE;
   } else {
     GST_ERROR ("Failed to register android camera2 source");
+  }
+
+  if (GST_DEVICE_PROVIDER_REGISTER (acamdeviceprovider, plugin)) {
+    init_ok = TRUE;
+  } else {
+    GST_ERROR ("Failed to register android camera device provider");
   }
 #endif
 
