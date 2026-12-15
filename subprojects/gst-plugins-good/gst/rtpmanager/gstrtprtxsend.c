@@ -694,7 +694,7 @@ rewrite_header_extensions (GstRtpRtxSend * rtx, GstRTPBuffer * rtp,
         }
         if (rtx->rid_repaired) {
           guint8 write_id = gst_rtp_header_extension_get_id (rtx->rid_repaired);
-          gsize written;
+          gssize written;
           char *rid;
 
           g_object_get (rtx->rid_stream, "rid", &rid, NULL);
@@ -706,7 +706,7 @@ rewrite_header_extensions (GstRtpRtxSend * rtx, GstRTPBuffer * rtp,
               ext_flags, rtx->dummy_writable,
               &dest[write_offset + hdr_unit_bytes],
               size - write_offset - hdr_unit_bytes);
-          GST_TRACE_OBJECT (rtx->rid_repaired, "wrote %" G_GSIZE_FORMAT,
+          GST_TRACE_OBJECT (rtx->rid_repaired, "wrote %" G_GSSIZE_FORMAT,
               written);
           if (written <= 0) {
             GST_WARNING_OBJECT (rtx, "Failed to rewrite RID for RTX");
