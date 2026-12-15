@@ -863,6 +863,7 @@ gst_vpx_enc_init (GstVPXEnc * gst_vpx_enc)
       (gst_vpx_enc), 1500 * GST_MSECOND);
 
   g_mutex_init (&gst_vpx_enc->encoder_lock);
+  g_mutex_init (&gst_vpx_enc->props_lock);
 }
 
 static void
@@ -887,10 +888,12 @@ gst_vpx_enc_finalize (GObject * object)
     gst_video_codec_state_unref (gst_vpx_enc->input_state);
 
   g_mutex_clear (&gst_vpx_enc->encoder_lock);
+  g_mutex_clear (&gst_vpx_enc->props_lock);
 
   G_OBJECT_CLASS (parent_class)->finalize (object);
 }
 
+/* Called with encoder_lock held */
 static void
 gst_vpx_enc_set_auto_bitrate (GstVPXEnc * encoder,
     GstVideoCodecState * input_state)
@@ -926,7 +929,9 @@ gst_vpx_enc_set_auto_bitrate (GstVPXEnc * encoder,
       GST_VIDEO_INFO_FPS_D (&input_state->info),
       encoder->bits_per_pixel, target_bitrate);
 
+  g_mutex_lock (&encoder->props_lock);
   encoder->cfg.rc_target_bitrate = target_bitrate / 1000;
+  g_mutex_unlock (&encoder->props_lock);
 }
 
 static void
@@ -946,7 +951,9 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
 
   switch (prop_id) {
     case PROP_RC_END_USAGE:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.rc_end_usage = g_value_get_enum (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_RC_TARGET_BITRATE:
@@ -954,99 +961,142 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
         gst_vpx_enc_set_auto_bitrate (gst_vpx_enc, gst_vpx_enc->input_state);
         gst_vpx_enc->rc_target_bitrate_auto = TRUE;
       } else {
+        g_mutex_lock (&gst_vpx_enc->props_lock);
         gst_vpx_enc->cfg.rc_target_bitrate = g_value_get_int (value) / 1000;
+        g_mutex_unlock (&gst_vpx_enc->props_lock);
         gst_vpx_enc->rc_target_bitrate_auto = FALSE;
       }
       global = TRUE;
       break;
     case PROP_RC_MIN_QUANTIZER:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.rc_min_quantizer = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_RC_MAX_QUANTIZER:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.rc_max_quantizer = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_RC_DROPFRAME_THRESH:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.rc_dropframe_thresh = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_RC_RESIZE_ALLOWED:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.rc_resize_allowed = g_value_get_boolean (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_RC_RESIZE_UP_THRESH:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.rc_resize_up_thresh = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_RC_RESIZE_DOWN_THRESH:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.rc_resize_down_thresh = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_RC_UNDERSHOOT_PCT:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.rc_undershoot_pct = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_RC_OVERSHOOT_PCT:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.rc_overshoot_pct = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_RC_BUF_SZ:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.rc_buf_sz = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_RC_BUF_INITIAL_SZ:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.rc_buf_initial_sz = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_RC_BUF_OPTIMAL_SZ:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.rc_buf_optimal_sz = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_RC_2PASS_VBR_BIAS_PCT:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.rc_2pass_vbr_bias_pct = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_RC_2PASS_VBR_MINSECTION_PCT:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.rc_2pass_vbr_minsection_pct = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_RC_2PASS_VBR_MAXSECTION_PCT:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.rc_2pass_vbr_maxsection_pct = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_KF_MODE:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.kf_mode = g_value_get_enum (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_KF_MAX_DIST:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.kf_max_dist = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_MULTIPASS_MODE:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.g_pass = g_value_get_enum (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
-    case PROP_MULTIPASS_CACHE_FILE:
-      if (gst_vpx_enc->multipass_cache_prefix)
-        g_free (gst_vpx_enc->multipass_cache_prefix);
-      gst_vpx_enc->multipass_cache_prefix = g_value_dup_string (value);
+    case PROP_MULTIPASS_CACHE_FILE:{
+      gchar *prefix = g_value_dup_string (value);
+      gchar *old_prefix;
+
+      g_mutex_lock (&gst_vpx_enc->props_lock);
+      old_prefix = gst_vpx_enc->multipass_cache_prefix;
+      gst_vpx_enc->multipass_cache_prefix = prefix;
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
+      g_free (old_prefix);
       break;
+    }
     case PROP_TS_NUMBER_LAYERS:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.ts_number_layers = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_TS_TARGET_BITRATE:{
       GValueArray *va = g_value_get_boxed (value);
+      gboolean too_many = va != NULL && va->n_values > VPX_TS_MAX_LAYERS;
 
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       memset (&gst_vpx_enc->cfg.ts_target_bitrate, 0,
           sizeof (gst_vpx_enc->cfg.ts_target_bitrate));
       if (va == NULL) {
         gst_vpx_enc->n_ts_target_bitrate = 0;
-      } else if (va->n_values > VPX_TS_MAX_LAYERS) {
-        g_warning ("%s: Only %d layers allowed at maximum",
-            GST_ELEMENT_NAME (gst_vpx_enc), VPX_TS_MAX_LAYERS);
-      } else {
+      } else if (!too_many) {
         gint i;
 
         for (i = 0; i < va->n_values; i++)
@@ -1054,20 +1104,23 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
               g_value_get_int (g_value_array_get_nth (va, i)) / 1000;
         gst_vpx_enc->n_ts_target_bitrate = va->n_values;
       }
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
+      if (too_many)
+        g_warning ("%s: Only %d layers allowed at maximum",
+            GST_ELEMENT_NAME (gst_vpx_enc), VPX_TS_MAX_LAYERS);
       global = TRUE;
       break;
     }
     case PROP_TS_RATE_DECIMATOR:{
       GValueArray *va = g_value_get_boxed (value);
+      gboolean too_many = va != NULL && va->n_values > VPX_TS_MAX_LAYERS;
 
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       memset (&gst_vpx_enc->cfg.ts_rate_decimator, 0,
           sizeof (gst_vpx_enc->cfg.ts_rate_decimator));
       if (va == NULL) {
         gst_vpx_enc->n_ts_rate_decimator = 0;
-      } else if (va->n_values > VPX_TS_MAX_LAYERS) {
-        g_warning ("%s: Only %d layers allowed at maximum",
-            GST_ELEMENT_NAME (gst_vpx_enc), VPX_TS_MAX_LAYERS);
-      } else {
+      } else if (!too_many) {
         gint i;
 
         for (i = 0; i < va->n_values; i++)
@@ -1075,83 +1128,112 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
               g_value_get_int (g_value_array_get_nth (va, i));
         gst_vpx_enc->n_ts_rate_decimator = va->n_values;
       }
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
+      if (too_many)
+        g_warning ("%s: Only %d layers allowed at maximum",
+            GST_ELEMENT_NAME (gst_vpx_enc), VPX_TS_MAX_LAYERS);
       global = TRUE;
       break;
     }
     case PROP_TS_PERIODICITY:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.ts_periodicity = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_TS_LAYER_ID:{
       GValueArray *va = g_value_get_boxed (value);
+      gboolean too_many = va != NULL && va->n_values > VPX_TS_MAX_PERIODICITY;
 
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       memset (&gst_vpx_enc->cfg.ts_layer_id, 0,
           sizeof (gst_vpx_enc->cfg.ts_layer_id));
-      if (va && va->n_values > VPX_TS_MAX_PERIODICITY) {
-        g_warning ("%s: Only %d sized layer sequences allowed at maximum",
-            GST_ELEMENT_NAME (gst_vpx_enc), VPX_TS_MAX_PERIODICITY);
-      } else if (va) {
+      if (va && !too_many) {
         gint i;
 
         for (i = 0; i < va->n_values; i++)
           gst_vpx_enc->cfg.ts_layer_id[i] =
               g_value_get_int (g_value_array_get_nth (va, i));
         gst_vpx_enc->n_ts_layer_id = va->n_values;
-      } else {
+      } else if (!va) {
         gst_vpx_enc->n_ts_layer_id = 0;
       }
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
+      if (too_many)
+        g_warning ("%s: Only %d sized layer sequences allowed at maximum",
+            GST_ELEMENT_NAME (gst_vpx_enc), VPX_TS_MAX_PERIODICITY);
       global = TRUE;
       break;
     }
     case PROP_TS_LAYER_FLAGS:{
       GValueArray *va = g_value_get_boxed (value);
-
-      g_free (gst_vpx_enc->ts_layer_flags);
-      gst_vpx_enc->n_ts_layer_flags = 0;
+      gint *flags = NULL;
+      gint *old_flags;
+      gint n_flags = 0;
 
       if (va && va->n_values > 0) {
         gint i;
 
-        gst_vpx_enc->ts_layer_flags = g_new (gint, va->n_values);
-        for (i = 0; i < va->n_values; i++)
-          gst_vpx_enc->ts_layer_flags[i] =
-              g_value_get_int (g_value_array_get_nth (va, i));
-        gst_vpx_enc->n_ts_layer_flags = va->n_values;
+        n_flags = va->n_values;
+        flags = g_new (gint, n_flags);
+        for (i = 0; i < n_flags; i++)
+          flags[i] = g_value_get_int (g_value_array_get_nth (va, i));
       }
+
+      g_mutex_lock (&gst_vpx_enc->props_lock);
+      old_flags = gst_vpx_enc->ts_layer_flags;
+      gst_vpx_enc->ts_layer_flags = flags;
+      gst_vpx_enc->n_ts_layer_flags = n_flags;
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
+      g_free (old_flags);
       break;
     }
     case PROP_TS_LAYER_SYNC_FLAGS:{
       GValueArray *va = g_value_get_boxed (value);
-
-      g_free (gst_vpx_enc->ts_layer_sync_flags);
-      gst_vpx_enc->n_ts_layer_sync_flags = 0;
+      gboolean *flags = NULL;
+      gboolean *old_flags;
+      gint n_flags = 0;
 
       if (va && va->n_values > 0) {
         gint i;
 
-        gst_vpx_enc->ts_layer_sync_flags = g_new (gboolean, va->n_values);
-        for (i = 0; i < va->n_values; i++)
-          gst_vpx_enc->ts_layer_sync_flags[i] =
-              g_value_get_boolean (g_value_array_get_nth (va, i));
-        gst_vpx_enc->n_ts_layer_sync_flags = va->n_values;
+        n_flags = va->n_values;
+        flags = g_new (gboolean, n_flags);
+        for (i = 0; i < n_flags; i++)
+          flags[i] = g_value_get_boolean (g_value_array_get_nth (va, i));
       }
+
+      g_mutex_lock (&gst_vpx_enc->props_lock);
+      old_flags = gst_vpx_enc->ts_layer_sync_flags;
+      gst_vpx_enc->ts_layer_sync_flags = flags;
+      gst_vpx_enc->n_ts_layer_sync_flags = n_flags;
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
+      g_free (old_flags);
       break;
     }
     case PROP_ERROR_RESILIENT:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.g_error_resilient = g_value_get_flags (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_LAG_IN_FRAMES:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.g_lag_in_frames = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
     case PROP_THREADS:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cfg.g_threads = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       global = TRUE;
       break;
 #ifdef HAVE_VPX_1_3
     case PROP_TILE_COLUMNS:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->tile_columns = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc_class->enable_tiles (gst_vpx_enc) && gst_vpx_enc->inited) {
         status =
             vpx_codec_control (&gst_vpx_enc->encoder, VP9E_SET_TILE_COLUMNS,
@@ -1164,7 +1246,9 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_TILE_ROWS:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->tile_rows = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc_class->enable_tiles (gst_vpx_enc) && gst_vpx_enc->inited) {
         status =
             vpx_codec_control (&gst_vpx_enc->encoder, VP9E_SET_TILE_ROWS,
@@ -1178,10 +1262,14 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
       break;
 #endif
     case PROP_DEADLINE:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->deadline = g_value_get_int64 (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       break;
     case PROP_H_SCALING_MODE:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->h_scaling_mode = g_value_get_enum (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         vpx_scaling_mode_t sm;
 
@@ -1197,7 +1285,9 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_V_SCALING_MODE:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->v_scaling_mode = g_value_get_enum (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         vpx_scaling_mode_t sm;
 
@@ -1213,7 +1303,9 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_CPU_USED:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cpu_used = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         status =
             vpx_codec_control (&gst_vpx_enc->encoder, VP8E_SET_CPUUSED,
@@ -1225,7 +1317,9 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_ENABLE_AUTO_ALT_REF:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->enable_auto_alt_ref = g_value_get_boolean (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         status =
             vpx_codec_control (&gst_vpx_enc->encoder, VP8E_SET_ENABLEAUTOALTREF,
@@ -1237,7 +1331,9 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_NOISE_SENSITIVITY:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->noise_sensitivity = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         status =
             vpx_codec_control (&gst_vpx_enc->encoder,
@@ -1249,7 +1345,9 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_SHARPNESS:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->sharpness = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         status = vpx_codec_control (&gst_vpx_enc->encoder, VP8E_SET_SHARPNESS,
             gst_vpx_enc->sharpness);
@@ -1260,7 +1358,9 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_STATIC_THRESHOLD:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->static_threshold = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         status =
             vpx_codec_control (&gst_vpx_enc->encoder, VP8E_SET_STATIC_THRESHOLD,
@@ -1272,7 +1372,9 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_TOKEN_PARTITIONS:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->token_partitions = g_value_get_enum (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         status =
             vpx_codec_control (&gst_vpx_enc->encoder, VP8E_SET_TOKEN_PARTITIONS,
@@ -1284,7 +1386,9 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_ARNR_MAXFRAMES:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->arnr_maxframes = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         status =
             vpx_codec_control (&gst_vpx_enc->encoder, VP8E_SET_ARNR_MAXFRAMES,
@@ -1296,7 +1400,9 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_ARNR_STRENGTH:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->arnr_strength = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         status =
             vpx_codec_control (&gst_vpx_enc->encoder, VP8E_SET_ARNR_STRENGTH,
@@ -1308,12 +1414,16 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_ARNR_TYPE:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->arnr_type = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       g_warning ("arnr-type is a no-op since control has been deprecated "
           "in libvpx");
       break;
     case PROP_TUNING:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->tuning = g_value_get_enum (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         status = vpx_codec_control (&gst_vpx_enc->encoder, VP8E_SET_TUNING,
             gst_vpx_enc->tuning);
@@ -1324,7 +1434,9 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_CQ_LEVEL:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->cq_level = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         status = vpx_codec_control (&gst_vpx_enc->encoder, VP8E_SET_CQ_LEVEL,
             gst_vpx_enc->cq_level);
@@ -1335,7 +1447,9 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_MAX_INTRA_BITRATE_PCT:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->max_intra_bitrate_pct = g_value_get_int (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->inited) {
         status =
             vpx_codec_control (&gst_vpx_enc->encoder,
@@ -1347,11 +1461,15 @@ gst_vpx_enc_set_property (GObject * object, guint prop_id,
       }
       break;
     case PROP_TIMEBASE:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->timebase_n = gst_value_get_fraction_numerator (value);
       gst_vpx_enc->timebase_d = gst_value_get_fraction_denominator (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       break;
     case PROP_BITS_PER_PIXEL:
+      g_mutex_lock (&gst_vpx_enc->props_lock);
       gst_vpx_enc->bits_per_pixel = g_value_get_float (value);
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       if (gst_vpx_enc->rc_target_bitrate_auto) {
         gst_vpx_enc_set_auto_bitrate (gst_vpx_enc, gst_vpx_enc->input_state);
         global = TRUE;
@@ -1389,7 +1507,7 @@ gst_vpx_enc_get_property (GObject * object, guint prop_id, GValue * value,
   g_return_if_fail (GST_IS_VPX_ENC (object));
   gst_vpx_enc = GST_VPX_ENC (object);
 
-  g_mutex_lock (&gst_vpx_enc->encoder_lock);
+  g_mutex_lock (&gst_vpx_enc->props_lock);
   switch (prop_id) {
     case PROP_RC_END_USAGE:
       g_value_set_enum (value, gst_vpx_enc->cfg.rc_end_usage);
@@ -1637,11 +1755,12 @@ gst_vpx_enc_get_property (GObject * object, guint prop_id, GValue * value,
       g_value_set_float (value, gst_vpx_enc->bits_per_pixel);
       break;
     default:
+      g_mutex_unlock (&gst_vpx_enc->props_lock);
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
-      break;
+      return;
   }
 
-  g_mutex_unlock (&gst_vpx_enc->encoder_lock);
+  g_mutex_unlock (&gst_vpx_enc->props_lock);
 }
 
 static gboolean

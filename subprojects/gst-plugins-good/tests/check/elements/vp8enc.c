@@ -24,6 +24,8 @@
 #include <gst/check/gstcheck.h>
 #include <gst/video/video.h>
 
+#include "vpxenc_probe.h"
+
 #define gst_caps_new_i420(w, h) gst_caps_new_i420_full (w, h, 30, 1, 1, 1)
 static GstCaps *
 gst_caps_new_i420_full (gint width, gint height, gint fps_n, gint fps_d,
@@ -416,6 +418,13 @@ GST_START_TEST (test_encode_fresh_meta)
 
 GST_END_TEST;
 
+GST_START_TEST (test_get_property_while_encoder_locked)
+{
+  vpxenc_check_property_read_while_encoder_locked ("vp8enc", "target-bitrate");
+}
+
+GST_END_TEST;
+
 static Suite *
 vp8enc_suite (void)
 {
@@ -430,6 +439,7 @@ vp8enc_suite (void)
   tcase_add_test (tc_chain, test_autobitrate_changes_with_caps);
   tcase_add_test (tc_chain, test_encode_temporally_scaled);
   tcase_add_test (tc_chain, test_encode_fresh_meta);
+  tcase_add_test (tc_chain, test_get_property_while_encoder_locked);
 
   return s;
 }
