@@ -395,7 +395,7 @@ gst_rtp_ulpfec_enc_stream_ctx_push_fec_packets (GstRtpUlpFecEncStreamCtx * ctx,
         gst_rtp_buffer_unmap (&rtp);
       }
 
-      /*Add repair packet meta so that TWCC will be able to to tie it 
+      /* Add repair packet meta so that TWCC will be able to tie it
          with lost packets */
       gst_rtp_repair_meta_add (fec,
           fec_packets_pushed, fec_packets_num, ctx->ssrc,

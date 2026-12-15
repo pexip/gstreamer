@@ -21,7 +21,7 @@
  * SECTION:gstrepairmeta
  * @title: GstRepairMeta
  * @short_description: Methods for dealing with repairment capabilities meta.
- * 
+ *
  * Some buffers may contain repairment capabilities, such as FEC or RTX packets.
  * This meta is used to tie together the redundant packets with the original
  * packet, in order to allow TWCC Manager to understand the underlying
@@ -69,7 +69,7 @@ gst_rtp_repair_meta_get_info (void)
         sizeof (GstRTPRepairMeta),
         (GstMetaInitFunction) gst_rtp_repair_meta_init,
         (GstMetaFreeFunction) gst_rtp_repair_meta_free,
-        (GstMetaTransformFunction)gst_rtp_repair_meta_transform);
+        (GstMetaTransformFunction) gst_rtp_repair_meta_transform);
     g_once_init_leave (&meta_info, mi);
   }
 
@@ -90,7 +90,7 @@ gst_rtp_repair_meta_get (GstBuffer * buffer)
 GstRTPRepairMeta *
 gst_rtp_repair_meta_add (GstBuffer * buffer,
     const guint16 idx_red_packets, const guint16 num_red_packets,
-    const guint32 ssrc, const guint16 * seqnum, const guint32 *timestamps,
+    const guint32 ssrc, const guint16 * seqnum, const guint32 * timestamps,
     guint pkt_count)
 {
   GstRTPRepairMeta *repair_meta =
@@ -187,7 +187,8 @@ gst_rtp_repair_meta_get_seqnums (GstBuffer * buffer, guint32 * ssrc,
   return FALSE;
 }
 
-static gboolean gst_rtp_repair_meta_transform (GstBuffer * dst, GstMeta * meta,
+static gboolean
+gst_rtp_repair_meta_transform (GstBuffer * dst, GstMeta * meta,
     GstBuffer * src, GQuark type, G_GNUC_UNUSED gpointer data)
 {
   if (GST_META_TRANSFORM_IS_COPY (type)) {
@@ -195,9 +196,9 @@ static gboolean gst_rtp_repair_meta_transform (GstBuffer * dst, GstMeta * meta,
     GstRTPRepairMeta *dmeta;
 
     dmeta = gst_rtp_repair_meta_add (dst,
-      smeta->idx_red_packets, smeta->num_red_packets,
-      smeta->ssrc, (guint16*)smeta->seqnums->data, (guint32*)smeta->timestamps->data,
-                       smeta->seqnums->len);
+        smeta->idx_red_packets, smeta->num_red_packets,
+        smeta->ssrc, (guint16 *) smeta->seqnums->data,
+        (guint32 *) smeta->timestamps->data, smeta->seqnums->len);
     if (dmeta == NULL)
       return FALSE;
   } else {
