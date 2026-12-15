@@ -18,6 +18,8 @@
  * Boston, MA 02110-1301, USA.
  */
 
+#define GLIB_DISABLE_DEPRECATION_WARNINGS
+
 #include "rtptwccstats.h"
 #include "glib.h"
 #include "gst/gstinfo.h"
@@ -1109,10 +1111,12 @@ _redblock_reconsider (TWCCStatsManager * statsman, RedBlock * block)
   states_fec[block->fec_seqs->len] = '\0';
 
   if ((lost + nreceived + nrecovered > block->seqs->len + block->fec_seqs->len)) {
-    GST_TRACE_OBJECT ("Media: %s; FEC: %s; recovered: %lu", states_media,
+    GST_TRACE_OBJECT (statsman->parent,
+        "Media: %s; FEC: %s; recovered: %" G_GSIZE_FORMAT, states_media,
         states_fec, nrecovered);
     GST_ERROR
-        ("The FEC block is partly recovered, abort: %lu lost, %lu/%lu received",
+        ("The FEC block is partly recovered, abort: %" G_GSIZE_FORMAT
+        " lost, %" G_GSIZE_FORMAT "/%u received",
         lost, nreceived, block->seqs->len + block->fec_seqs->len);
     g_assert_not_reached ();
   }
@@ -1383,7 +1387,7 @@ _process_pkt_feedback (SentPacket * pkt, TWCCStatsManager * statsman)
         } else if (block != data_block) {
           /* Overlapped blocks are not supported yet */
           GST_WARNING_OBJECT (statsman->parent,
-              "Data packet %ld covered by two blocks", data_key);
+              "Data packet %u covered by two blocks", data_key);
           g_hash_table_replace (statsman->seqnum_2_redblocks,
               GUINT_TO_POINTER (data_key), block);
         }
@@ -1706,9 +1710,9 @@ rtp_twcc_stats_do_stats (TWCCStatsManager * statsman,
   start_time = end_time - stats_window_size;
 
   GST_DEBUG_OBJECT (statsman->parent,
-      "Calculating windowed stats for the window %" GST_STIME_FORMAT
+      "Calculating windowed stats for the window %" GST_TIME_FORMAT
       " starting from %" GST_STIME_FORMAT " to: %" GST_STIME_FORMAT
-      " overall packets: %u", GST_STIME_ARGS (stats_window_size),
+      " overall packets: %" G_GSIZE_FORMAT, GST_TIME_ARGS (stats_window_size),
       GST_STIME_ARGS (start_time), GST_STIME_ARGS (end_time),
       gst_vec_deque_get_length (statsman->stats_ctx->pt_packets));
 

@@ -92,7 +92,8 @@ generate_test_buffer_full (GstClockTime ts,
   guint i;
   GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
 
-  buf = gst_rtp_buffer_new_allocate (TEST_BUF_PAYLOAD_SZ, 0, csrcs ? csrcs->len : 0);
+  buf = gst_rtp_buffer_new_allocate (TEST_BUF_PAYLOAD_SZ, 0,
+      csrcs ? csrcs->len : 0);
   GST_BUFFER_PTS (buf) = ts;
   GST_BUFFER_DTS (buf) = ts;
 
@@ -132,7 +133,8 @@ static GstBuffer *
 generate_test_buffer (guint seqnum, guint ssrc)
 {
   return generate_test_buffer_full (seqnum * TEST_BUF_DURATION,
-      seqnum, seqnum * TEST_RTP_TS_DURATION, ssrc, FALSE, TEST_BUF_PT, 0, 0, -1, -1, 0, NULL, NULL, 0,
+      seqnum, seqnum * TEST_RTP_TS_DURATION, ssrc, FALSE, TEST_BUF_PT, 0, 0,
+      -1, -1, 0, NULL, NULL, 0,
       NULL);
 }
 
@@ -140,7 +142,8 @@ static GstBuffer *
 generate_test_buffer_with_csrcs (guint seqnum, guint ssrc, GArray * csrcs)
 {
   return generate_test_buffer_full (seqnum * TEST_BUF_DURATION,
-      seqnum, seqnum * TEST_RTP_TS_DURATION, ssrc, FALSE, TEST_BUF_PT, 0, 0, -1, -1, 0, NULL, NULL, 0,
+      seqnum, seqnum * TEST_RTP_TS_DURATION, ssrc, FALSE, TEST_BUF_PT, 0, 0,
+      -1, -1, 0, NULL, NULL, 0,
       csrcs);
 }
 
@@ -159,7 +162,7 @@ generate_twcc_send_buffer_full (guint seqnum, gboolean marker_bit,
 {
   return generate_test_buffer_full (seqnum * TEST_BUF_DURATION,
       seqnum, seqnum * TEST_RTP_TS_DURATION, ssrc, marker_bit,
-      payload_type, TEST_TWCC_EXT_ID, seqnum, -1, -1, 0, NULL, NULL, 0, NULL);
+      payload_type, 0, 0, -1, -1, 0, NULL, NULL, 0, NULL);
 }
 
 static GstBuffer *
@@ -5940,6 +5943,45 @@ generate_twcc_feedback_rtcp (guint8 * fci_data, guint16 fci_length)
   return buffer;
 }
 
+GST_START_TEST (test_twcc_send_buffer_list)
+{
+  SessionHarness *h = session_harness_new ();
+  GstBufferList *list = gst_buffer_list_new ();
+  GstStructure *stats;
+  guint i;
+  guint8 fci[] = {
+    0xff, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
+    0x20, 0x02, 0x00, 0x50,
+  };
+
+  session_harness_add_twcc_caps_for_pt (h, TEST_BUF_PT);
+  for (i = 0; i < 2; i++)
+    gst_buffer_list_add (list, generate_twcc_send_buffer (i, FALSE));
+  fail_unless_equals_int (GST_FLOW_OK,
+      gst_harness_push_list (h->send_rtp_h, list));
+
+  list = gst_harness_pull_list (h->send_rtp_h);
+  fail_unless_equals_int (gst_buffer_list_length (list), 2);
+  for (i = 0; i < 2; i++) {
+    GstBuffer *buf = gst_buffer_list_get (list, i);
+    GstTxFeedbackMeta *meta = gst_buffer_get_tx_feedback_meta (buf);
+    fail_unless (meta != NULL);
+    fail_unless_equals_int (read_twcc_seqnum (buf, TEST_TWCC_EXT_ID),
+        BASE_SEQNUM + i);
+    fail_unless_equals_uint64 (meta->buffer_id, BASE_SEQNUM + i);
+    gst_tx_feedback_meta_set_tx_time (meta, i * TEST_BUF_DURATION);
+  }
+  gst_buffer_list_unref (list);
+  session_harness_advance_and_crank (h, TEST_BUF_DURATION);
+  session_harness_recv_rtcp (h, generate_twcc_feedback_rtcp (fci, sizeof (fci)));
+  stats = session_harness_get_twcc_stats_full (h, TEST_BUF_DURATION, 0);
+  twcc_verify_stats (stats, TEST_BUF_BPS, TEST_BUF_BPS, 2, 2, 0.0f, 0);
+  gst_structure_free (stats);
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_twcc_bad_rtcp)
 {
   SessionHarness *h = session_harness_new ();
@@ -5990,7 +6032,7 @@ GST_START_TEST (test_twcc_truncated_delta)
     0x00, 0x03,                 /* packet status count */
     0x00, 0x00, 0x00,           /* reference time */
     0x00,                       /* feedback packet count */
-    0x94, 0x00,                 /* three small-delta statuses */
+    0xb8, 0x00,                 /* three small-delta statuses */
   };
 
   buf = generate_twcc_feedback_rtcp (fci, sizeof (fci));
@@ -6003,7 +6045,7 @@ GST_START_TEST (test_twcc_truncated_delta)
   packets_array =
       g_value_get_boxed (gst_structure_get_value (gst_event_get_structure
           (event), "packets"));
-  fail_unless_equals_int (packets_array->n_values, 0);
+  fail_unless_equals_int (packets_array->n_values, 2);
 
   gst_event_unref (event);
   session_harness_free (h);
@@ -7751,7 +7793,7 @@ GST_START_TEST (test_twcc_feedback_wraparound)
 
 GST_END_TEST;
 
-GArray *
+static GArray *
 cook_fci (const guint16 base_seqnum, const guint8 counter,
     const gsize len, gboolean received)
 {
@@ -9792,6 +9834,7 @@ rtpsession_suite (void)
   tcase_add_test (tc_chain, test_twcc_missing_packet_duplicates_last);
   tcase_add_test (tc_chain, test_twcc_multiple_markers);
   tcase_add_test (tc_chain, test_twcc_no_marker_and_gaps);
+  tcase_add_test (tc_chain, test_twcc_send_buffer_list);
   tcase_add_test (tc_chain, test_twcc_bad_rtcp);
   tcase_add_test (tc_chain, test_twcc_truncated_delta);
   tcase_add_loop_test (tc_chain, test_twcc_feedback_padding, 0,

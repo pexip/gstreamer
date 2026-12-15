@@ -254,6 +254,14 @@ rtp_session_class_init (RTPSessionClass * klass)
    * timeline (ms): 0    10    20    30    40    50
    *        window:            [------------]
    *
+   * The returned RTPTWCCStats structure includes packet counts, sent and
+   * received bitrates (bits per second), non-recovery bitrates, packet-loss-pct
+   * and recovery-pct. Timing statistics include avg-delta-of-delta (nanoseconds),
+   * delta-of-delta-growth and queueing-slope. The payload-stats array contains
+   * the corresponding statistics for each payload type.
+   *
+   * Returns: (transfer full): the windowed TWCC statistics
+   *
    * Since: 1.24
    */
   rtp_session_signals[SIGNAL_GET_TWCC_WINDOWED_STATS] =
@@ -1131,23 +1139,6 @@ rtp_session_create_stats (RTPSession * sess)
   gst_structure_id_take_value (s, quark_source_stats, &source_stats_v);
 
   return s;
-}
-
-static gboolean
-structure_to_hash_table_reverse (GQuark field_id, const GValue * value,
-    gpointer hash)
-{
-  const gchar *field_str;
-  guint field_uint;
-  guint value_uint;
-
-  field_str = g_quark_to_string (field_id);
-  field_uint = atoi (field_str);
-  value_uint = g_value_get_uint (value);
-  g_hash_table_insert ((GHashTable *) hash, GUINT_TO_POINTER (value_uint),
-      GUINT_TO_POINTER (field_uint));
-
-  return TRUE;
 }
 
 static void
@@ -2399,7 +2390,7 @@ obtain_source (RTPSession * sess, guint32 ssrc, gboolean * created,
 
     /* update last activity */
     source->last_activity = pinfo->current_time;
-    if (rtp) {
+    if (packet_type == PACKET_TYPE_RTP) {
       source->last_rtp_activity = pinfo->current_time;
       if (source->first_rtp_activity == GST_CLOCK_TIME_NONE)
         source->first_rtp_activity = pinfo->current_time;
@@ -2419,7 +2410,7 @@ obtain_source (RTPSession * sess, guint32 ssrc, gboolean * created,
 
     /* update last activity */
     source->last_activity = pinfo->current_time;
-    if (rtp) {
+    if (packet_type == PACKET_TYPE_RTP) {
       source->last_rtp_activity = pinfo->current_time;
       if (source->first_rtp_activity == GST_CLOCK_TIME_NONE)
         source->first_rtp_activity = pinfo->current_time;
@@ -5394,6 +5385,34 @@ queue_rtcp_packet (ReportData * data, RTPSource * source, GstBuffer * buffer,
   output->buffer = buffer;
   /* queue the RTCP packet to push later */
   g_queue_push_tail (&data->output, output);
+}
+
+static void
+generate_twcc (const gchar * key, RTPSource * source, ReportData * data)
+{
+  RTPSession *sess = data->sess;
+  GstBuffer *buf;
+
+  /* only generate RTCP for active internal sources */
+  if (!source->internal || source->sent_bye)
+    return;
+
+  /* ignore other sources when we do the timeout after a scheduled BYE */
+  if (sess->scheduled_bye && !source->marked_bye)
+    return;
+
+  /* skip if RTCP is disabled */
+  if (source->disable_rtcp) {
+    GST_DEBUG ("source %08x has RTCP disabled", source->ssrc);
+    return;
+  }
+
+  GST_DEBUG ("generating TWCC feedback for source %08x", source->ssrc);
+
+  while ((buf = rtp_twcc_manager_get_feedback (sess->twcc, source->ssrc,
+              data->current_time))) {
+    queue_rtcp_packet (data, source, buf, FALSE);
+  }
 }
 
 static void

@@ -43,6 +43,7 @@ rtpmanager_headers = [
   'gstrtphdrext-mid.h',
   'rtpccfb.h',
   'rtptwcc.h',
+  'rtptwccstats.h',
   'gstrtprtxsend.h',
   'gstrtphdrext-streamid.h',
   'gstrtpst2022-1-fecenc.h',

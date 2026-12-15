@@ -804,7 +804,8 @@ gst_rtp_rtx_buffer_new (GstRtpRtxSend * rtx, GstBuffer * buffer, guint8 padlen)
       "rtx seqnum: %u, rtx ssrc: %X", orig_seqnum, seqnum, ssrc);
 
   new_buffer = gst_buffer_new ();
-  gst_rtp_repair_meta_add (new_buffer, 0, 1, orig_ssrc, &orig_seqnum, &orig_timestamp, 1);
+  gst_rtp_repair_meta_add (new_buffer, 0, 1, orig_ssrc, &orig_seqnum,
+      &orig_timestamp, 1);
 
   /* copy fixed header and extension, if any, and add the OSN after them, in
    * one memory that has room for the extension to grow when rewritten */

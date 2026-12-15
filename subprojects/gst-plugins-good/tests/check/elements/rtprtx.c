@@ -2792,6 +2792,34 @@ GST_START_TEST (test_rtxsender_stuffing_max_burst_packets)
 
 GST_END_TEST;
 
+GST_START_TEST (test_repairmeta_copy)
+{
+  GstBuffer *buf = gst_buffer_new ();
+  GstBuffer *copy;
+  const guint16 seqnums[] = { 17, 18 };
+  const guint32 timestamps[] = { 1000, 2000 };
+  const guint32 ssrc = 0x12345678;
+  GstRTPRepairMeta *meta;
+
+  gst_rtp_repair_meta_add (buf, 1, 2, ssrc, seqnums, timestamps, 2);
+  copy = gst_buffer_copy (buf);
+  gst_buffer_unref (buf);
+
+  meta = gst_rtp_repair_meta_get (copy);
+  fail_unless (meta != NULL);
+  fail_unless_equals_int (meta->idx_red_packets, 1);
+  fail_unless_equals_int (meta->num_red_packets, 2);
+  fail_unless_equals_int (meta->seqnums->len, 2);
+  fail_unless_equals_int (meta->timestamps->len, 2);
+  fail_unless (gst_rtp_repair_meta_seqnum_chk (copy, seqnums[1], ssrc,
+          timestamps[1]));
+  fail_if (gst_rtp_repair_meta_seqnum_chk (copy, seqnums[1], ssrc,
+          timestamps[0]));
+  gst_buffer_unref (copy);
+}
+
+GST_END_TEST;
+
 static Suite *
 rtprtx_suite (void)
 {
@@ -2802,6 +2830,7 @@ rtprtx_suite (void)
 
   suite_add_tcase (s, tc_chain);
 
+  tcase_add_test (tc_chain, test_repairmeta_copy);
   tcase_add_test (tc_chain, test_rtxsend_basic);
   tcase_add_test (tc_chain, test_rtxsend_disabled_enabled_disabled);
   tcase_add_test (tc_chain, test_rtxsend_configured_not_playing_cleans_up);
