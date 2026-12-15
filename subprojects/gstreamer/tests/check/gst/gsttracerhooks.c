@@ -537,6 +537,13 @@ typedef struct
   GstTestTracer *tracers[N_HOOKS];
 } Registrar;
 
+/* every 16th hook of a registrar is registered for all hook points */
+static gboolean
+is_wildcard_hook (guint idx)
+{
+  return idx % 16 == 15;
+}
+
 /* Registers a hook for each of the hook points of a push in turn, and one for
  * all hook points every 16 hooks. A third of them do not want the timestamp.
  * The tracers are created by the caller: nothing else should tie the
@@ -550,22 +557,44 @@ registrar_thread (gpointer data)
 
   for (i = 0; i < N_HOOKS; i++) {
     GstTracer *tracer = GST_TRACER (registrar->tracers[i]);
+    guint point = i % G_N_ELEMENTS (hook_points);
     GstTracerHookFlags flags = (i % 3 == 0) ? GST_TRACER_HOOK_FLAG_NO_TIMESTAMP
         : GST_TRACER_HOOK_FLAG_NONE;
 
-    if (i % 16 == 15)
+    if (is_wildcard_hook (i))
       gst_tracing_register_hook_full (tracer, NULL,
           G_CALLBACK (count_any_hook_cb), flags);
     else
-      gst_tracing_register_hook_full (tracer, hook_points[i % 4].name,
-          hook_points[i % 4].func, flags);
+      gst_tracing_register_hook_full (tracer, hook_points[point].name,
+          hook_points[point].func, flags);
     g_usleep (100);
   }
   return NULL;
 }
 
+/* After one push that started with the counter at 0: a hook of one hook point
+ * was called once, a hook of all hook points was called for each of the hook
+ * points of the push, at least. @registrar and @idx tell which hook it is. */
+static void
+check_called_by_one_push (GstTestTracer * tracer, guint registrar, guint idx)
+{
+  gint calls = g_atomic_int_get (&tracer->calls);
+
+  if (is_wildcard_hook (idx))
+    fail_unless (calls >= (gint) G_N_ELEMENTS (hook_points),
+        "registrar %u, hook %u (all hook points): called %d times by the push, "
+        "expected at least %u", registrar, idx, calls,
+        (guint) G_N_ELEMENTS (hook_points));
+  else
+    fail_unless (calls == 1, "registrar %u, hook %u (%s): called %d times by "
+        "the push, expected once", registrar, idx,
+        hook_points[idx % G_N_ELEMENTS (hook_points)].name, calls);
+}
+
 /* Hooks registered from several threads while others push buffers are called
- * once the registration is done, and nothing is lost nor crashes meanwhile */
+ * while the pushers run, and nothing crashes meanwhile. Once the pushers have
+ * stopped, a push from this thread calls every one of the hooks: the final
+ * snapshots lost none of them. */
 GST_START_TEST (test_register_while_pushing)
 {
   Pusher pushers[N_PUSHERS];
@@ -593,7 +622,11 @@ GST_START_TEST (test_register_while_pushing)
   for (i = 0; i < N_REGISTRARS; i++)
     g_thread_join (registrar_threads[i]);
 
-  /* all of them have been registered, so all of them are called from now on */
+  /* All of them have been registered, so each of them is called from now on.
+   * This is the liveness check while pushing: a hook that was called once and
+   * then lost by a later snapshot passes it, and so does a hook that a
+   * dispatch called from an older snapshot. The push below is what checks the
+   * final snapshots. */
   deadline = g_get_monotonic_time () + 5 * G_TIME_SPAN_SECOND;
   while (!all_called && g_get_monotonic_time () < deadline) {
     all_called = TRUE;
@@ -609,13 +642,24 @@ GST_START_TEST (test_register_while_pushing)
     g_thread_join (pusher_threads[i]);
     errors += pushers[i].errors;
     pushes += pushers[i].pushes;
-    pads_teardown (&pushers[i].pads);
   }
 
   fail_unless (all_called);
   fail_unless_equals_int (errors, 0);
   fail_unless (pushes > 0);
 
+  /* No dispatch is in flight anymore, so a push from this thread reads the
+   * final snapshots. Count from 0: it has to call every hook. */
+  for (i = 0; i < N_REGISTRARS; i++)
+    for (j = 0; j < N_HOOKS; j++)
+      test_tracer_reset (registrars[i].tracers[j]);
+  push_buffer (&pushers[0].pads, gst_buffer_new ());
+  for (i = 0; i < N_REGISTRARS; i++)
+    for (j = 0; j < N_HOOKS; j++)
+      check_called_by_one_push (registrars[i].tracers[j], i, j);
+
+  for (i = 0; i < N_PUSHERS; i++)
+    pads_teardown (&pushers[i].pads);
   for (i = 0; i < N_REGISTRARS; i++)
     for (j = 0; j < N_HOOKS; j++)
       gst_object_unref (registrars[i].tracers[j]);
