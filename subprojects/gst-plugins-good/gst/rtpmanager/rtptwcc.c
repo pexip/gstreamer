@@ -1232,6 +1232,7 @@ rtp_twcc_manager_parse_fci (RTPTWCCManager * twcc,
 
 malformed:
   GST_WARNING ("Malformed TWCC RTCP feedback packet");
-  g_array_unref (twcc_packets);
-  return NULL;
+  g_array_set_size (twcc_packets, 0);
+  _prune_sent_packets (twcc, twcc_packets);
+  return twcc_packets;
 }
