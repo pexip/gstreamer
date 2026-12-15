@@ -585,14 +585,11 @@ gst_rtp_pt_demux_get_srcpad_for_pt (GstRtpPtDemux * rtpdemux, guint8 pt,
   }
 
   if (pt != rtpdemux->last_pt) {
-    gint emit_pt = pt;
-
     /* our own signal with an extra flag that this is the only pad */
     rtpdemux->last_pt = pt;
-    GST_DEBUG_OBJECT (rtpdemux, "emitting payload-type-changed for pt %d",
-        emit_pt);
+    GST_DEBUG_OBJECT (rtpdemux, "emitting payload-type-changed for pt %d", pt);
     g_signal_emit (G_OBJECT (rtpdemux),
-        gst_rtp_pt_demux_signals[SIGNAL_PAYLOAD_TYPE_CHANGE], 0, emit_pt);
+        gst_rtp_pt_demux_signals[SIGNAL_PAYLOAD_TYPE_CHANGE], 0, pt);
   }
 
   /* The caps carry the payload type, so they have to reach the pad before the
