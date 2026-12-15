@@ -5014,6 +5014,7 @@ GST_START_TEST (test_twcc_feedback_old_seqnum)
 
 GST_END_TEST;
 
+
 GST_START_TEST (test_twcc_run_length_max)
 {
   SessionHarness *h0 = session_harness_new ();
@@ -5876,8 +5877,7 @@ GST_START_TEST (test_recv_rtp_list_shared_buffer_list)
   /* Build a buffer list with sequential RTP buffers. */
   list = gst_buffer_list_new_sized (num_buffers);
   for (i = 0; i < num_buffers; i++) {
-    gst_buffer_list_add (list,
-        generate_test_buffer (1 + i, TEST_BUF_SSRC));
+    gst_buffer_list_add (list, generate_test_buffer (1 + i, TEST_BUF_SSRC));
   }
 
   /* Take an extra ref so that the list is *not* writable when pushed.
@@ -5904,6 +5904,35 @@ GST_START_TEST (test_recv_rtp_list_shared_buffer_list)
     fail_unless (gst_buffer_list_get (shared_ref, i) != NULL);
   }
   gst_buffer_list_unref (shared_ref);
+
+  session_harness_free (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_rtpsession_recv_rtcp_chain_list)
+{
+  SessionHarness *h = session_harness_new ();
+  GstBufferList *list;
+  GstFlowReturn res;
+  guint i;
+
+  /* First send some RTP so the session knows about the SSRC */
+  for (i = 0; i < 3; i++) {
+    GstBuffer *buf = generate_test_buffer (i, 0xDEADBEEF);
+    res = session_harness_recv_rtp (h, buf);
+    fail_unless_equals_int (GST_FLOW_OK, res);
+  }
+
+  /* Create a buffer list with 3 RTCP SR packets */
+  list = gst_buffer_list_new ();
+  for (i = 0; i < 3; i++) {
+    gst_buffer_list_add (list, generate_rtcp_sr_buffer (0xDEADBEEF));
+  }
+
+  /* Push the RTCP buffer list — should succeed */
+  res = gst_harness_push_list (h->rtcp_h, list);
+  fail_unless_equals_int (GST_FLOW_OK, res);
 
   session_harness_free (h);
 }
@@ -6011,6 +6040,7 @@ rtpsession_suite (void)
   tcase_add_test (tc_chain, test_stats_transmission_duration_reordering);
   tcase_add_test (tc_chain, test_sender_timeout);
   tcase_add_test (tc_chain, test_recv_rtp_list_shared_buffer_list);
+  tcase_add_test (tc_chain, test_rtpsession_recv_rtcp_chain_list);
   return s;
 }
 
