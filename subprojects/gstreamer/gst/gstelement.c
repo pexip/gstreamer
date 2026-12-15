@@ -3566,8 +3566,14 @@ static void
 gst_element_finalize (GObject * object)
 {
   GstElement *element = GST_ELEMENT_CAST (object);
+  GstElementPrivate *priv = element->priv;
 
   GST_CAT_INFO_OBJECT (GST_CAT_REFCOUNTING, element, "%p finalize", element);
+
+  g_clear_pointer (&priv->pads_hash, g_hash_table_destroy);
+  g_clear_pointer (&priv->pads_links, g_hash_table_destroy);
+  g_clear_pointer (&priv->srcpads_links, g_hash_table_destroy);
+  g_clear_pointer (&priv->sinkpads_links, g_hash_table_destroy);
 
   g_cond_clear (&element->state_cond);
   g_rec_mutex_clear (&element->state_lock);
