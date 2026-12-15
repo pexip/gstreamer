@@ -3546,7 +3546,6 @@ rtp_suite (void)
   tcase_add_test (tc_chain, test_rtp_buffer_remove_extension_data);
   tcase_add_test (tc_chain, test_rtp_buffer_set_extension_data_shrink_data);
 
-<<<<<<< HEAD
   tcase_add_test (tc_chain, test_sdes_parsing_out_of_bounds);
   tcase_add_test (tc_chain, test_sdes_parsing_valid_single_item);
   tcase_add_test (tc_chain, test_sdes_parsing_valid_in_compound_packet);
@@ -3561,9 +3560,7 @@ rtp_suite (void)
   tcase_add_test (tc_chain, test_sdes_parsing_truncated_entry_data);
   tcase_add_test (tc_chain, test_sdes_parsing_next_item_truncated);
   tcase_add_test (tc_chain, test_sdes_parsing_next_entry_truncated);
-=======
   tcase_add_test (tc_chain, test_rtp_buffer_roi_meta_as_ext_hdr);
->>>>>>> abbb6319ac7 (rtpbuffer: conversions between video ROI meta and RTP extension header)
 
   return s;
 }
