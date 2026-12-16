@@ -120,6 +120,12 @@ gst_rtp_header_extension_mid_write (GstRTPHeaderExtension * ext,
     len = 0;
     goto out;
   }
+  if (len > size) {
+    GST_WARNING_OBJECT (self, "mid of size %" G_GSIZE_FORMAT " does not "
+        "fit in %" G_GSIZE_FORMAT " bytes", len, size);
+    GST_OBJECT_UNLOCK (ext);
+    return -1;
+  }
   if (len > 0) {
     GST_LOG_OBJECT (self, "writing mid \'%s\'", self->mid);
     memcpy (data, self->mid, len);
@@ -130,6 +136,8 @@ out:
   return len;
 }
 
+static gboolean validate_mid (const char *mid);
+
 static gboolean
 gst_rtp_header_extension_mid_read (GstRTPHeaderExtension * ext,
     GstRTPHeaderExtensionFlags read_flags, const guint8 * data, gsize size,
@@ -137,9 +145,10 @@ gst_rtp_header_extension_mid_read (GstRTPHeaderExtension * ext,
 {
   GstRTPHeaderExtensionMid *self = GST_RTP_HEADER_EXTENSION_MID (ext);
   gboolean notify = FALSE;
+  gchar *value;
 
   if (!data || size == 0)
-    return TRUE;
+    return FALSE;
 
   if (read_flags & GST_RTP_HEADER_EXTENSION_ONE_BYTE && (size < 1 || size > 16)) {
     GST_ERROR_OBJECT (ext,
@@ -147,13 +156,21 @@ gst_rtp_header_extension_mid_read (GstRTPHeaderExtension * ext,
     return FALSE;
   }
 
+  value = g_strndup ((const char *) data, size);
+  if (strlen (value) != size || !validate_mid (value)) {
+    GST_WARNING_OBJECT (ext, "invalid mid in header extension");
+    g_free (value);
+    return FALSE;
+  }
+
   GST_OBJECT_LOCK (self);
-  if (!self->mid || strncmp ((const char *) data, self->mid, size) != 0) {
+  if (g_strcmp0 (self->mid, value) != 0) {
     g_clear_pointer (&self->mid, g_free);
-    self->mid = g_strndup ((const char *) data, size);
+    self->mid = g_steal_pointer (&value);
     notify = TRUE;
   }
   GST_OBJECT_UNLOCK (self);
+  g_free (value);
 
   if (notify)
     g_object_notify ((GObject *) self, "mid");

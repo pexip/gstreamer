@@ -96,8 +96,8 @@ read_write_extension (GstRTPHeaderExtension * read_ext,
       flags, buffer, data, size);
   fail_unless (written == 0);
 
-  /* reading an empty extension data does nothing */
-  fail_unless (gst_rtp_header_extension_read (read_ext,
+  /* reading an empty extension data fails and does nothing */
+  fail_if (gst_rtp_header_extension_read (read_ext,
           flags, data, written, buffer));
   fail_if (ctx.out_val);
 

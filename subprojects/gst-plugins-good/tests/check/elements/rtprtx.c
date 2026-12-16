@@ -2317,6 +2317,91 @@ GST_START_TEST (test_rtxreceive_rid_write_failure)
 
 GST_END_TEST;
 
+/* Creates an RTX packet of OSN @osn with, in a one or two byte header
+ * extension, the element @rid_id holding @long_rid, then @n_short elements
+ * @rid_id holding @short_rid and then @n_other elements of id 3. */
+static GstBuffer *
+create_rtx_with_rids (guint16 osn, gboolean two_byte, guint8 rid_id,
+    const gchar * long_rid, const gchar * short_rid, guint n_short,
+    guint n_other)
+{
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstBuffer *buf = gst_rtp_buffer_new_allocate (2 + 29, 0, 0);
+  guint i;
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_WRITE, &rtp));
+  gst_rtp_buffer_set_ssrc (&rtp, 7654321);
+  gst_rtp_buffer_set_payload_type (&rtp, 99);
+  gst_rtp_buffer_set_seq (&rtp, osn + 100);
+  memset (gst_rtp_buffer_get_payload (&rtp), 0x29, 2 + 29);
+  GST_WRITE_UINT16_BE (gst_rtp_buffer_get_payload (&rtp), osn);
+  gst_rtp_buffer_unmap (&rtp);
+
+  add_ext_element (buf, two_byte, rid_id, long_rid);
+  for (i = 0; i < n_short; i++)
+    add_ext_element (buf, two_byte, rid_id, short_rid);
+  for (i = 0; i < n_other; i++)
+    add_ext_element (buf, two_byte, 3, "zzzz");
+
+  return buf;
+}
+
+GST_START_TEST (test_rtxreceive_rid_rewrite_bounded)
+{
+  GstHarness *h = create_rtxreceive_harness (1234567, 96, 100);
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstBuffer *buf, *expected, *outbuf;
+  guint8 *data;
+  guint i;
+
+  add_extension (h,
+      gst_rtp_header_extension_create_from_uri (RTPHDREXT_STREAM_ID), 1);
+  add_extension (h,
+      gst_rtp_header_extension_create_from_uri (RTPHDREXT_REPAIRED_STREAM_ID),
+      2);
+
+  /* repaired-rids that are prefixes of the previous one are rewritten as
+   * themselves, not as the previous, longer rid */
+  buf = create_rtx_with_rids (100, FALSE, 2, "abcdefghijklmnop", "a", 4, 16);
+  expected = create_rtx_with_rids (100, FALSE, 1, "abcdefghijklmnop", "a", 4,
+      16);
+  outbuf = gst_harness_push_and_pull (h, buf);
+  verify_buf (outbuf, FALSE, 1234567, 96, 100, 0, 0);
+  check_ext_copied_as_is (outbuf, expected);
+  gst_buffer_unref (outbuf);
+  gst_buffer_unref (expected);
+
+  /* empty repaired-rids can't be read: the extension is copied as is. The
+   * empty elements are written by hand, as gst_rtp_buffer_add_extension_*()
+   * overwrites them */
+  buf = create_rtx_with_rids (101, TRUE, 2, "abcdefghijklmnop", NULL, 0, 0);
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_WRITE, &rtp));
+  fail_unless (gst_rtp_buffer_set_extension_data (&rtp, 0x1000, 22));
+  fail_unless (gst_rtp_buffer_get_extension_data (&rtp, NULL,
+          (gpointer *) & data, NULL));
+  memset (data, 0, 22 * 4);
+  data[0] = 2;
+  data[1] = 16;
+  memcpy (&data[2], "abcdefghijklmnop", 16);
+  for (i = 0; i < 4; i++)
+    data[18 + 2 * i] = 2;
+  for (i = 0; i < 10; i++) {
+    data[26 + 6 * i] = 3;
+    data[27 + 6 * i] = 4;
+    memcpy (&data[28 + 6 * i], "zzzz", 4);
+  }
+  gst_rtp_buffer_unmap (&rtp);
+  outbuf = gst_harness_push_and_pull (h, gst_buffer_ref (buf));
+  verify_buf (outbuf, FALSE, 1234567, 96, 101, 0, 0);
+  check_ext_copied_as_is (outbuf, buf);
+  gst_buffer_unref (outbuf);
+  gst_buffer_unref (buf);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_rtxsender_stuffing)
 {
   guint master_ssrc = 1234567;
@@ -2831,6 +2916,7 @@ rtprtx_suite (void)
   tcase_add_test (tc_chain, test_rtxsend_header_extensions);
   tcase_add_test (tc_chain, test_rtxsend_rid_write_failure);
   tcase_add_test (tc_chain, test_rtxreceive_rid_write_failure);
+  tcase_add_test (tc_chain, test_rtxreceive_rid_rewrite_bounded);
   tcase_add_test (tc_chain, test_rtxsend_header_extensions_copy);
   tcase_add_test (tc_chain, test_rtxsender_copy_twcc_exthdr);
   tcase_add_test (tc_chain, test_rtxsender_copy_roi_exthdr);
