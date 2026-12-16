@@ -3639,8 +3639,14 @@ _dump_queue_on_threshold (GstRtpJitterBuffer *jitterbuffer, guint16 seqnum,
   first_pts = first->pts;
 
   /* special case where we have missing packets between the last we pushed,
-     and the first we have in the queue */
-  if (first_seqnum < first->seqnum && priv->packet_spacing > 0) {
+     and the first we have in the queue. The packet spacing is measured
+     between packets with different RTP timestamps, so it only gives the
+     duration of a packet when the packets are equidistant. For video it is
+     the frame interval, and a frame has several packets, so start from the
+     first queued packet instead, as
+     gst_rtp_jitter_buffer_handle_missing_packets() does. */
+  if (first_seqnum < first->seqnum && priv->equidistant > 0
+      && priv->packet_spacing > 0) {
     guint16 gap = first->seqnum - first_seqnum;
     GstClockTime gap_time = gap * priv->packet_spacing;
     /* we subtract the packet spacing "gap" times, to estimate the pts
