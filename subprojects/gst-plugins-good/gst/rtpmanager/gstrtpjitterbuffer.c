@@ -382,6 +382,8 @@ struct _GstRtpJitterBufferPrivate
 
   /* the last seqnum we pushed out */
   guint32 last_popped_seqnum;
+  /* the pts of the last buffer we pushed out, as queued (without offsets) */
+  GstClockTime last_popped_pts;
   /* the next expected seqnum we push */
   guint32 next_out_seqnum;
   /* seqnum-base, if known */
@@ -1992,6 +1994,7 @@ gst_rtp_jitter_buffer_flush_stop (GstRtpJitterBuffer * jitterbuffer)
   priv->srcresult = GST_FLOW_OK;
   gst_segment_init (&priv->segment, GST_FORMAT_TIME);
   priv->last_popped_seqnum = -1;
+  priv->last_popped_pts = GST_CLOCK_TIME_NONE;
   priv->last_out_time = GST_CLOCK_TIME_NONE;
   priv->next_out_seqnum = -1;
   priv->seqnum_base = -1;
@@ -3479,6 +3482,7 @@ gst_rtp_jitter_buffer_reset (GstRtpJitterBuffer * jitterbuffer,
   rtp_timer_queue_remove_all (priv->timers);
   priv->discont = TRUE;
   priv->last_popped_seqnum = -1;
+  priv->last_popped_pts = GST_CLOCK_TIME_NONE;
   priv->last_sync_time = -1;
 
   if (priv->gap_packets.head) {
@@ -3669,6 +3673,12 @@ _dump_queue_on_threshold (GstRtpJitterBuffer *jitterbuffer, guint16 seqnum,
     /* we subtract the packet spacing "gap" times, to estimate the pts
        of the missing packet */
     first_pts -= MIN (first_pts, gap_time);
+    /* The equidistant guess lags behind the stream: after frames of one
+       packet, the first packets of a bigger frame still look equidistant.
+       The missing packets come after the last buffer we pushed, so the
+       estimate goes no further back than that. */
+    if (GST_CLOCK_TIME_IS_VALID (priv->last_popped_pts))
+      first_pts = MAX (first_pts, MIN (priv->last_popped_pts, head_pts));
     extrapolated = TRUE;
   }
 
@@ -4438,6 +4448,7 @@ prepare_next_buffer (GstRtpJitterBuffer * jitterbuffer, guint seqnum,
 
   priv->last_pts = pts;
   priv->last_out_time = GST_BUFFER_PTS (outbuf);
+  priv->last_popped_pts = item->pts;
 
   if (seqnum != -1) {
     priv->last_popped_seqnum = seqnum;

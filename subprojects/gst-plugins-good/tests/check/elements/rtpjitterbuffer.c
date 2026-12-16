@@ -4624,19 +4624,27 @@ dump_video_seqnum (guint first_seqnum, guint frame, guint packet)
   return first_seqnum + frame * DUMP_VIDEO_PACKETS + packet;
 }
 
+/* pushes one packet of the given frame with the given seqnum */
 static void
-push_dump_video_packets (GstHarness * h, guint first_seqnum, guint frame,
-    guint num_packets)
+push_dump_packet (GstHarness * h, guint first_seqnum, guint frame, guint seqnum)
 {
   GstClockTime pts = dump_video_frame_pts (first_seqnum, frame);
   guint32 rtptime = first_seqnum * TEST_RTP_TS_DURATION +
       frame * (DUMP_VIDEO_FRAME_MS * TEST_BUF_CLOCK_RATE / 1000);
+
+  fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h,
+          generate_test_buffer_full (pts, seqnum, rtptime)));
+}
+
+static void
+push_dump_video_packets (GstHarness * h, guint first_seqnum, guint frame,
+    guint num_packets)
+{
   guint packet;
 
   for (packet = 0; packet < num_packets; packet++)
-    fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h,
-            generate_test_buffer_full (pts,
-                dump_video_seqnum (first_seqnum, frame, packet), rtptime)));
+    push_dump_packet (h, first_seqnum, frame,
+        dump_video_seqnum (first_seqnum, frame, packet));
 }
 
 /* Plays frames 0 to 2 of the video stream in order, which teaches the
@@ -4735,6 +4743,43 @@ GST_START_TEST (test_dump_queue_threshold_video_loss_measured_from_head)
   fail_unless_equals_int (dump_video_seqnum (first_seqnum, last, 0),
       get_rtp_seq_num (buf));
   gst_buffer_unref (buf);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_dump_queue_threshold_loss_after_single_packet_frames)
+{
+  GstHarness *h = gst_harness_new ("rtpjitterbuffer");
+  guint first_seqnum, frame, seqnum;
+
+  g_object_set (h->element, "do-lost", TRUE,
+      "dump-queue-threshold", DUMP_THRESHOLD_MS, NULL);
+  first_seqnum = construct_deterministic_initial_state_full (h, 500,
+      DUMP_LATENCY_MS, generate_caps ());
+
+  /* Frames 0 to 2 have one packet each, so the packets look equidistant,
+     with the 40 ms frame interval as packet spacing */
+  for (frame = 0; frame < 3; frame++) {
+    GstBuffer *buf;
+
+    push_dump_packet (h, first_seqnum, frame, first_seqnum + frame);
+    buf = gst_harness_pull (h);
+    fail_unless_equals_int (first_seqnum + frame, get_rtp_seq_num (buf));
+    gst_buffer_unref (buf);
+  }
+
+  /* Frame 3 has 152 packets, and the first 150 are lost. Its second packet
+     still finds the packets equidistant, and at 40 ms each the missing
+     packets would span 6 s. But they all come after frame 2, the last
+     packet out, so nothing is dumped */
+  seqnum = first_seqnum + 3 + 150;
+  push_dump_packet (h, first_seqnum, 3, seqnum);
+  push_dump_packet (h, first_seqnum, 3, seqnum + 1);
+  fail_unless (verify_jb_stats (h->element,
+          gst_structure_new ("application/x-rtp-jitterbuffer-stats",
+              "num-lost", G_TYPE_UINT64, (guint64) 0, NULL)));
 
   gst_harness_teardown (h);
 }
@@ -4979,6 +5024,8 @@ rtpjitterbuffer_suite (void)
   tcase_add_test (tc_chain, test_dump_queue_threshold_video_loss_not_dumped);
   tcase_add_test (tc_chain,
       test_dump_queue_threshold_video_loss_measured_from_head);
+  tcase_add_test (tc_chain,
+      test_dump_queue_threshold_loss_after_single_packet_frames);
   tcase_add_test (tc_chain, test_dump_queue_threshold_lost_event_has_ts_offset);
   tcase_add_test (tc_chain,
       test_dump_queue_threshold_with_lost_packets_across_wrap);
