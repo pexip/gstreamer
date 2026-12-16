@@ -3629,13 +3629,18 @@ _dump_queue_on_threshold (GstRtpJitterBuffer *jitterbuffer, guint16 seqnum,
   guint16 first_seqnum;
   GstClockTime pts_diff, threshold;
 
-  /* next_out_seqnum represents the next expected seqnum to leave the jittebuffer */
-  first_seqnum = priv->next_out_seqnum;
   first = rtp_jitter_buffer_peek (priv->jbuf);
 
   if (first == NULL || first->pts == GST_CLOCK_TIME_NONE || pts == GST_CLOCK_TIME_NONE)
     return ret;
 
+  /* next_out_seqnum represents the next expected seqnum to leave the
+     jitterbuffer. Before the first packet has left there is none yet, and
+     the queue starts at its first packet */
+  if (priv->next_out_seqnum == -1)
+    first_seqnum = first->seqnum;
+  else
+    first_seqnum = priv->next_out_seqnum;
   first_pts = first->pts;
 
   /* special case where we have missing packets between the last we pushed,
@@ -3645,8 +3650,8 @@ _dump_queue_on_threshold (GstRtpJitterBuffer *jitterbuffer, guint16 seqnum,
      the frame interval, and a frame has several packets, so start from the
      first queued packet instead, as
      gst_rtp_jitter_buffer_handle_missing_packets() does. */
-  if (first_seqnum < first->seqnum && priv->equidistant > 0
-      && priv->packet_spacing > 0) {
+  if (gst_rtp_buffer_compare_seqnum (first_seqnum, first->seqnum) > 0
+      && priv->equidistant > 0 && priv->packet_spacing > 0) {
     guint16 gap = first->seqnum - first_seqnum;
     GstClockTime gap_time = gap * priv->packet_spacing;
     /* we subtract the packet spacing "gap" times, to estimate the pts
@@ -3674,6 +3679,11 @@ _dump_queue_on_threshold (GstRtpJitterBuffer *jitterbuffer, guint16 seqnum,
         GST_TIME_ARGS (pts_diff));
     rtp_jitter_buffer_flush (priv->jbuf, NULL, NULL);
     rtp_timer_queue_remove_all (priv->timers);
+    /* Before the first packet has left, the output waits for the DEADLINE
+       timer that was just removed. Start the output at the lost event
+       instead. */
+    if (priv->next_out_seqnum == -1)
+      priv->next_out_seqnum = first_seqnum;
     insert_lost_event (jitterbuffer, first_seqnum, num_packets,
         apply_offset (jitterbuffer, first_pts), pts_diff, 0);
     ret = TRUE;

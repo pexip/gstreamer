@@ -4779,6 +4779,90 @@ GST_START_TEST (test_dump_queue_threshold_lost_event_has_ts_offset)
 
 GST_END_TEST;
 
+GST_START_TEST (test_dump_queue_threshold_with_lost_packets_across_wrap)
+{
+  GstHarness *h = gst_harness_new ("rtpjitterbuffer");
+  GstBuffer *buf;
+  guint seqnum_org, seqnum;
+  gint i;
+
+  /* test_dump_queue_threshold_with_lost_packets with the first missing
+     packet at seqnum 65535, so that the gap in front of the queue head
+     crosses the wrap */
+  g_object_set (h->element, "do-lost", TRUE, "dump-queue-threshold", 1000,
+      NULL);
+  seqnum = seqnum_org = construct_deterministic_initial_state_full (h, 65529,
+      100, generate_caps ());
+  fail_unless_equals_int (seqnum_org, 65535);
+
+  for (i = 0; i < 28; i++) {
+    seqnum += 2;
+    fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h,
+            generate_test_buffer (seqnum)));
+  }
+
+  /* the dump comes at the same packet as without the wrap */
+  fail_unless (verify_jb_stats (h->element,
+          gst_structure_new ("application/x-rtp-jitterbuffer-stats",
+              "num-lost", G_TYPE_UINT64, (guint64) (seqnum - seqnum_org),
+              NULL)));
+  verify_lost_event (h, seqnum_org, seqnum_org * TEST_BUF_DURATION,
+      (seqnum - seqnum_org) * TEST_BUF_DURATION);
+
+  buf = gst_harness_pull (h);
+  fail_unless_equals_int ((guint16) seqnum, get_rtp_seq_num (buf));
+  gst_buffer_unref (buf);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_dump_queue_threshold_before_first_packet_out)
+{
+  GstHarness *h = gst_harness_new ("rtpjitterbuffer");
+  /* the threshold on top of the default latency of 200 ms */
+  const guint dump_seqnum = (1000 + 200) / TEST_BUF_MS;
+  GstBuffer *buf;
+  guint seqnum;
+  gint i;
+
+  g_object_set (h->element, "do-lost", TRUE, "dump-queue-threshold", 1000,
+      NULL);
+  gst_harness_set_src_caps (h, generate_caps ());
+  /* drop GstEventStreamStart & GstEventCaps & GstEventSegment */
+  for (i = 0; i < 3; i++)
+    gst_event_unref (gst_harness_pull_event (h));
+
+  /* Without a clock crank the DEADLINE timer of the first packet never
+     expires, so no packet leaves the jitterbuffer, and there is no next
+     seqnum out yet */
+  for (seqnum = 0; seqnum < dump_seqnum; seqnum++)
+    fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h,
+            generate_test_buffer (seqnum)));
+  fail_unless (verify_jb_stats (h->element,
+          gst_structure_new ("application/x-rtp-jitterbuffer-stats",
+              "num-lost", G_TYPE_UINT64, (guint64) 0, NULL)));
+
+  /* This packet dumps the queue. The lost event starts at the first queued
+     packet, and the output starts with it, although the dump removed the
+     DEADLINE timer */
+  fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h,
+          generate_test_buffer (dump_seqnum)));
+  verify_lost_event (h, 0, 0, dump_seqnum * TEST_BUF_DURATION);
+
+  buf = gst_harness_pull (h);
+  fail_unless_equals_int (dump_seqnum, get_rtp_seq_num (buf));
+  gst_buffer_unref (buf);
+  fail_unless (verify_jb_stats (h->element,
+          gst_structure_new ("application/x-rtp-jitterbuffer-stats",
+              "num-lost", G_TYPE_UINT64, (guint64) dump_seqnum, NULL)));
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 static Suite *
 rtpjitterbuffer_suite (void)
 {
@@ -4896,6 +4980,9 @@ rtpjitterbuffer_suite (void)
   tcase_add_test (tc_chain,
       test_dump_queue_threshold_video_loss_measured_from_head);
   tcase_add_test (tc_chain, test_dump_queue_threshold_lost_event_has_ts_offset);
+  tcase_add_test (tc_chain,
+      test_dump_queue_threshold_with_lost_packets_across_wrap);
+  tcase_add_test (tc_chain, test_dump_queue_threshold_before_first_packet_out);
 
   return s;
 }
