@@ -3674,8 +3674,8 @@ _dump_queue_on_threshold (GstRtpJitterBuffer *jitterbuffer, guint16 seqnum,
         GST_TIME_ARGS (pts_diff));
     rtp_jitter_buffer_flush (priv->jbuf, NULL, NULL);
     rtp_timer_queue_remove_all (priv->timers);
-    insert_lost_event (jitterbuffer, first_seqnum, num_packets, first_pts,
-        pts_diff, 0);
+    insert_lost_event (jitterbuffer, first_seqnum, num_packets,
+        apply_offset (jitterbuffer, first_pts), pts_diff, 0);
     ret = TRUE;
   }
 

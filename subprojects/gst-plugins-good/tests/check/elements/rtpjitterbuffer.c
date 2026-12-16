@@ -4741,6 +4741,44 @@ GST_START_TEST (test_dump_queue_threshold_video_loss_measured_from_head)
 
 GST_END_TEST;
 
+GST_START_TEST (test_dump_queue_threshold_lost_event_has_ts_offset)
+{
+  GstHarness *h = gst_harness_new ("rtpjitterbuffer");
+  const gint64 ts_offset = 50 * GST_MSECOND;
+  GstBuffer *buf;
+  guint16 seqnum_org, seqnum;
+  gint i;
+
+  g_object_set (h->element, "do-lost", TRUE, "dump-queue-threshold", 1000,
+      NULL);
+  seqnum = seqnum_org = construct_deterministic_initial_state (h, 100);
+  /* delay the output, as rtpbin does to synchronise streams */
+  g_object_set (h->element, "ts-offset", ts_offset, NULL);
+
+  /* stall the jitterbuffer with gaps, as in
+     test_dump_queue_threshold_with_lost_packets, until it dumps */
+  for (i = 0; i < 28; i++) {
+    seqnum += 2;
+    fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h,
+            generate_test_buffer (seqnum)));
+  }
+
+  /* the lost event is offset like the buffers around it */
+  verify_lost_event (h, seqnum_org,
+      seqnum_org * TEST_BUF_DURATION + ts_offset,
+      (seqnum - seqnum_org) * TEST_BUF_DURATION);
+
+  buf = gst_harness_pull (h);
+  fail_unless_equals_int (seqnum, get_rtp_seq_num (buf));
+  fail_unless_equals_uint64 (seqnum * TEST_BUF_DURATION + ts_offset,
+      GST_BUFFER_PTS (buf));
+  gst_buffer_unref (buf);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 static Suite *
 rtpjitterbuffer_suite (void)
 {
@@ -4857,6 +4895,7 @@ rtpjitterbuffer_suite (void)
   tcase_add_test (tc_chain, test_dump_queue_threshold_video_loss_not_dumped);
   tcase_add_test (tc_chain,
       test_dump_queue_threshold_video_loss_measured_from_head);
+  tcase_add_test (tc_chain, test_dump_queue_threshold_lost_event_has_ts_offset);
 
   return s;
 }
