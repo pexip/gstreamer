@@ -495,6 +495,7 @@ struct _GstRtpJitterBufferPrivate
   GstClockTimeDiff avg_clock_diff;
   guint64 latency_ext_rtptime;
   guint64 latency_last_sender_time;
+  guint32 latency_last_seqnum;
   guint64 instant_max_jitter_top;
   guint64 instant_max_jitter_bottom;
   guint64 etimatied_max_jitter_top;
@@ -1360,6 +1361,7 @@ gst_rtp_jitter_buffer_init (GstRtpJitterBuffer * jitterbuffer)
   priv->avg_clock_diff = -1;
   priv->latency_ext_rtptime = -1;
   priv->latency_last_sender_time = -1;
+  priv->latency_last_seqnum = -1;
   priv->instant_max_jitter_top = 0;
   priv->instant_max_jitter_bottom = 0;
   priv->etimatied_max_jitter_top = 0;
@@ -2011,6 +2013,7 @@ gst_rtp_jitter_buffer_flush_stop (GstRtpJitterBuffer * jitterbuffer)
   priv->avg_clock_diff = -1;
   priv->latency_ext_rtptime = -1;
   priv->latency_last_sender_time = -1;
+  priv->latency_last_seqnum = -1;
   priv->instant_max_jitter_top = 0;
   priv->instant_max_jitter_bottom = 0;
   priv->etimatied_max_jitter_top = 0;
@@ -3158,7 +3161,7 @@ max_jitter_estimation (guint64 jitter, guint64 * short_estimation,
 #define MAX_CLOCK_DIFF_STEP GST_SECOND
 static void
 estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
-    guint32 rtptime)
+    guint32 rtptime, guint16 seqnum)
 {
   gint64 jitter = 0;
   GstClockTimeDiff clock_diff = 0;
@@ -3185,6 +3188,7 @@ estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
   if (priv->avg_clock_diff == -1) {
     priv->avg_clock_diff = clock_diff;
     priv->latency_last_sender_time = sender_time;
+    priv->latency_last_seqnum = seqnum;
     return;
   }
 
@@ -3194,17 +3198,22 @@ estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
    * one step must not be counted as jitter itself. Telling a restart apart
    * takes both halves: a packet that merely turns up late moves clock_diff on
    * its own and stays jitter however large, while a sender that pauses and
-   * resumes moves the rtptime on its own and needs no rebase at all. */
+   * resumes moves the rtptime on its own and needs no rebase at all. The
+   * seqnum step tells the two apart in the log: about 1 when the sender clock
+   * jumped, larger when packets are missing. */
   if (ABS (clock_diff - priv->avg_clock_diff) > MAX_CLOCK_DIFF_STEP &&
       ABS ((gint64) sender_time - (gint64) priv->latency_last_sender_time) >
       MAX_CLOCK_DIFF_STEP) {
     GST_WARNING_OBJECT (jitterbuffer,
         "clock diff step of %" GST_STIME_FORMAT " with a sender time step of %"
-        GST_STIME_FORMAT ", rebase latency estimation",
+        GST_STIME_FORMAT " and a seqnum step of %+d, rebase latency estimation",
         GST_STIME_ARGS (clock_diff - priv->avg_clock_diff),
         GST_STIME_ARGS ((gint64) sender_time -
-            (gint64) priv->latency_last_sender_time));
+            (gint64) priv->latency_last_sender_time),
+        gst_rtp_buffer_compare_seqnum ((guint16) priv->latency_last_seqnum,
+            seqnum));
     priv->latency_last_sender_time = sender_time;
+    priv->latency_last_seqnum = seqnum;
     priv->avg_clock_diff = clock_diff;
     return;
   }
@@ -3223,6 +3232,7 @@ estimate_latency (GstRtpJitterBuffer * jitterbuffer, GstClockTime dts,
   elapsed = MIN (elapsed, LATENCY_ESTIMATION_MAX_ELAPSED);
   steps = (gdouble) elapsed / LATENCY_ESTIMATION_STEP;
   priv->latency_last_sender_time = sender_time;
+  priv->latency_last_seqnum = seqnum;
 
   /* By averaging clock_diff we getting  (Cd + D) + Jm
    * where 'Jm' is mean of the jitter */
@@ -3625,8 +3635,10 @@ _dump_queue_on_threshold (GstRtpJitterBuffer *jitterbuffer, guint16 seqnum,
   GstRtpJitterBufferPrivate *priv = jitterbuffer->priv;
   gboolean ret = FALSE;
   RTPJitterBufferItem *first;
-  GstClockTime first_pts;
+  GstClockTime first_pts, head_pts;
   guint16 first_seqnum;
+  gint missing;
+  gboolean extrapolated = FALSE;
   GstClockTime pts_diff, threshold;
 
   first = rtp_jitter_buffer_peek (priv->jbuf);
@@ -3641,7 +3653,9 @@ _dump_queue_on_threshold (GstRtpJitterBuffer *jitterbuffer, guint16 seqnum,
     first_seqnum = first->seqnum;
   else
     first_seqnum = priv->next_out_seqnum;
-  first_pts = first->pts;
+  first_pts = head_pts = first->pts;
+  missing = MAX (0, gst_rtp_buffer_compare_seqnum (first_seqnum,
+          first->seqnum));
 
   /* special case where we have missing packets between the last we pushed,
      and the first we have in the queue. The packet spacing is measured
@@ -3650,13 +3664,12 @@ _dump_queue_on_threshold (GstRtpJitterBuffer *jitterbuffer, guint16 seqnum,
      the frame interval, and a frame has several packets, so start from the
      first queued packet instead, as
      gst_rtp_jitter_buffer_handle_missing_packets() does. */
-  if (gst_rtp_buffer_compare_seqnum (first_seqnum, first->seqnum) > 0
-      && priv->equidistant > 0 && priv->packet_spacing > 0) {
-    guint16 gap = first->seqnum - first_seqnum;
-    GstClockTime gap_time = gap * priv->packet_spacing;
+  if (missing > 0 && priv->equidistant > 0 && priv->packet_spacing > 0) {
+    GstClockTime gap_time = missing * priv->packet_spacing;
     /* we subtract the packet spacing "gap" times, to estimate the pts
        of the missing packet */
     first_pts -= MIN (first_pts, gap_time);
+    extrapolated = TRUE;
   }
 
   if (first_pts > pts)
@@ -3675,8 +3688,11 @@ _dump_queue_on_threshold (GstRtpJitterBuffer *jitterbuffer, guint16 seqnum,
 
     GST_ERROR_OBJECT (jitterbuffer,
         "Dumping all buffers, from #%u to #%u, with a length of %"
-        GST_TIME_FORMAT, first_seqnum, first_seqnum + seqnum_diff,
-        GST_TIME_ARGS (pts_diff));
+        GST_TIME_FORMAT ": %d missing in front of the queue head (%s), %"
+        GST_TIME_FORMAT " queued", first_seqnum, prev_seqnum,
+        GST_TIME_ARGS (pts_diff), missing,
+        extrapolated ? "extrapolated" : "not extrapolated",
+        GST_TIME_ARGS (pts > head_pts ? pts - head_pts : 0));
     rtp_jitter_buffer_flush (priv->jbuf, NULL, NULL);
     rtp_timer_queue_remove_all (priv->timers);
     /* Before the first packet has left, the output waits for the DEADLINE
@@ -3828,7 +3844,7 @@ gst_rtp_jitter_buffer_chain (GstPad * pad, GstObject * parent,
 
   if (!is_rtx && !is_ulpfec) {
     calculate_jitter (jitterbuffer, dts, rtptime);
-    estimate_latency (jitterbuffer, dts, rtptime);
+    estimate_latency (jitterbuffer, dts, rtptime, seqnum);
   }
 
   if (priv->seqnum_base != -1) {
