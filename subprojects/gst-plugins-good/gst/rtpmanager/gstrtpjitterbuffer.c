@@ -3645,13 +3645,6 @@ _dump_queue_on_threshold (GstRtpJitterBuffer *jitterbuffer, guint16 seqnum,
   gboolean extrapolated = FALSE;
   GstClockTime pts_diff, threshold;
 
-  /* The lost event of a dump covers the queue up to the arriving packet, so
-     only a packet newer than everything queued can dump it. The chain
-     function moved next_in_seqnum past such a packet; a reordered one is
-     queued normally. */
-  if (priv->next_in_seqnum != ((seqnum + 1) & 0xffff))
-    return ret;
-
   first = rtp_jitter_buffer_peek (priv->jbuf);
 
   if (first == NULL || first->pts == GST_CLOCK_TIME_NONE || pts == GST_CLOCK_TIME_NONE)
@@ -4101,7 +4094,10 @@ gst_rtp_jitter_buffer_chain (GstPad * pad, GstObject * parent,
     drop_msg = _drop_on_latency (jitterbuffer);
   }
 
-  if (priv->dump_queue_threshold_ms > 0) {
+  /* The lost event of a dump covers the queue up to the arriving packet, so
+     only a packet that advances the input, newer than everything queued, can
+     dump it. A reordered or duplicate packet is handled normally. */
+  if (priv->dump_queue_threshold_ms > 0 && do_next_seqnum) {
     gboolean dumped = _dump_queue_on_threshold (jitterbuffer, seqnum, pts);
     if (dumped) {
       /* when dumping, all the timers are invalidated */

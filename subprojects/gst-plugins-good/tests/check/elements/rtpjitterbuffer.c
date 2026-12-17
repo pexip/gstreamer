@@ -4940,6 +4940,42 @@ GST_START_TEST (test_dump_queue_threshold_ignores_reordered_packet)
 
 GST_END_TEST;
 
+GST_START_TEST (test_dump_queue_threshold_ignores_duplicate_packet)
+{
+  GstHarness *h = gst_harness_new ("rtpjitterbuffer");
+  /* the threshold on top of the default latency of 200 ms */
+  const guint dump_ms = 1000 + 200;
+  gint i;
+
+  g_object_set (h->element, "do-lost", TRUE, "dump-queue-threshold", 1000,
+      NULL);
+  gst_harness_set_src_caps (h, generate_caps ());
+  /* drop GstEventStreamStart & GstEventCaps & GstEventSegment */
+  for (i = 0; i < 3; i++)
+    gst_event_unref (gst_harness_pull_event (h));
+
+  /* #100 and #101 wait for the DEADLINE timer when a duplicate of #101
+     arrives with a timestamp the threshold later, as if the timestamp
+     calculation had been rebased in between. A duplicate does not advance
+     the input, so it must not dump the queue */
+  fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h,
+          generate_test_buffer_full (0, 100, 0)));
+  fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h,
+          generate_test_buffer_full (TEST_BUF_DURATION, 101,
+              TEST_RTP_TS_DURATION)));
+  fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h,
+          generate_test_buffer_full (dump_ms * GST_MSECOND, 101,
+              dump_ms * TEST_BUF_CLOCK_RATE / 1000)));
+  fail_unless (verify_jb_stats (h->element,
+          gst_structure_new ("application/x-rtp-jitterbuffer-stats",
+              "num-lost", G_TYPE_UINT64, (guint64) 0,
+              "num-duplicates", G_TYPE_UINT64, (guint64) 1, NULL)));
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_dump_queue_threshold_lost_event_with_negative_ts_offset)
 {
   GstHarness *h = gst_harness_new ("rtpjitterbuffer");
@@ -5108,6 +5144,7 @@ rtpjitterbuffer_suite (void)
       test_dump_queue_threshold_with_lost_packets_across_wrap);
   tcase_add_test (tc_chain, test_dump_queue_threshold_before_first_packet_out);
   tcase_add_test (tc_chain, test_dump_queue_threshold_ignores_reordered_packet);
+  tcase_add_test (tc_chain, test_dump_queue_threshold_ignores_duplicate_packet);
   tcase_add_test (tc_chain,
       test_dump_queue_threshold_lost_event_with_negative_ts_offset);
 
