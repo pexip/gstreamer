@@ -3702,6 +3702,7 @@ _dump_queue_on_threshold (GstRtpJitterBuffer *jitterbuffer, guint16 seqnum,
     guint16 prev_seqnum = seqnum - 1;
     guint16 seqnum_diff = prev_seqnum - first_seqnum;
     guint num_packets = seqnum_diff + 1;
+    GstClockTime start;
 
     GST_ERROR_OBJECT (jitterbuffer,
         "Dumping all buffers, from #%u to #%u, with a length of %"
@@ -3717,8 +3718,11 @@ _dump_queue_on_threshold (GstRtpJitterBuffer *jitterbuffer, guint16 seqnum,
        instead. */
     if (priv->next_out_seqnum == -1)
       priv->next_out_seqnum = first_seqnum;
-    insert_lost_event (jitterbuffer, first_seqnum, num_packets,
-        apply_offset (jitterbuffer, first_pts), pts_diff, 0);
+    /* Offset both ends: a negative ts-offset can clip the start at 0, and
+       the event must still end where the arriving packet starts */
+    start = apply_offset (jitterbuffer, first_pts);
+    insert_lost_event (jitterbuffer, first_seqnum, num_packets, start,
+        apply_offset (jitterbuffer, pts) - start, 0);
     ret = TRUE;
   }
 

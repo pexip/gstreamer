@@ -4940,6 +4940,51 @@ GST_START_TEST (test_dump_queue_threshold_ignores_reordered_packet)
 
 GST_END_TEST;
 
+GST_START_TEST (test_dump_queue_threshold_lost_event_with_negative_ts_offset)
+{
+  GstHarness *h = gst_harness_new ("rtpjitterbuffer");
+  const gint64 ts_offset = -300 * GST_MSECOND;
+  GstBuffer *buf;
+  guint16 seqnum;
+  gint i;
+
+  /* test_dump_queue_threshold with a negative ts-offset, which moves the
+     start of the stream before 0, where apply_offset() clips it */
+  gst_harness_set_blocking_push_mode (h);
+  g_object_set (h->element, "do-lost", TRUE, "dump-queue-threshold", 800, NULL);
+  seqnum = construct_deterministic_initial_state (h, 200);
+  fail_unless_equals_int (seqnum, 11);
+  g_object_set (h->element, "ts-offset", ts_offset, NULL);
+
+  /* #11 is blocked going out, and #62 dumps #12 to #61 */
+  fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h,
+          generate_test_buffer (seqnum)));
+  seqnum++;
+  while (gst_harness_buffers_received (h) < 12)
+    g_thread_yield ();
+  for (i = 0; i < 51; i++) {
+    fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h,
+            generate_test_buffer (seqnum)));
+    seqnum++;
+  }
+
+  buf = gst_harness_pull (h);
+  fail_unless_equals_int (11, get_rtp_seq_num (buf));
+  gst_buffer_unref (buf);
+
+  /* The lost event starts at 240 ms - 300 ms, clipped to 0, and ends where
+     #62 starts, at 1240 ms - 300 ms */
+  verify_lost_event (h, 12, 0, 940 * GST_MSECOND);
+  buf = gst_harness_pull (h);
+  fail_unless_equals_int (62, get_rtp_seq_num (buf));
+  fail_unless_equals_uint64 (940 * GST_MSECOND, GST_BUFFER_PTS (buf));
+  gst_buffer_unref (buf);
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 static Suite *
 rtpjitterbuffer_suite (void)
 {
@@ -5063,6 +5108,8 @@ rtpjitterbuffer_suite (void)
       test_dump_queue_threshold_with_lost_packets_across_wrap);
   tcase_add_test (tc_chain, test_dump_queue_threshold_before_first_packet_out);
   tcase_add_test (tc_chain, test_dump_queue_threshold_ignores_reordered_packet);
+  tcase_add_test (tc_chain,
+      test_dump_queue_threshold_lost_event_with_negative_ts_offset);
 
   return s;
 }
