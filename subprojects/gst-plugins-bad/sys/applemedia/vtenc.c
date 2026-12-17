@@ -2248,7 +2248,7 @@ gst_vtenc_encode_frame (GstVTEnc * self, GstVideoCodecFrame * frame)
           self->video_info.width, self->video_info.height,
           pixel_format_type,
           frame,
-          GST_VIDEO_FRAME_SIZE (&vframe->videoframe),
+          0,
           num_planes,
           plane_base_addresses,
           plane_widths,

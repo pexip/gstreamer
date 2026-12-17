@@ -571,9 +571,10 @@ _enqueue_sample (GstAVSampleVideoSink * av_sink, GstBuffer *buf)
         GST_VIDEO_INFO_WIDTH (&v_frame->info),
         GST_VIDEO_INFO_HEIGHT (&v_frame->info),
         _cv_pixel_format_type_from_video_format (GST_VIDEO_INFO_FORMAT (&v_frame->info)),
-         /* have to put something for these two parameters otherwise
-          * the callback is not called resulting in a big leak */
-        v_frame, v_frame->info.size,
+        /* dataPtr must be non-NULL so older macOS invokes the release callback;
+         * dataSize must be 0 because macOS 27.3+ validates that every plane
+         * lies within [dataPtr, dataPtr + dataSize). */
+        v_frame, 0,
         GST_VIDEO_INFO_N_PLANES (&v_frame->info), v_frame->data,
         widths, heights, strides,
         (CVPixelBufferReleasePlanarBytesCallback) _unmap_planar_frame,
