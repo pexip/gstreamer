@@ -641,7 +641,12 @@ rewrite_header_extensions (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp,
         if (rtx->rid_repaired) {
           guint8 write_id = gst_rtp_header_extension_get_id (rtx->rid_stream);
           gssize written;
+          gsize room;
           char *rid;
+
+          if (write_offset + hdr_unit_bytes >= size)
+            goto copy_as_is;
+          room = size - write_offset - hdr_unit_bytes;
 
           g_object_get (rtx->rid_repaired, "rid", &rid, NULL);
           g_object_set (rtx->rid_stream, "rid", rid, NULL);
@@ -650,11 +655,10 @@ rewrite_header_extensions (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp,
           written =
               gst_rtp_header_extension_write (rtx->rid_stream, rtp->buffer,
               ext_flags, rtx->dummy_writable,
-              &dest[write_offset + hdr_unit_bytes],
-              size - write_offset - hdr_unit_bytes);
+              &dest[write_offset + hdr_unit_bytes], room);
           GST_TRACE_OBJECT (rtx->rid_repaired, "wrote %" G_GSSIZE_FORMAT,
               written);
-          if (written <= 0) {
+          if (written <= 0 || (gsize) written > room) {
             GST_WARNING_OBJECT (rtx, "Failed to rewrite RID for RTX");
             goto copy_as_is;
           } else {
@@ -677,6 +681,8 @@ rewrite_header_extensions (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp,
          * of the rtx ssrc from the original ssrc.  This may add extra data to
          * the header extension space that needs to be accounted for.
          */
+        if (write_offset + read_len + hdr_unit_bytes > size)
+          goto copy_as_is;
         memcpy (&dest[write_offset],
             &pdata[read_offset - hdr_unit_bytes], read_len + hdr_unit_bytes);
         write_offset += read_len + hdr_unit_bytes;
@@ -687,6 +693,8 @@ rewrite_header_extensions (GstRtpRtxReceive * rtx, GstRTPBuffer * rtp,
 
     /* subtract the ext header */
     wordlen = write_offset / 4 + ((write_offset % 4) ? 1 : 0);
+    if (wordlen * 4 > size)
+      goto copy_as_is;
 
     /* wordlen in the ext data doesn't include the 4-byte header */
     GST_WRITE_UINT16_BE (dest + 2, wordlen - 1);

@@ -128,6 +128,12 @@ gst_rtp_header_extension_repaired_stream_id_write (GstRTPHeaderExtension
     len = 0;
     goto out;
   }
+  if (len > size) {
+    GST_WARNING_OBJECT (self, "rid of size %" G_GSIZE_FORMAT " does not "
+        "fit in %" G_GSIZE_FORMAT " bytes", len, size);
+    GST_OBJECT_UNLOCK (ext);
+    return -1;
+  }
   if (len > 0) {
     GST_LOG_OBJECT (self, "writing rid \'%s\'", self->rid);
     memcpy (data, self->rid, len);
@@ -138,6 +144,8 @@ out:
   return len;
 }
 
+static gboolean validate_rid (const char *rid);
+
 static gboolean
 gst_rtp_header_extension_repaired_stream_id_read (GstRTPHeaderExtension
     * ext, GstRTPHeaderExtensionFlags read_flags, const guint8 * data,
@@ -146,9 +154,10 @@ gst_rtp_header_extension_repaired_stream_id_read (GstRTPHeaderExtension
   GstRTPHeaderExtensionRepairedStreamId *self =
       GST_RTP_HEADER_EXTENSION_REPAIRED_STREAM_ID (ext);
   gboolean notify = FALSE;
+  gchar *value;
 
   if (!data || size == 0)
-    return TRUE;
+    return FALSE;
 
   if (read_flags & GST_RTP_HEADER_EXTENSION_ONE_BYTE && (size < 1 || size > 16)) {
     GST_ERROR_OBJECT (ext,
@@ -156,13 +165,21 @@ gst_rtp_header_extension_repaired_stream_id_read (GstRTPHeaderExtension
     return FALSE;
   }
 
+  value = g_strndup ((const char *) data, size);
+  if (strlen (value) != size || !validate_rid (value)) {
+    GST_WARNING_OBJECT (ext, "invalid rid in header extension");
+    g_free (value);
+    return FALSE;
+  }
+
   GST_OBJECT_LOCK (self);
-  if (!self->rid || strncmp ((const char *) data, self->rid, size) != 0) {
+  if (g_strcmp0 (self->rid, value) != 0) {
     g_clear_pointer (&self->rid, g_free);
-    self->rid = g_strndup ((const char *) data, size);
+    self->rid = g_steal_pointer (&value);
     notify = TRUE;
   }
   GST_OBJECT_UNLOCK (self);
+  g_free (value);
 
   if (notify)
     g_object_notify ((GObject *) self, "rid");
