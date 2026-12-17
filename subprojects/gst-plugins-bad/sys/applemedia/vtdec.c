@@ -231,6 +231,8 @@ gst_vtdec_start (GstVideoDecoder * decoder)
 
   vtdec->is_flushing = FALSE;
   vtdec->is_draining = FALSE;
+  vtdec->output_loop_stopped = FALSE;
+  vtdec->output_thread = NULL;
   vtdec->downstream_ret = GST_FLOW_OK;
   vtdec->reorder_queue = gst_vec_deque_new (0);
 
@@ -259,8 +261,10 @@ gst_vtdec_stop (GstVideoDecoder * decoder)
 
   GST_DEBUG_OBJECT (vtdec, "stop");
 
+  GST_VIDEO_DECODER_STREAM_LOCK (vtdec);
   gst_vtdec_drain_decoder (GST_VIDEO_DECODER_CAST (vtdec), TRUE);
   vtdec->downstream_ret = GST_FLOW_FLUSHING;
+  GST_VIDEO_DECODER_STREAM_UNLOCK (vtdec);
 
   while ((frame = gst_vec_deque_pop_head (vtdec->reorder_queue))) {
     gst_video_decoder_release_frame (decoder, frame);
@@ -305,12 +309,16 @@ gst_vtdec_output_loop (GstVtdec * vtdec)
   GstVideoDecoder *decoder = GST_VIDEO_DECODER (vtdec);
 
   g_mutex_lock (&vtdec->queue_mutex);
+  vtdec->output_thread = g_thread_self ();
   while (gst_vec_deque_is_empty (vtdec->reorder_queue)
       && !vtdec->pause_task && !vtdec->is_flushing && !vtdec->is_draining) {
     g_cond_wait (&vtdec->queue_cond, &vtdec->queue_mutex);
   }
 
   if (vtdec->pause_task) {
+    vtdec->output_thread = NULL;
+    vtdec->output_loop_stopped = TRUE;
+    g_cond_broadcast (&vtdec->queue_cond);
     g_mutex_unlock (&vtdec->queue_mutex);
     gst_pad_pause_task (GST_VIDEO_DECODER_SRC_PAD (decoder));
     return;
@@ -324,7 +332,7 @@ gst_vtdec_output_loop (GstVtdec * vtdec)
 
     frame = gst_vec_deque_pop_head (vtdec->reorder_queue);
     is_flushing = vtdec->is_flushing;
-    g_cond_signal (&vtdec->queue_cond);
+    g_cond_broadcast (&vtdec->queue_cond);
     g_mutex_unlock (&vtdec->queue_mutex);
 
     /* we need to check this in case dpb_size=0 (jpeg for
@@ -357,6 +365,7 @@ gst_vtdec_output_loop (GstVtdec * vtdec)
       break;
   }
 
+  vtdec->output_thread = NULL;
   g_mutex_unlock (&vtdec->queue_mutex);
   GST_VIDEO_DECODER_STREAM_LOCK (vtdec);
 
@@ -373,7 +382,9 @@ gst_vtdec_output_loop (GstVtdec * vtdec)
     if (vtdec->is_flushing && ret == GST_FLOW_FLUSHING) {
       ret = GST_FLOW_OK;
     }
-    g_cond_signal (&vtdec->queue_cond);
+    if (ret != GST_FLOW_OK)
+      vtdec->output_loop_stopped = TRUE;
+    g_cond_broadcast (&vtdec->queue_cond);
     g_mutex_unlock (&vtdec->queue_mutex);
   }
 
@@ -393,6 +404,12 @@ gst_vtdec_ensure_output_loop (GstVtdec * vtdec)
   GstPad *pad = GST_VIDEO_DECODER_SRC_PAD (vtdec);
   GstTask *task = GST_PAD_TASK (pad);
 
+  if (gst_task_get_state (task) != GST_TASK_STARTED) {
+    g_mutex_lock (&vtdec->queue_mutex);
+    vtdec->output_loop_stopped = FALSE;
+    g_mutex_unlock (&vtdec->queue_mutex);
+  }
+
   return gst_task_resume (task);
 }
 
@@ -401,7 +418,7 @@ gst_vtdec_pause_output_loop (GstVtdec * vtdec)
 {
   g_mutex_lock (&vtdec->queue_mutex);
   vtdec->pause_task = TRUE;
-  g_cond_signal (&vtdec->queue_cond);
+  g_cond_broadcast (&vtdec->queue_cond);
   g_mutex_unlock (&vtdec->queue_mutex);
 
   gst_pad_pause_task (GST_VIDEO_DECODER_SRC_PAD (vtdec));
@@ -476,11 +493,30 @@ gst_vtdec_negotiate (GstVideoDecoder * decoder)
   OSStatus err = noErr;
   GstCapsFeatures *features = NULL;
   gboolean output_textures = FALSE;
+  gboolean defer_negotiate;
 #if defined(APPLEMEDIA_MOLTENVK)
   gboolean output_vulkan = FALSE;
 #endif
 
   vtdec = GST_VTDEC (decoder);
+
+  /* Do not renegotiate from the output loop thread (via finish_frame()) or
+   * while a drain is already in progress on the streaming thread: pushing new
+   * caps ahead of already-decoded frames in reorder_queue leaves their
+   * GstVideoMeta dimensions mismatched with downstream caps, and draining
+   * recursively from the output loop thread cannot flush reorder_queue.
+   * Re-mark RECONFIGURE so the streaming thread negotiates once draining ends. */
+  g_mutex_lock (&vtdec->queue_mutex);
+  defer_negotiate =
+      vtdec->is_draining || vtdec->output_thread == g_thread_self ();
+  g_mutex_unlock (&vtdec->queue_mutex);
+  if (defer_negotiate) {
+    GST_DEBUG_OBJECT (vtdec,
+        "deferring negotiation while draining or on output loop thread");
+    gst_pad_mark_reconfigure (GST_VIDEO_DECODER_SRC_PAD (decoder));
+    return TRUE;
+  }
+
   if (vtdec->session)
     gst_vtdec_drain_decoder (GST_VIDEO_DECODER_CAST (vtdec), FALSE);
 
@@ -722,6 +758,18 @@ gst_vtdec_set_format (GstVideoDecoder * decoder, GstVideoCodecState * state)
     negotiate_now = FALSE;
   }
 
+  /* Drain all in-flight and queued frames for the previous format before
+   * updating video_info/input_state so output_loop never sees new format
+   * metadata while draining old frames. */
+  if (vtdec->session) {
+    GstFlowReturn flow_ret =
+        gst_vtdec_drain_decoder (GST_VIDEO_DECODER_CAST (vtdec), FALSE);
+    if (flow_ret != GST_FLOW_OK && flow_ret != GST_FLOW_FLUSHING)
+      GST_WARNING_OBJECT (vtdec,
+          "Draining decoder before format change returned %s",
+          gst_flow_get_name (flow_ret));
+  }
+
   gst_video_info_from_caps (&vtdec->video_info, state->caps);
 
   if (negotiate_now &&
@@ -785,7 +833,7 @@ gst_vtdec_sink_event (GstVideoDecoder * decoder, GstEvent * event)
 
       g_mutex_lock (&vtdec->queue_mutex);
       vtdec->is_flushing = TRUE;
-      g_cond_signal (&vtdec->queue_cond);
+      g_cond_broadcast (&vtdec->queue_cond);
       g_mutex_unlock (&vtdec->queue_mutex);
       break;
     default:
@@ -1355,7 +1403,7 @@ gst_vtdec_session_output_callback (void *decompression_output_ref_con,
   GST_LOG ("pushed frame %d, queue length %" G_GSIZE_FORMAT,
       frame->decode_frame_number,
       gst_vec_deque_get_length (vtdec->reorder_queue));
-  g_cond_signal (&vtdec->queue_cond);
+  g_cond_broadcast (&vtdec->queue_cond);
   g_mutex_unlock (&vtdec->queue_mutex);
 }
 
@@ -1385,11 +1433,16 @@ gst_vtdec_drain_decoder (GstVideoDecoder * decoder, gboolean flush)
     vtdec->is_flushing = TRUE;
   else
     vtdec->is_draining = TRUE;
-  g_cond_signal (&vtdec->queue_cond);
+  g_cond_broadcast (&vtdec->queue_cond);
   g_mutex_unlock (&vtdec->queue_mutex);
 
   if (!gst_vtdec_ensure_output_loop (vtdec)) {
     GST_ERROR_OBJECT (vtdec, "Output loop failed to resume");
+    if (!flush) {
+      g_mutex_lock (&vtdec->queue_mutex);
+      vtdec->is_draining = FALSE;
+      g_mutex_unlock (&vtdec->queue_mutex);
+    }
     return GST_FLOW_ERROR;
   }
 
@@ -1401,13 +1454,40 @@ gst_vtdec_drain_decoder (GstVideoDecoder * decoder, gboolean flush)
         (int) vt_status);
   }
 
+  /* Wait for the output loop to drain reorder_queue before pausing it;
+   * VTDecompressionSessionWaitForAsynchronousFrames() only waits for
+   * session_output_callback() to enqueue frames, not for output_loop to
+   * push them downstream. */
+  g_mutex_lock (&vtdec->queue_mutex);
+  while (!gst_vec_deque_is_empty (vtdec->reorder_queue) && !vtdec->pause_task
+      && !vtdec->output_loop_stopped
+      && gst_pad_get_task_state (GST_VIDEO_DECODER_SRC_PAD (vtdec)) ==
+      GST_TASK_STARTED) {
+    g_cond_wait (&vtdec->queue_cond, &vtdec->queue_mutex);
+  }
+  g_mutex_unlock (&vtdec->queue_mutex);
+
   gst_vtdec_pause_output_loop (vtdec);
   GST_VIDEO_DECODER_STREAM_LOCK (vtdec);
 
+  if (flush) {
+    GstVideoCodecFrame *frame;
+
+    g_mutex_lock (&vtdec->queue_mutex);
+    while ((frame = gst_vec_deque_pop_head (vtdec->reorder_queue))) {
+      GST_LOG_OBJECT (vtdec, "flushing remaining frame %d",
+          frame->system_frame_number);
+      gst_video_decoder_release_frame (decoder, frame);
+    }
+    g_mutex_unlock (&vtdec->queue_mutex);
+  }
+
   /* Only reset the draining flag here,
    * is_flushing will be reset in sink_event() */
+  g_mutex_lock (&vtdec->queue_mutex);
   if (vtdec->is_draining)
     vtdec->is_draining = FALSE;
+  g_mutex_unlock (&vtdec->queue_mutex);
 
   if (vtdec->downstream_ret == GST_FLOW_OK)
     GST_DEBUG_OBJECT (vtdec, "buffer queue cleaned");
