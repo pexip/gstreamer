@@ -3645,6 +3645,13 @@ _dump_queue_on_threshold (GstRtpJitterBuffer *jitterbuffer, guint16 seqnum,
   gboolean extrapolated = FALSE;
   GstClockTime pts_diff, threshold;
 
+  /* The lost event of a dump covers the queue up to the arriving packet, so
+     only a packet newer than everything queued can dump it. The chain
+     function moved next_in_seqnum past such a packet; a reordered one is
+     queued normally. */
+  if (priv->next_in_seqnum != ((seqnum + 1) & 0xffff))
+    return ret;
+
   first = rtp_jitter_buffer_peek (priv->jbuf);
 
   if (first == NULL || first->pts == GST_CLOCK_TIME_NONE || pts == GST_CLOCK_TIME_NONE)

@@ -4908,6 +4908,38 @@ GST_START_TEST (test_dump_queue_threshold_before_first_packet_out)
 
 GST_END_TEST;
 
+GST_START_TEST (test_dump_queue_threshold_ignores_reordered_packet)
+{
+  GstHarness *h = gst_harness_new ("rtpjitterbuffer");
+  /* the threshold on top of the default latency of 200 ms */
+  const guint dump_ms = 1000 + 200;
+  gint i;
+
+  g_object_set (h->element, "do-lost", TRUE, "dump-queue-threshold", 1000,
+      NULL);
+  gst_harness_set_src_caps (h, generate_caps ());
+  /* drop GstEventStreamStart & GstEventCaps & GstEventSegment */
+  for (i = 0; i < 3; i++)
+    gst_event_unref (gst_harness_pull_event (h));
+
+  /* #101 waits for its DEADLINE timer when #100 arrives, older than the
+     queue head but with a timestamp that is the threshold later. The lost
+     event of a dump covers the queue up to the arriving packet, so only a
+     packet newer than the whole queue can dump it */
+  fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h,
+          generate_test_buffer_full (0, 101, 0)));
+  fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h,
+          generate_test_buffer_full (dump_ms * GST_MSECOND, 100,
+              dump_ms * TEST_BUF_CLOCK_RATE / 1000)));
+  fail_unless (verify_jb_stats (h->element,
+          gst_structure_new ("application/x-rtp-jitterbuffer-stats",
+              "num-lost", G_TYPE_UINT64, (guint64) 0, NULL)));
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 static Suite *
 rtpjitterbuffer_suite (void)
 {
@@ -5030,6 +5062,7 @@ rtpjitterbuffer_suite (void)
   tcase_add_test (tc_chain,
       test_dump_queue_threshold_with_lost_packets_across_wrap);
   tcase_add_test (tc_chain, test_dump_queue_threshold_before_first_packet_out);
+  tcase_add_test (tc_chain, test_dump_queue_threshold_ignores_reordered_packet);
 
   return s;
 }
