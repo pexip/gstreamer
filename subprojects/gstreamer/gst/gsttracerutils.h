@@ -28,6 +28,7 @@
 #include <gst/gstconfig.h>
 #include <gst/gstbin.h>
 #include <gst/gstutils.h>
+#include <gst/gsttracer.h>
 
 G_BEGIN_DECLS
 
@@ -141,11 +142,28 @@ extern GQuark _priv_gst_tracer_quark_table[GST_TRACER_QUARK_MAX + 1];
 typedef struct {
   GObject *tracer;
   GCallback func;
+  GstTracerHookFlags flags;
 } GstTracerHook;
 
 extern gboolean _priv_tracer_enabled;
-/* key are hook-id quarks, values are GstTracerHook */
+/* key are hook-id quarks, values are GstTracerHook. This is where hooks are
+ * registered, hook points dispatch from _priv_tracer_hooks below. */
 extern GHashTable *_priv_tracers;
+
+/* What a hook point has to call, in call order: the hooks registered for it,
+ * newest first, then the hooks registered for all hook points, newest first.
+ * A snapshot is never modified once it is published, a new one replaces it
+ * when a hook is registered, so hook points read it without locking. */
+typedef struct {
+  guint n_hooks;
+  /* a hook does not have GST_TRACER_HOOK_FLAG_NO_TIMESTAMP */
+  gboolean needs_ts;
+  GstTracerHook hooks[];
+} GstTracerHookSnapshot;
+
+/* indexed by GstTracerQuarkId, NULL when no hook is registered for the hook
+ * point. Read it with g_atomic_pointer_get(), see gsttracerutils.c */
+extern GstTracerHookSnapshot *_priv_tracer_hooks[GST_TRACER_QUARK_MAX];
 
 #define GST_TRACER_IS_ENABLED (_priv_tracer_enabled)
 
@@ -154,31 +172,28 @@ extern GHashTable *_priv_tracers;
 
 /* tracing hooks */
 
-#define GST_TRACER_ARGS h->tracer, ts
+/* @key must be GST_TRACER_QUARK(<hook point>): it is a member of the quark
+ * table, and its position in the table is the index of the hook point.
+ * The clock is only read if a hook wants the timestamp, and the others get
+ * GST_CLOCK_TIME_NONE. */
+#define GST_TRACER_ARGS h->tracer, \
+    ((h->flags & GST_TRACER_HOOK_FLAG_NO_TIMESTAMP) ? GST_CLOCK_TIME_NONE : ts)
 #define GST_TRACER_DISPATCH(key,type,args) G_STMT_START{ \
-  if (GST_TRACER_IS_ENABLED) {                                         \
-    GList *__l, *__nl, *__n;                                           \
-    GstTracerHook *h;                                                  \
-    __l = g_hash_table_lookup (_priv_tracers, GINT_TO_POINTER (key));  \
-    __nl = g_hash_table_lookup (_priv_tracers, NULL);                  \
-    if (__l || __nl) {                                                 \
-      GstClockTime ts = GST_TRACER_TS;                                 \
-      for (__n = __l; __n; __n = g_list_next (__n)) {                  \
-        h = (GstTracerHook *) __n->data;                               \
-        ((type)(h->func)) args;                                        \
-      }                                                                \
-      for (__n = __nl; __n; __n = g_list_next (__n)) {                 \
-        h = (GstTracerHook *) __n->data;                               \
-        ((type)(h->func)) args;                                        \
-      }                                                                \
-    }                                                                  \
+  GstTracerHookSnapshot *__s = g_atomic_pointer_get (                  \
+      &_priv_tracer_hooks[&(key) - _priv_gst_tracer_quark_table]);     \
+  if (__s) {                                                           \
+    GstClockTime ts = __s->needs_ts ? GST_TRACER_TS :                  \
+        GST_CLOCK_TIME_NONE;                                           \
+    GstTracerHook *h = __s->hooks, *__e = __s->hooks + __s->n_hooks;  \
+    for (; h != __e; h++)                                              \
+      ((type)(h->func)) args;                                          \
   }                                                                    \
 }G_STMT_END
 
 /* Compile-time tracer hook categories.
  *
- * Every hook point is gated by GST_TRACER_IS_ENABLED at runtime, but even the
- * dispatch itself (two hashtable lookups, plus a clock read when a hook is
+ * Every hook point is gated at runtime by the hooks registered for it, but
+ * even the dispatch itself (reading them, plus a clock read when a hook is
  * listened to) is measurable when any tracer is active, because the hottest
  * hooks run per buffer or per object handoff.  Each dispatch site therefore
  * belongs to a named category, and a build that never traces a given category
