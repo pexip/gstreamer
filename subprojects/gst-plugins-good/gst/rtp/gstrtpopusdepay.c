@@ -249,6 +249,49 @@ reject_caps:
   return FALSE;
 }
 
+/* The duration of an Opus packet from its TOC byte and, for code 3, its frame
+ * count byte (RFC 6716, section 3.1), or GST_CLOCK_TIME_NONE */
+static GstClockTime
+gst_rtp_opus_depay_packet_duration (const guint8 * data, guint size)
+{
+  /* 2.5 ms units of the frame sizes of each mode */
+  static const guint silk[] = { 4, 8, 16, 24 };
+  static const guint hybrid[] = { 4, 8 };
+  static const guint celt[] = { 1, 2, 4, 8 };
+  guint config, frames, units;
+
+  if (size < 1)
+    return GST_CLOCK_TIME_NONE;
+
+  config = data[0] >> 3;
+  if (config < 12)
+    units = silk[config & 3];
+  else if (config < 16)
+    units = hybrid[config & 1];
+  else
+    units = celt[config & 3];
+
+  switch (data[0] & 3) {
+    case 0:
+      frames = 1;
+      break;
+    case 1:
+    case 2:
+      frames = 2;
+      break;
+    default:
+      if (size < 2)
+        return GST_CLOCK_TIME_NONE;
+      frames = data[1] & 0x3f;
+      break;
+  }
+
+  /* A packet has at most 120 ms */
+  if (frames == 0 || frames * units > 48)
+    return GST_CLOCK_TIME_NONE;
+  return frames * units * 5 * GST_MSECOND / 2;
+}
+
 static GstBuffer *
 gst_rtp_opus_depay_process (GstRTPBaseDepayload * depayload,
     GstRTPBuffer * rtp_buffer)
@@ -256,6 +299,13 @@ gst_rtp_opus_depay_process (GstRTPBaseDepayload * depayload,
   GstBuffer *outbuf;
 
   outbuf = gst_rtp_buffer_get_payload_buffer (rtp_buffer);
+
+  /* A packet from the network has no duration, and downstream, such as an
+   * rtpmux with skip-lost-seqnums, may need it */
+  if (!GST_BUFFER_DURATION_IS_VALID (rtp_buffer->buffer))
+    GST_BUFFER_DURATION (outbuf) =
+        gst_rtp_opus_depay_packet_duration (gst_rtp_buffer_get_payload
+        (rtp_buffer), gst_rtp_buffer_get_payload_len (rtp_buffer));
 
   if (gst_rtp_buffer_get_marker (rtp_buffer))
     GST_BUFFER_FLAG_SET (outbuf, GST_BUFFER_FLAG_RESYNC);

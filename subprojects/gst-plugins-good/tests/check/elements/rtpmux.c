@@ -697,6 +697,153 @@ GST_START_TEST (test_rtpmux_ts_offset_downstream_overrules_upstream)
 
 GST_END_TEST;
 
+static guint16
+_rtp_buffer_get_seq (GstBuffer * buf)
+{
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  guint16 ret;
+  g_assert_true (gst_rtp_buffer_map (buf, GST_MAP_READ, &rtp));
+  ret = gst_rtp_buffer_get_seq (&rtp);
+  gst_rtp_buffer_unmap (&rtp);
+  return ret;
+}
+
+/* A 20 ms packet of the stream at 20 ms * @index */
+static GstBuffer *
+generate_20ms_buffer (guint index, guint ssrc)
+{
+  GstBuffer *buf = generate_test_buffer (index, ssrc);
+  GST_BUFFER_DURATION (buf) = 20 * GST_MSECOND;
+  return buf;
+}
+
+static GstEvent *
+lost_gap (GstClockTime ts, GstClockTime duration)
+{
+  GstEvent *gap = gst_event_new_gap (ts, duration);
+  gst_event_set_gap_flags (gap, GST_GAP_FLAG_MISSING_DATA);
+  return gap;
+}
+
+/* Pushes @buf on @src and returns by how much the sequence number of what
+ * comes out went up since @last, which it updates */
+static guint16
+push_and_get_seq_step (GstHarness * h, GstHarness * src, GstBuffer * buf,
+    guint16 * last)
+{
+  GstBuffer *out;
+  guint16 seq, step;
+
+  fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (src, buf));
+  out = gst_harness_pull (h);
+  seq = _rtp_buffer_get_seq (out);
+  gst_buffer_unref (out);
+  step = seq - *last;
+  *last = seq;
+  return step;
+}
+
+GST_START_TEST (test_rtpmux_skip_lost_seqnums)
+{
+  GstHarness *h = gst_harness_new_with_padnames ("rtpmux", NULL, "src");
+  GstHarness *h0 = gst_harness_new_with_element (h->element, "sink_0", NULL);
+  GstHarness *h1 = gst_harness_new_with_element (h->element, "sink_1", NULL);
+  guint16 last = 0;
+  guint index = 0;
+
+  gst_harness_set_src_caps_str (h0, "application/x-rtp, ssrc=(uint)222222");
+  gst_harness_set_src_caps_str (h1, "application/x-rtp, ssrc=(uint)333333");
+
+  /* Off by default: a lost packet leaves no gap */
+  push_and_get_seq_step (h, h0, generate_20ms_buffer (index++, 222222), &last);
+  fail_unless (gst_harness_push_event (h0, lost_gap (index++ * 20 *
+              GST_MSECOND, 20 * GST_MSECOND)));
+  fail_unless_equals_int (push_and_get_seq_step (h, h0,
+          generate_20ms_buffer (index++, 222222), &last), 1);
+
+  g_object_set (h->element, "skip-lost-seqnums", TRUE, NULL);
+
+  /* One sequence number for each packet that the GAP covers */
+  fail_unless (gst_harness_push_event (h0, lost_gap (index * 20 * GST_MSECOND,
+              20 * GST_MSECOND)));
+  index++;
+  fail_unless_equals_int (push_and_get_seq_step (h, h0,
+          generate_20ms_buffer (index++, 222222), &last), 2);
+  fail_unless (gst_harness_push_event (h0, lost_gap (index * 20 * GST_MSECOND,
+              60 * GST_MSECOND)));
+  index += 3;
+  fail_unless_equals_int (push_and_get_seq_step (h, h0,
+          generate_20ms_buffer (index++, 222222), &last), 4);
+
+  /* At least one, and at most 50 */
+  fail_unless (gst_harness_push_event (h0, lost_gap (index * 20 * GST_MSECOND,
+              GST_MSECOND)));
+  index++;
+  fail_unless_equals_int (push_and_get_seq_step (h, h0,
+          generate_20ms_buffer (index++, 222222), &last), 2);
+  fail_unless (gst_harness_push_event (h0, lost_gap (index * 20 * GST_MSECOND,
+              10 * GST_SECOND)));
+  index += 500;
+  fail_unless_equals_int (push_and_get_seq_step (h, h0,
+          generate_20ms_buffer (index++, 222222), &last), 51);
+
+  /* A GAP that does not mark missing data, such as DTX, skips nothing */
+  fail_unless (gst_harness_push_event (h0,
+          gst_event_new_gap (index * 20 * GST_MSECOND, 20 * GST_MSECOND)));
+  index++;
+  fail_unless_equals_int (push_and_get_seq_step (h, h0,
+          generate_20ms_buffer (index++, 222222), &last), 1);
+
+  /* Nor does the loss of a pad that is not the one being sent */
+  fail_unless (gst_harness_push_event (h1, lost_gap (index * 20 * GST_MSECOND,
+              20 * GST_MSECOND)));
+  fail_unless_equals_int (push_and_get_seq_step (h, h0,
+          generate_20ms_buffer (index++, 222222), &last), 1);
+
+  gst_harness_teardown (h0);
+  gst_harness_teardown (h1);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+/* The loss of the regular pad while the priority pad blocks it skips nothing,
+ * as its packet would have been dropped, but once the priority pad is done it
+ * does, though the priority pad sent the last packet */
+GST_START_TEST (test_rtpdtmfmux_skip_lost_seqnums)
+{
+  GstHarness *h = gst_harness_new_with_padnames ("rtpdtmfmux", NULL, "src");
+  GstHarness *audio = gst_harness_new_with_element (h->element, "sink_0", NULL);
+  GstHarness *dtmf =
+      gst_harness_new_with_element (h->element, "priority_sink_0", NULL);
+  GstBuffer *buf;
+  guint16 last = 0;
+
+  g_object_set (h->element, "skip-lost-seqnums", TRUE, NULL);
+  gst_harness_set_src_caps_str (audio, "application/x-rtp, ssrc=(uint)222222");
+  gst_harness_set_src_caps_str (dtmf, "application/x-rtp, ssrc=(uint)333333");
+
+  push_and_get_seq_step (h, audio, generate_20ms_buffer (0, 222222), &last);
+
+  /* DTMF blocks the audio until 80 ms */
+  buf = generate_20ms_buffer (1, 333333);
+  GST_BUFFER_DURATION (buf) = 60 * GST_MSECOND;
+  fail_unless_equals_int (push_and_get_seq_step (h, dtmf, buf, &last), 1);
+
+  fail_unless (gst_harness_push_event (audio, lost_gap (40 * GST_MSECOND,
+              20 * GST_MSECOND)));
+  fail_unless (gst_harness_push_event (audio, lost_gap (80 * GST_MSECOND,
+              20 * GST_MSECOND)));
+  fail_unless_equals_int (push_and_get_seq_step (h, audio,
+          generate_20ms_buffer (5, 222222), &last), 2);
+
+  gst_harness_teardown (audio);
+  gst_harness_teardown (dtmf);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 static Suite *
 rtpmux_suite (void)
 {
@@ -726,6 +873,8 @@ rtpmux_suite (void)
 
   tc_chain = tcase_create ("rtpdtmfmux_lock");
   tcase_add_test (tc_chain, test_rtpdtmfmux_lock);
+  tcase_add_test (tc_chain, test_rtpmux_skip_lost_seqnums);
+  tcase_add_test (tc_chain, test_rtpdtmfmux_skip_lost_seqnums);
   suite_add_tcase (s, tc_chain);
 
   return s;

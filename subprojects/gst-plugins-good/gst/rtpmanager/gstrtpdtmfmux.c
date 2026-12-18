@@ -67,6 +67,9 @@ static gboolean gst_rtp_dtmf_mux_accept_buffer_locked (GstRTPMux * rtp_mux,
     GstRTPMuxPadPrivate * padpriv, GstRTPBuffer * rtpbuffer);
 static gboolean gst_rtp_dtmf_mux_src_event (GstRTPMux * rtp_mux,
     GstEvent * event);
+static gboolean gst_rtp_dtmf_mux_accept_lost_gap_locked (GstRTPMux * rtp_mux,
+    GstRTPMuxPadPrivate * padpriv, GstClockTime running_ts,
+    gboolean from_last_pad);
 
 G_DEFINE_TYPE_WITH_CODE (GstRTPDTMFMux, gst_rtp_dtmf_mux, GST_TYPE_RTP_MUX,
     GST_DEBUG_CATEGORY_INIT (gst_rtp_dtmf_mux_debug, "rtpdtmfmux", 0,
@@ -103,6 +106,34 @@ gst_rtp_dtmf_mux_class_init (GstRTPDTMFMuxClass * klass)
       GST_DEBUG_FUNCPTR (gst_rtp_dtmf_mux_change_state);
   gstrtpmux_class->accept_buffer_locked = gst_rtp_dtmf_mux_accept_buffer_locked;
   gstrtpmux_class->src_event = gst_rtp_dtmf_mux_src_event;
+  gstrtpmux_class->accept_lost_gap_locked =
+      gst_rtp_dtmf_mux_accept_lost_gap_locked;
+}
+
+/* A packet that a regular pad lost while a priority pad blocked it would have
+ * been dropped anyway, so no sequence number is skipped for it. Once the
+ * priority pad is done, a regular pad's loss skips one, even though the
+ * priority pad sent the last buffer. */
+static gboolean
+gst_rtp_dtmf_mux_accept_lost_gap_locked (GstRTPMux * rtp_mux,
+    GstRTPMuxPadPrivate * padpriv, GstClockTime running_ts,
+    gboolean from_last_pad)
+{
+  GstRTPDTMFMux *mux = GST_RTP_DTMF_MUX (rtp_mux);
+  GstRTPMuxPadPrivate *last_padpriv;
+
+  if (padpriv->priority)
+    return from_last_pad;
+  if (!GST_CLOCK_TIME_IS_VALID (mux->last_priority_end))
+    return from_last_pad;
+  if (!GST_CLOCK_TIME_IS_VALID (running_ts)
+      || running_ts < mux->last_priority_end)
+    return FALSE;
+  if (from_last_pad)
+    return TRUE;
+
+  last_padpriv = gst_pad_get_element_private (rtp_mux->last_pad);
+  return last_padpriv != NULL && last_padpriv->priority;
 }
 
 static gboolean

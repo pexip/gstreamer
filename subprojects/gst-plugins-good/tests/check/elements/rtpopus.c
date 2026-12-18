@@ -167,6 +167,76 @@ GST_START_TEST (test_depay_to_pay_multichannel)
 
 GST_END_TEST;
 
+static GstClockTime
+depay_duration (GstHarness * h, const guint8 * payload, guint size,
+    GstClockTime duration)
+{
+  static guint16 seqnum = 0;
+  GstBuffer *buf = gst_rtp_buffer_new_allocate (size, 0, 0);
+  GstRTPBuffer rtp = GST_RTP_BUFFER_INIT;
+  GstClockTime out;
+
+  fail_unless (gst_rtp_buffer_map (buf, GST_MAP_WRITE, &rtp));
+  gst_rtp_buffer_set_payload_type (&rtp, 96);
+  gst_rtp_buffer_set_seq (&rtp, seqnum);
+  gst_rtp_buffer_set_timestamp (&rtp, seqnum * 960);
+  seqnum++;
+  memcpy (gst_rtp_buffer_get_payload (&rtp), payload, size);
+  gst_rtp_buffer_unmap (&rtp);
+  GST_BUFFER_DURATION (buf) = duration;
+
+  fail_unless_equals_int (GST_FLOW_OK, gst_harness_push (h, buf));
+  buf = gst_harness_pull (h);
+  out = GST_BUFFER_DURATION (buf);
+  gst_buffer_unref (buf);
+  return out;
+}
+
+/* A packet from the network has no duration, so the depayloader takes it from
+ * the TOC byte (RFC 6716, section 3.1) */
+GST_START_TEST (test_depay_duration_from_toc)
+{
+  GstHarness *h = gst_harness_new ("rtpopusdepay");
+  /* CELT FB 20 ms, one frame */
+  const guint8 celt_20[] = { 0xf8, 0x00 };
+  /* SILK NB 60 ms, two frames */
+  const guint8 silk_120[] = { 0x19, 0x00 };
+  /* hybrid SWB 10 ms, two frames of different sizes */
+  const guint8 hybrid_20[] = { 0x62, 0x01, 0x00 };
+  /* CELT NB 2.5 ms, three frames, code 3 */
+  const guint8 celt_7_5[] = { 0x83, 0x03, 0x00 };
+  /* code 3 without its frame count, and with none */
+  const guint8 no_count[] = { 0xfb };
+  const guint8 zero_frames[] = { 0xfb, 0x00 };
+  /* 3 frames of 60 ms is more than a packet can have */
+  const guint8 too_long[] = { 0x1b, 0x03 };
+
+  gst_harness_set_src_caps_str (h, "application/x-rtp,encoding-name=OPUS,"
+      "media=audio,clock-rate=48000,payload=96");
+
+  fail_unless_equals_uint64 (20 * GST_MSECOND, depay_duration (h, celt_20,
+          sizeof (celt_20), GST_CLOCK_TIME_NONE));
+  fail_unless_equals_uint64 (120 * GST_MSECOND, depay_duration (h, silk_120,
+          sizeof (silk_120), GST_CLOCK_TIME_NONE));
+  fail_unless_equals_uint64 (20 * GST_MSECOND, depay_duration (h, hybrid_20,
+          sizeof (hybrid_20), GST_CLOCK_TIME_NONE));
+  fail_unless_equals_uint64 (7500 * GST_USECOND, depay_duration (h, celt_7_5,
+          sizeof (celt_7_5), GST_CLOCK_TIME_NONE));
+  fail_unless_equals_uint64 (GST_CLOCK_TIME_NONE, depay_duration (h, no_count,
+          sizeof (no_count), GST_CLOCK_TIME_NONE));
+  fail_unless_equals_uint64 (GST_CLOCK_TIME_NONE, depay_duration (h,
+          zero_frames, sizeof (zero_frames), GST_CLOCK_TIME_NONE));
+  fail_unless_equals_uint64 (GST_CLOCK_TIME_NONE, depay_duration (h,
+          too_long, sizeof (too_long), GST_CLOCK_TIME_NONE));
+  /* A duration that the packet came with stays */
+  fail_unless_equals_uint64 (40 * GST_MSECOND, depay_duration (h, celt_20,
+          sizeof (celt_20), 40 * GST_MSECOND));
+
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 GST_START_TEST (test_pay_getcaps)
 {
   GstHarness *h = gst_harness_new ("rtpopuspay");
@@ -268,6 +338,7 @@ rtpopus_suite (void)
   tcase_add_test (tc_chain, test_pay_to_depay_multichannel);
   tcase_add_test (tc_chain, test_depay_to_pay_multichannel);
   tcase_add_test (tc_chain, test_pay_getcaps);
+  tcase_add_test (tc_chain, test_depay_duration_from_toc);
 
   return s;
 }
