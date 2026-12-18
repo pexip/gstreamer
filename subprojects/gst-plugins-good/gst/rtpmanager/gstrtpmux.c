@@ -46,6 +46,13 @@
  * generated, both are encoded into different payload types and muxed together
  * so they can be sent on the same port.
  *
+ * The muxer numbers the packets that it sends one after the other, so a
+ * packet that was lost before it got here leaves no gap in the sequence
+ * numbers, and the receiver neither counts nor conceals the loss. With
+ * #GstRTPMux:skip-lost-seqnums, a GAP event flagged
+ * %GST_GAP_FLAG_MISSING_DATA, as a depayloader sends for a lost packet,
+ * advances the sequence number by the number of packets that it covers.
+ *
  */
 
 #ifdef HAVE_CONFIG_H
@@ -67,12 +74,18 @@ enum
   PROP_TIMESTAMP_OFFSET,
   PROP_SEQNUM_OFFSET,
   PROP_SEQNUM,
-  PROP_SSRC
+  PROP_SSRC,
+  PROP_SKIP_LOST_SEQNUMS
 };
 
 #define DEFAULT_TIMESTAMP_OFFSET -1
 #define DEFAULT_SEQNUM_OFFSET    -1
 #define DEFAULT_SSRC             -1
+#define DEFAULT_SKIP_LOST_SEQNUMS FALSE
+
+/* The most sequence numbers that one GAP skips: 1 s of 20 ms packets. A
+ * larger jump looks to a receiver's jitterbuffer like a new stream. */
+#define MAX_SKIPPED_SEQNUMS_PER_GAP 50
 
 static GstStaticPadTemplate src_factory = GST_STATIC_PAD_TEMPLATE ("src",
     GST_PAD_SRC,
@@ -157,6 +170,23 @@ gst_rtp_mux_class_init (GstRTPMuxClass * klass)
       g_param_spec_uint ("ssrc", "SSRC",
           "The SSRC of the packets (default == random)",
           0, G_MAXUINT, DEFAULT_SSRC,
+          GST_PARAM_MUTABLE_PLAYING | G_PARAM_READWRITE |
+          G_PARAM_STATIC_STRINGS));
+
+  /**
+   * GstRTPMux:skip-lost-seqnums:
+   *
+   * On a GAP event flagged %GST_GAP_FLAG_MISSING_DATA from the pad of the
+   * stream that is being sent, advance the sequence number by the number of
+   * packets that the GAP covers (its duration over that of the last buffer on
+   * the pad, rounded, at least 1 and at most 50), so that the receiver sees
+   * the packets that were lost before they got here.
+   */
+  g_object_class_install_property (G_OBJECT_CLASS (klass),
+      PROP_SKIP_LOST_SEQNUMS, g_param_spec_boolean ("skip-lost-seqnums",
+          "Skip lost sequence numbers",
+          "Skip a sequence number for each packet that a GAP event for "
+          "missing data says was lost upstream", DEFAULT_SKIP_LOST_SEQNUMS,
           GST_PARAM_MUTABLE_PLAYING | G_PARAM_READWRITE |
           G_PARAM_STATIC_STRINGS));
 
@@ -272,6 +302,7 @@ gst_rtp_mux_init (GstRTPMux * rtp_mux)
   rtp_mux->current_ssrc = DEFAULT_SSRC;
   rtp_mux->ts_offset = DEFAULT_TIMESTAMP_OFFSET;
   rtp_mux->seqnum_offset = DEFAULT_SEQNUM_OFFSET;
+  rtp_mux->skip_lost_seqnums = DEFAULT_SKIP_LOST_SEQNUMS;
 
   rtp_mux->last_stop = GST_CLOCK_TIME_NONE;
 }
@@ -292,6 +323,7 @@ gst_rtp_mux_setup_sinkpad (GstRTPMux * rtp_mux, GstPad * sinkpad)
 
 
   gst_segment_init (&padpriv->segment, GST_FORMAT_UNDEFINED);
+  padpriv->last_duration = GST_CLOCK_TIME_NONE;
 
   gst_pad_set_element_private (sinkpad, padpriv);
 
@@ -372,6 +404,9 @@ process_buffer_locked (GstRTPMux * rtp_mux, GstRTPMuxPadPrivate * padpriv,
 
   rtp_mux->seqnum++;
   gst_rtp_buffer_set_seq (rtpbuffer, rtp_mux->seqnum);
+
+  if (padpriv && GST_BUFFER_DURATION_IS_VALID (rtpbuffer->buffer))
+    padpriv->last_duration = GST_BUFFER_DURATION (rtpbuffer->buffer);
 
   gst_rtp_buffer_set_ssrc (rtpbuffer, rtp_mux->current_ssrc);
   gst_rtp_mux_readjust_rtp_timestamp_locked (rtp_mux, padpriv, rtpbuffer);
@@ -862,6 +897,9 @@ gst_rtp_mux_get_property (GObject * object,
     case PROP_SSRC:
       g_value_set_uint (value, rtp_mux->ssrc);
       break;
+    case PROP_SKIP_LOST_SEQNUMS:
+      g_value_set_boolean (value, rtp_mux->skip_lost_seqnums);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -892,10 +930,68 @@ gst_rtp_mux_set_property (GObject * object,
       GST_DEBUG_OBJECT (rtp_mux, "ssrc prop set to %x", rtp_mux->ssrc);
       GST_OBJECT_UNLOCK (rtp_mux);
       break;
+    case PROP_SKIP_LOST_SEQNUMS:
+      GST_OBJECT_LOCK (rtp_mux);
+      rtp_mux->skip_lost_seqnums = g_value_get_boolean (value);
+      GST_OBJECT_UNLOCK (rtp_mux);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
   }
+}
+
+/* With skip-lost-seqnums, step the sequence numbers over the packets that a
+ * GAP for missing data on @pad says were lost before they got here */
+static void
+gst_rtp_mux_skip_lost_seqnums (GstRTPMux * mux, GstPad * pad, GstEvent * event)
+{
+  GstRTPMuxClass *klass = GST_RTP_MUX_GET_CLASS (mux);
+  GstRTPMuxPadPrivate *padpriv;
+  GstClockTime ts, duration, running_ts = GST_CLOCK_TIME_NONE;
+  GstGapFlags flags = 0;
+  gboolean accept;
+  guint64 packets = 1;
+
+  gst_event_parse_gap_flags (event, &flags);
+  if (!(flags & GST_GAP_FLAG_MISSING_DATA))
+    return;
+  gst_event_parse_gap (event, &ts, &duration);
+
+  /* Serialised with the buffers of every pad, which number under it */
+  GST_PAD_STREAM_LOCK (mux->srcpad);
+  GST_OBJECT_LOCK (mux);
+  padpriv = gst_pad_get_element_private (pad);
+  if (!mux->skip_lost_seqnums || padpriv == NULL || mux->last_pad == NULL)
+    goto done;
+
+  if (GST_CLOCK_TIME_IS_VALID (ts)
+      && padpriv->segment.format == GST_FORMAT_TIME)
+    running_ts =
+        gst_segment_to_running_time (&padpriv->segment, GST_FORMAT_TIME, ts);
+  accept = (pad == mux->last_pad);
+  if (klass->accept_lost_gap_locked)
+    accept = klass->accept_lost_gap_locked (mux, padpriv, running_ts, accept);
+  if (!accept) {
+    GST_LOG_OBJECT (pad, "not skipping for a lost packet at %" GST_TIME_FORMAT
+        ", the pad is not the one being sent", GST_TIME_ARGS (running_ts));
+    goto done;
+  }
+
+  if (GST_CLOCK_TIME_IS_VALID (duration)
+      && GST_CLOCK_TIME_IS_VALID (padpriv->last_duration)
+      && padpriv->last_duration > 0)
+    packets = (duration + padpriv->last_duration / 2) / padpriv->last_duration;
+  packets = CLAMP (packets, 1, MAX_SKIPPED_SEQNUMS_PER_GAP);
+
+  mux->seqnum += packets;
+  GST_DEBUG_OBJECT (pad, "skipping %" G_GUINT64_FORMAT " sequence numbers for "
+      "lost packets at %" GST_TIME_FORMAT ", next is %u", packets,
+      GST_TIME_ARGS (running_ts), (guint16) (mux->seqnum + 1));
+
+done:
+  GST_OBJECT_UNLOCK (mux);
+  GST_PAD_STREAM_UNLOCK (mux->srcpad);
 }
 
 static gboolean
@@ -928,6 +1024,9 @@ gst_rtp_mux_sink_event (GstPad * pad, GstObject * parent, GstEvent * event)
       GST_OBJECT_UNLOCK (mux);
       break;
     }
+    case GST_EVENT_GAP:
+      gst_rtp_mux_skip_lost_seqnums (mux, pad, event);
+      break;
     case GST_EVENT_SEGMENT:
     {
       GstRTPMuxPadPrivate *padpriv;
