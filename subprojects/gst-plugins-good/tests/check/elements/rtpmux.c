@@ -827,7 +827,8 @@ GST_END_TEST;
 
 /* The loss of the regular pad while the priority pad blocks it skips nothing,
  * as its packet would have been dropped, but once the priority pad is done it
- * does, though the priority pad sent the last packet */
+ * does, though the priority pad sent the last packet. A GAP across the end of
+ * the priority pad's buffers skips for the packets lost after it. */
 GST_START_TEST (test_rtpdtmfmux_skip_lost_seqnums)
 {
   GstHarness *h = gst_harness_new_with_padnames ("rtpdtmfmux", NULL, "src");
@@ -835,6 +836,7 @@ GST_START_TEST (test_rtpdtmfmux_skip_lost_seqnums)
   GstHarness *dtmf =
       gst_harness_new_with_element (h->element, "priority_sink_0", NULL);
   GstBuffer *buf;
+  GstEvent *gap;
   guint16 last = 0;
 
   g_object_set (h->element, "skip-lost-seqnums", TRUE, NULL);
@@ -854,6 +856,28 @@ GST_START_TEST (test_rtpdtmfmux_skip_lost_seqnums)
               20 * GST_MSECOND)));
   fail_unless_equals_int (push_and_get_seq_step (h, audio,
           generate_20ms_buffer (5, 222222), &last), 2);
+
+  /* One GAP of four packets across the end of the next tone at 180 ms skips
+   * for the two lost after it */
+  buf = generate_20ms_buffer (6, 333333);
+  GST_BUFFER_DURATION (buf) = 60 * GST_MSECOND;
+  fail_unless_equals_int (push_and_get_seq_step (h, dtmf, buf, &last), 1);
+  fail_unless (gst_harness_push_event (audio, lost_gap (140 * GST_MSECOND,
+              80 * GST_MSECOND)));
+  fail_unless_equals_int (push_and_get_seq_step (h, audio,
+          generate_20ms_buffer (11, 222222), &last), 3);
+
+  /* And so does one that carries its number of lost packets, with the tone
+   * ending at 280 ms */
+  buf = generate_20ms_buffer (12, 333333);
+  GST_BUFFER_DURATION (buf) = 40 * GST_MSECOND;
+  fail_unless_equals_int (push_and_get_seq_step (h, dtmf, buf, &last), 1);
+  gap = lost_gap (240 * GST_MSECOND, 80 * GST_MSECOND);
+  gst_structure_set (gst_event_writable_structure (gap), "lost-packets",
+      G_TYPE_UINT, (guint) 4, NULL);
+  fail_unless (gst_harness_push_event (audio, gap));
+  fail_unless_equals_int (push_and_get_seq_step (h, audio,
+          generate_20ms_buffer (16, 222222), &last), 3);
 
   gst_harness_teardown (audio);
   gst_harness_teardown (dtmf);

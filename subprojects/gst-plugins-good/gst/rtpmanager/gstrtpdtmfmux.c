@@ -68,8 +68,8 @@ static gboolean gst_rtp_dtmf_mux_accept_buffer_locked (GstRTPMux * rtp_mux,
 static gboolean gst_rtp_dtmf_mux_src_event (GstRTPMux * rtp_mux,
     GstEvent * event);
 static gboolean gst_rtp_dtmf_mux_accept_lost_gap_locked (GstRTPMux * rtp_mux,
-    GstRTPMuxPadPrivate * padpriv, GstClockTime running_ts,
-    gboolean from_last_pad);
+    GstRTPMuxPadPrivate * padpriv, GstClockTime * running_ts,
+    GstClockTime running_end, gboolean from_last_pad);
 
 G_DEFINE_TYPE_WITH_CODE (GstRTPDTMFMux, gst_rtp_dtmf_mux, GST_TYPE_RTP_MUX,
     GST_DEBUG_CATEGORY_INIT (gst_rtp_dtmf_mux_debug, "rtpdtmfmux", 0,
@@ -113,11 +113,12 @@ gst_rtp_dtmf_mux_class_init (GstRTPDTMFMuxClass * klass)
 /* A packet that a regular pad lost while a priority pad blocked it would have
  * been dropped anyway, so no sequence number is skipped for it. Once the
  * priority pad is done, a regular pad's loss skips one, even though the
- * priority pad sent the last buffer. */
+ * priority pad sent the last buffer. A GAP across the end of the priority
+ * pad's buffers skips only for the packets lost after it. */
 static gboolean
 gst_rtp_dtmf_mux_accept_lost_gap_locked (GstRTPMux * rtp_mux,
-    GstRTPMuxPadPrivate * padpriv, GstClockTime running_ts,
-    gboolean from_last_pad)
+    GstRTPMuxPadPrivate * padpriv, GstClockTime * running_ts,
+    GstClockTime running_end, gboolean from_last_pad)
 {
   GstRTPDTMFMux *mux = GST_RTP_DTMF_MUX (rtp_mux);
   GstRTPMuxPadPrivate *last_padpriv;
@@ -126,9 +127,14 @@ gst_rtp_dtmf_mux_accept_lost_gap_locked (GstRTPMux * rtp_mux,
     return from_last_pad;
   if (!GST_CLOCK_TIME_IS_VALID (mux->last_priority_end))
     return from_last_pad;
-  if (!GST_CLOCK_TIME_IS_VALID (running_ts)
-      || running_ts < mux->last_priority_end)
+  if (!GST_CLOCK_TIME_IS_VALID (*running_ts))
     return FALSE;
+  if (*running_ts < mux->last_priority_end) {
+    if (!GST_CLOCK_TIME_IS_VALID (running_end)
+        || running_end <= mux->last_priority_end)
+      return FALSE;
+    *running_ts = mux->last_priority_end;
+  }
   if (from_last_pad)
     return TRUE;
 

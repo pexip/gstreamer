@@ -952,6 +952,7 @@ gst_rtp_mux_skip_lost_seqnums (GstRTPMux * mux, GstPad * pad, GstEvent * event)
   GstRTPMuxClass *klass = GST_RTP_MUX_GET_CLASS (mux);
   GstRTPMuxPadPrivate *padpriv;
   GstClockTime ts, duration, running_ts = GST_CLOCK_TIME_NONE;
+  GstClockTime running_end = GST_CLOCK_TIME_NONE, from;
   GstGapFlags flags = 0;
   gboolean accept;
   guint64 packets = 1;
@@ -970,12 +971,19 @@ gst_rtp_mux_skip_lost_seqnums (GstRTPMux * mux, GstPad * pad, GstEvent * event)
     goto done;
 
   if (GST_CLOCK_TIME_IS_VALID (ts)
-      && padpriv->segment.format == GST_FORMAT_TIME)
+      && padpriv->segment.format == GST_FORMAT_TIME) {
     running_ts =
         gst_segment_to_running_time (&padpriv->segment, GST_FORMAT_TIME, ts);
+    if (GST_CLOCK_TIME_IS_VALID (duration))
+      running_end = gst_segment_to_running_time (&padpriv->segment,
+          GST_FORMAT_TIME, ts + duration);
+  }
+  from = running_ts;
   accept = (pad == mux->last_pad);
   if (klass->accept_lost_gap_locked)
-    accept = klass->accept_lost_gap_locked (mux, padpriv, running_ts, accept);
+    accept =
+        klass->accept_lost_gap_locked (mux, padpriv, &from, running_end,
+        accept);
   if (!accept) {
     GST_LOG_OBJECT (pad, "not skipping for a lost packet at %" GST_TIME_FORMAT
         ", the pad is not the one being sent", GST_TIME_ARGS (running_ts));
@@ -991,12 +999,18 @@ gst_rtp_mux_skip_lost_seqnums (GstRTPMux * mux, GstPad * pad, GstEvent * event)
       && GST_CLOCK_TIME_IS_VALID (padpriv->last_duration)
       && padpriv->last_duration > 0)
     packets = (duration + padpriv->last_duration / 2) / padpriv->last_duration;
+
+  /* Only the share of the GAP from where the subclass moved its start */
+  if (from != running_ts && GST_CLOCK_TIME_IS_VALID (running_end)
+      && running_end > running_ts)
+    packets = gst_util_uint64_scale_round (packets, running_end - from,
+        running_end - running_ts);
   packets = CLAMP (packets, 1, MAX_SKIPPED_SEQNUMS_PER_GAP);
 
   mux->seqnum += packets;
   GST_DEBUG_OBJECT (pad, "skipping %" G_GUINT64_FORMAT " sequence numbers for "
       "lost packets at %" GST_TIME_FORMAT ", next is %u", packets,
-      GST_TIME_ARGS (running_ts), (guint16) (mux->seqnum + 1));
+      GST_TIME_ARGS (from), (guint16) (mux->seqnum + 1));
 
 done:
   GST_OBJECT_UNLOCK (mux);
