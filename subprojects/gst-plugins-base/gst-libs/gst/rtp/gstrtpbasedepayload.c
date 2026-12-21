@@ -1756,9 +1756,15 @@ gst_rtp_base_depayload_packet_lost (GstRTPBaseDepayload * filter,
   if (!gst_structure_get_boolean (s, "might-have-been-fec",
           &might_have_been_fec) || !might_have_been_fec) {
     /* send GAP event */
+    guint lost_packets;
+
     sevent = gst_event_new_gap (timestamp, duration);
     if (!noloss)
       gst_event_set_gap_flags (sevent, GST_GAP_FLAG_MISSING_DATA);
+    /* Keep the number of lost packets, which the duration does not tell */
+    if (gst_structure_get_uint (s, "lost-packets", &lost_packets))
+      gst_structure_set (gst_event_writable_structure (sevent),
+          "lost-packets", G_TYPE_UINT, lost_packets, NULL);
     res = gst_pad_push_event (filter->srcpad, sevent);
   }
 
