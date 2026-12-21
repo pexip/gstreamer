@@ -750,6 +750,7 @@ GST_START_TEST (test_rtpmux_skip_lost_seqnums)
   GstHarness *h1 = gst_harness_new_with_element (h->element, "sink_1", NULL);
   guint16 last = 0;
   guint index = 0;
+  GstEvent *gap;
 
   gst_harness_set_src_caps_str (h0, "application/x-rtp, ssrc=(uint)222222");
   gst_harness_set_src_caps_str (h1, "application/x-rtp, ssrc=(uint)333333");
@@ -786,6 +787,23 @@ GST_START_TEST (test_rtpmux_skip_lost_seqnums)
   index += 500;
   fail_unless_equals_int (push_and_get_seq_step (h, h0,
           generate_20ms_buffer (index++, 222222), &last), 51);
+
+  /* The number of lost packets that the GAP carries counts, not its duration,
+   * which is long for one packet lost across a pause of the sender (DTX) */
+  gap = lost_gap (index * 20 * GST_MSECOND, 400 * GST_MSECOND);
+  gst_structure_set (gst_event_writable_structure (gap), "lost-packets",
+      G_TYPE_UINT, (guint) 1, NULL);
+  fail_unless (gst_harness_push_event (h0, gap));
+  index += 20;
+  fail_unless_equals_int (push_and_get_seq_step (h, h0,
+          generate_20ms_buffer (index++, 222222), &last), 2);
+  gap = lost_gap (index * 20 * GST_MSECOND, 20 * GST_MSECOND);
+  gst_structure_set (gst_event_writable_structure (gap), "lost-packets",
+      G_TYPE_UINT, (guint) 3, NULL);
+  fail_unless (gst_harness_push_event (h0, gap));
+  index += 3;
+  fail_unless_equals_int (push_and_get_seq_step (h, h0,
+          generate_20ms_buffer (index++, 222222), &last), 4);
 
   /* A GAP that does not mark missing data, such as DTX, skips nothing */
   fail_unless (gst_harness_push_event (h0,

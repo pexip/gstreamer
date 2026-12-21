@@ -50,8 +50,8 @@
  * packet that was lost before it got here leaves no gap in the sequence
  * numbers, and the receiver neither counts nor conceals the loss. With
  * #GstRTPMux:skip-lost-seqnums, a GAP event flagged
- * %GST_GAP_FLAG_MISSING_DATA, as a depayloader sends for a lost packet,
- * advances the sequence number by the number of packets that it covers.
+ * %GST_GAP_FLAG_MISSING_DATA, as a depayloader sends for lost packets,
+ * advances the sequence number by the number of packets that were lost.
  *
  */
 
@@ -178,9 +178,12 @@ gst_rtp_mux_class_init (GstRTPMuxClass * klass)
    *
    * On a GAP event flagged %GST_GAP_FLAG_MISSING_DATA from the pad of the
    * stream that is being sent, advance the sequence number by the number of
-   * packets that the GAP covers (its duration over that of the last buffer on
-   * the pad, rounded, at least 1 and at most 50), so that the receiver sees
-   * the packets that were lost before they got here.
+   * packets that the GAP covers, so that the receiver sees the packets that
+   * were lost before they got here. That number is the `lost-packets` field
+   * of the GAP's structure, which #GstRTPBaseDepayload copies from the
+   * GstRTPPacketLost event of #GstRtpJitterBuffer. Without it, it is the
+   * GAP's duration over that of the last buffer on the pad, rounded. Either
+   * way it is at least 1 and at most 50.
    */
   g_object_class_install_property (G_OBJECT_CLASS (klass),
       PROP_SKIP_LOST_SEQNUMS, g_param_spec_boolean ("skip-lost-seqnums",
@@ -952,6 +955,7 @@ gst_rtp_mux_skip_lost_seqnums (GstRTPMux * mux, GstPad * pad, GstEvent * event)
   GstGapFlags flags = 0;
   gboolean accept;
   guint64 packets = 1;
+  guint lost_packets;
 
   gst_event_parse_gap_flags (event, &flags);
   if (!(flags & GST_GAP_FLAG_MISSING_DATA))
@@ -978,7 +982,12 @@ gst_rtp_mux_skip_lost_seqnums (GstRTPMux * mux, GstPad * pad, GstEvent * event)
     goto done;
   }
 
-  if (GST_CLOCK_TIME_IS_VALID (duration)
+  /* The duration overcounts a loss across a pause of the sender, such as DTX,
+   * so take the count when upstream knows it */
+  if (gst_structure_get_uint (gst_event_get_structure (event), "lost-packets",
+          &lost_packets))
+    packets = lost_packets;
+  else if (GST_CLOCK_TIME_IS_VALID (duration)
       && GST_CLOCK_TIME_IS_VALID (padpriv->last_duration)
       && padpriv->last_duration > 0)
     packets = (duration + padpriv->last_duration / 2) / padpriv->last_duration;
