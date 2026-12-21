@@ -1112,7 +1112,7 @@ GST_START_TEST (rtp_base_depayload_packet_lost_keeps_lost_packets_test)
         "duration", G_TYPE_UINT64, (guint64) 400 * GST_MSECOND, NULL);
 
     if (with_number)
-      gst_structure_set (s, "lost-packets", G_TYPE_UINT, (guint) 1, NULL);
+      gst_structure_set (s, "lost-packets", G_TYPE_UINT, (guint) 3, NULL);
     fail_unless (gst_harness_push_event (h,
             gst_event_new_custom (GST_EVENT_CUSTOM_DOWNSTREAM, s)));
 
@@ -1121,7 +1121,7 @@ GST_START_TEST (rtp_base_depayload_packet_lost_keeps_lost_packets_test)
     fail_unless_equals_int (gst_structure_get_uint (gst_event_get_structure
             (event), "lost-packets", &lost_packets), with_number);
     if (with_number)
-      fail_unless_equals_int (lost_packets, 1);
+      fail_unless_equals_int (lost_packets, 3);
     gst_event_unref (event);
   }
 

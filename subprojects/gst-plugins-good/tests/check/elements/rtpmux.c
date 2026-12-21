@@ -818,6 +818,43 @@ GST_START_TEST (test_rtpmux_skip_lost_seqnums)
   fail_unless_equals_int (push_and_get_seq_step (h, h0,
           generate_20ms_buffer (index++, 222222), &last), 1);
 
+  /* Check the duration limit at 50 and 51 packets. */
+  fail_unless (gst_harness_push_event (h0, lost_gap (index * 20 * GST_MSECOND,
+              GST_SECOND)));
+  index += 50;
+  fail_unless_equals_int (push_and_get_seq_step (h, h0,
+          generate_20ms_buffer (index++, 222222), &last), 51);
+  fail_unless (gst_harness_push_event (h0, lost_gap (index * 20 * GST_MSECOND,
+              1020 * GST_MSECOND)));
+  index += 51;
+  fail_unless_equals_int (push_and_get_seq_step (h, h0,
+          generate_20ms_buffer (index++, 222222), &last), 51);
+
+  /* Round a duration between one and two packets to two. */
+  fail_unless (gst_harness_push_event (h0, lost_gap (index * 20 * GST_MSECOND,
+              30 * GST_MSECOND)));
+  index += 2;
+  fail_unless_equals_int (push_and_get_seq_step (h, h0,
+          generate_20ms_buffer (index++, 222222), &last), 3);
+
+  /* An explicit count is limited even when the duration is short. */
+  gap = lost_gap (index * 20 * GST_MSECOND, 20 * GST_MSECOND);
+  gst_structure_set (gst_event_writable_structure (gap), "lost-packets",
+      G_TYPE_UINT, (guint) 100, NULL);
+  fail_unless (gst_harness_push_event (h0, gap));
+  index += 100;
+  fail_unless_equals_int (push_and_get_seq_step (h, h0,
+          generate_20ms_buffer (index++, 222222), &last), 51);
+
+  /* No buffer duration is known on h1: fall back to one missing packet. */
+  fail_unless_equals_int (push_and_get_seq_step (h, h1,
+          generate_test_buffer (index++, 333333), &last), 1);
+  fail_unless (gst_harness_push_event (h1, lost_gap (index * 20 * GST_MSECOND,
+              60 * GST_MSECOND)));
+  index += 3;
+  fail_unless_equals_int (push_and_get_seq_step (h, h1,
+          generate_test_buffer (index++, 333333), &last), 2);
+
   gst_harness_teardown (h0);
   gst_harness_teardown (h1);
   gst_harness_teardown (h);
@@ -852,6 +889,8 @@ GST_START_TEST (test_rtpdtmfmux_skip_lost_seqnums)
 
   fail_unless (gst_harness_push_event (audio, lost_gap (40 * GST_MSECOND,
               20 * GST_MSECOND)));
+  fail_unless_equals_int (push_and_get_seq_step (h, dtmf,
+          generate_20ms_buffer (3, 333333), &last), 1);
   fail_unless (gst_harness_push_event (audio, lost_gap (80 * GST_MSECOND,
               20 * GST_MSECOND)));
   fail_unless_equals_int (push_and_get_seq_step (h, audio,
@@ -915,6 +954,9 @@ rtpmux_suite (void)
 
   tc_chain = tcase_create ("rtpdtmfmux_lock");
   tcase_add_test (tc_chain, test_rtpdtmfmux_lock);
+  suite_add_tcase (s, tc_chain);
+
+  tc_chain = tcase_create ("rtpmux_skip_lost_seqnums");
   tcase_add_test (tc_chain, test_rtpmux_skip_lost_seqnums);
   tcase_add_test (tc_chain, test_rtpdtmfmux_skip_lost_seqnums);
   suite_add_tcase (s, tc_chain);
