@@ -765,7 +765,15 @@ gst_rtp_jitter_buffer_class_init (GstRtpJitterBufferClass * klass)
    * GstRtpJitterBuffer:do-lost:
    *
    * Send out a GstRTPPacketLost event downstream when a packet is considered
-   * lost.
+   * lost. Its structure has the fields:
+   *
+   * * #guint   `seqnum`: Seqnum of the first lost packet.
+   * * #guint64 `timestamp`: Estimated PTS of the first lost packet.
+   * * #guint64 `duration`: Estimated duration of the lost packets.
+   * * #guint   `retry`: Number of retransmissions requested for them.
+   * * #guint   `lost-packets`: Number of lost packets, from `seqnum` on.
+   *   The duration is no guide to this: a loss across a pause of the sender,
+   *   such as DTX, is one packet with a long duration.
    */
   g_object_class_install_property (gobject_class, PROP_DO_LOST,
       g_param_spec_boolean ("do-lost", "Do Lost",
@@ -2877,7 +2885,8 @@ insert_lost_event (GstRtpJitterBuffer * jitterbuffer,
             "seqnum", G_TYPE_UINT, (guint) seqnum,
             "timestamp", G_TYPE_UINT64, timestamp,
             "duration", G_TYPE_UINT64, duration,
-            "retry", G_TYPE_UINT, num_rtx_retry, NULL));
+            "retry", G_TYPE_UINT, num_rtx_retry,
+            "lost-packets", G_TYPE_UINT, lost_packets, NULL));
   }
   if (rtp_jitter_buffer_append_lost_event (priv->jbuf,
           event, seqnum, lost_packets))

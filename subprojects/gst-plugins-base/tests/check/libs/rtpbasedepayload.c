@@ -1086,6 +1086,50 @@ GST_START_TEST (rtp_base_depayload_packet_lost_before_first_buffer_test)
 }
 
 GST_END_TEST;
+/* The GAP for a lost packet event keeps the number of lost packets, which its
+ * duration does not tell: one packet lost across a pause of the sender has a
+ * long duration. Without a number in the lost event, the GAP has none. */
+GST_START_TEST (rtp_base_depayload_packet_lost_keeps_lost_packets_test)
+{
+  GstHarness *h;
+  GstEvent *event;
+  GstRtpDummyDepay *depay;
+  guint lost_packets;
+  guint with_number;
+
+  depay = rtp_dummy_depay_new ();
+  h = gst_harness_new_with_element (GST_ELEMENT_CAST (depay), "sink", "src");
+  gst_harness_set_src_caps_str (h, "application/x-rtp");
+  gst_buffer_unref (gst_harness_push_and_pull (h,
+          gst_rtp_buffer_new_allocate (0, 0, 0)));
+  while ((event = gst_harness_try_pull_event (h)))
+    gst_event_unref (event);
+
+  for (with_number = 0; with_number < 2; with_number++) {
+    GstStructure *s = gst_structure_new ("GstRTPPacketLost",
+        "seqnum", G_TYPE_UINT, (guint) 1,
+        "timestamp", G_TYPE_UINT64, (guint64) 20 * GST_MSECOND,
+        "duration", G_TYPE_UINT64, (guint64) 400 * GST_MSECOND, NULL);
+
+    if (with_number)
+      gst_structure_set (s, "lost-packets", G_TYPE_UINT, (guint) 3, NULL);
+    fail_unless (gst_harness_push_event (h,
+            gst_event_new_custom (GST_EVENT_CUSTOM_DOWNSTREAM, s)));
+
+    event = gst_harness_pull_event (h);
+    fail_unless_equals_int (GST_EVENT_TYPE (event), GST_EVENT_GAP);
+    fail_unless_equals_int (gst_structure_get_uint (gst_event_get_structure
+            (event), "lost-packets", &lost_packets), with_number);
+    if (with_number)
+      fail_unless_equals_int (lost_packets, 3);
+    gst_event_unref (event);
+  }
+
+  g_object_unref (depay);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
 /* rtp base depayloader should set DISCONT flag on buffer in case of a large
  * sequence number gap, and it's not set already by upstream. This tests a
  * certain code path where the buffer needs to be made writable to set the
@@ -2137,6 +2181,8 @@ rtp_basepayloading_suite (void)
   tcase_add_test (tc_chain, rtp_base_depayload_packet_lost_test);
   tcase_add_test (tc_chain,
       rtp_base_depayload_packet_lost_before_first_buffer_test);
+  tcase_add_test (tc_chain,
+      rtp_base_depayload_packet_lost_keeps_lost_packets_test);
   tcase_add_test (tc_chain, rtp_base_depayload_seq_discont_test);
 
   tcase_add_test (tc_chain, rtp_base_depayload_repeated_caps_test);

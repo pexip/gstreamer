@@ -48,6 +48,9 @@ typedef struct
   GstSegment segment;
 
   gboolean priority;
+
+  /* duration of the last buffer accepted on this pad, for skip-lost-seqnums */
+  GstClockTime last_duration;
 } GstRTPMuxPadPrivate;
 
 
@@ -76,6 +79,8 @@ struct _GstRTPMux
 
   GstClockTime last_stop;
   gboolean send_stream_start;
+
+  gboolean skip_lost_seqnums; /* protected by object lock */
 };
 
 struct _GstRTPMuxClass
@@ -86,6 +91,16 @@ struct _GstRTPMuxClass
       GstRTPMuxPadPrivate * padpriv, GstRTPBuffer * buffer);
 
   gboolean (*src_event) (GstRTPMux *rtp_mux, GstEvent *event);
+
+  /* Whether a GAP for missing data from @running_ts to @running_end on the
+   * pad of @padpriv skips sequence numbers, with skip-lost-seqnums. It may
+   * move @running_ts later, to skip only for the packets lost after it.
+   * @running_end is GST_CLOCK_TIME_NONE if the GAP has no duration.
+   * @from_last_pad is the default: whether the pad sent the last buffer that
+   * went out. Called with the object lock held. */
+  gboolean (*accept_lost_gap_locked) (GstRTPMux *rtp_mux,
+      GstRTPMuxPadPrivate * padpriv, GstClockTime * running_ts,
+      GstClockTime running_end, gboolean from_last_pad);
 };
 
 GType gst_rtp_mux_get_type (void);

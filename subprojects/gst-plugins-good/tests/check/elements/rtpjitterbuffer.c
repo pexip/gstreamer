@@ -565,9 +565,10 @@ get_rtp_seq_num (GstBuffer * buf)
   return seq;
 }
 
+/* Checks the number of lost packets too, unless @exp_packets is 0 */
 static void
-verify_lost_event (GstHarness * h, guint exp_seq, GstClockTime exp_ts,
-    GstClockTime exp_dur)
+verify_lost_event_full (GstHarness * h, guint exp_seq, GstClockTime exp_ts,
+    GstClockTime exp_dur, guint exp_packets)
 {
   GstEvent *event;
   const GstStructure *s;
@@ -594,8 +595,21 @@ verify_lost_event (GstHarness * h, guint exp_seq, GstClockTime exp_ts,
   fail_unless_equals_int ((guint16) exp_seq, seq);
   fail_unless_equals_uint64 (exp_ts, ts);
   fail_unless_equals_uint64 (exp_dur, dur);
+  if (exp_packets > 0) {
+    guint packets;
+
+    fail_unless (gst_structure_get_uint (s, "lost-packets", &packets));
+    fail_unless_equals_int (exp_packets, packets);
+  }
 
   gst_event_unref (event);
+}
+
+static void
+verify_lost_event (GstHarness * h, guint exp_seq, GstClockTime exp_ts,
+    GstClockTime exp_dur)
+{
+  verify_lost_event_full (h, exp_seq, exp_ts, exp_dur, 0);
 }
 
 static void
@@ -882,11 +896,13 @@ GST_START_TEST (test_only_one_lost_event_on_large_gaps)
   fail_unless (gst_harness_crank_single_clock_wait (h));
 
   /* we should now receive a packet-lost-event for buffers 11 through 489 ... */
-  verify_lost_event (h, next_seqnum,
-      next_seqnum * TEST_BUF_DURATION, TEST_BUF_DURATION * (490 - next_seqnum));
+  verify_lost_event_full (h, next_seqnum,
+      next_seqnum * TEST_BUF_DURATION, TEST_BUF_DURATION * (490 - next_seqnum),
+      490 - next_seqnum);
 
   /* ... as well as 490 (since at 10 sec 490 is too late) */
-  verify_lost_event (h, 490, 490 * TEST_BUF_DURATION, TEST_BUF_DURATION);
+  verify_lost_event_full (h, 490, 490 * TEST_BUF_DURATION, TEST_BUF_DURATION,
+      1);
 
   /* we get as many lost events as the the number of *
    * buffers the jitterbuffer is able to wait for */
@@ -1067,8 +1083,10 @@ GST_START_TEST (test_late_packets_still_makes_lost_events)
           generate_test_buffer_full (now,
               seqnum, seqnum * TEST_RTP_TS_DURATION)));
 
-  /* We get one "huge" lost-event accounting for all the missing time */
-  verify_lost_event (h, next_seqnum, 120 * GST_MSECOND, 9860 * GST_MSECOND);
+  /* We get one "huge" lost-event accounting for all the missing time, but
+   * for one packet */
+  verify_lost_event_full (h, next_seqnum, 120 * GST_MSECOND,
+      9860 * GST_MSECOND, 1);
 
   /* and the next packet is optimistically expected to be the one
      just prior to our current packet, so we time that out with a crank */
