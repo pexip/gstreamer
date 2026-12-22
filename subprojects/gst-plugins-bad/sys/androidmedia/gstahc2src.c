@@ -1132,6 +1132,7 @@ gst_ahc2_src_set_caps (GstBaseSrc * src, GstCaps * caps)
   gint fps_min = 0, fps_max = 0;
 
   ANativeWindow *image_reader_window = NULL;
+  camera_status_t status;
 
   g_return_val_if_fail (self->camera_index < self->camera_id_list->numCameras,
       FALSE);
@@ -1142,8 +1143,6 @@ gst_ahc2_src_set_caps (GstBaseSrc * src, GstCaps * caps)
   format_str = gst_structure_get_string (s, "format");
   format = gst_video_format_from_string (format_str);
 
-  gst_structure_get_int (s, "width", &self->width);
-  gst_structure_get_int (s, "height", &self->height);
   framerate_value = gst_structure_get_value (s, "framerate");
 
   if (GST_VALUE_HOLDS_FRACTION_RANGE (framerate_value)) {
@@ -1200,6 +1199,10 @@ gst_ahc2_src_set_caps (GstBaseSrc * src, GstCaps * caps)
   g_clear_pointer (&self->image_reader, (GDestroyNotify) AImageReader_delete);
   GST_OBJECT_LOCK (self);
 
+  /* only change the size once the old reader can't deliver images anymore */
+  gst_structure_get_int (s, "width", &self->width);
+  gst_structure_get_int (s, "height", &self->height);
+
   if (AImageReader_new (self->width, self->height, fmt, self->max_images,
           &self->image_reader) != AMEDIA_OK) {
     GST_ERROR_OBJECT (self, "One or more of parameter "
@@ -1247,13 +1250,24 @@ gst_ahc2_src_set_caps (GstBaseSrc * src, GstCaps * caps)
   ACaptureSessionOutputContainer_add (self->capture_sout_container,
       self->capture_sout);
 
-  ACameraDevice_createCaptureSession (self->camera_device,
+  status = ACameraDevice_createCaptureSession (self->camera_device,
       self->capture_sout_container, &self->session_state_cb,
       &self->camera_capture_session);
+  if (status != ACAMERA_OK) {
+    GST_ERROR_OBJECT (self, "Failed to create capture session (status: %s)",
+        camera_status_t_to_string (status));
+    goto failed;
+  }
 
   GST_DEBUG_OBJECT (self, "Starting capture request");
-  ACameraCaptureSession_setRepeatingRequest (self->camera_capture_session,
+  status =
+      ACameraCaptureSession_setRepeatingRequest (self->camera_capture_session,
       NULL, 1, &self->capture_request, NULL);
+  if (status != ACAMERA_OK) {
+    GST_ERROR_OBJECT (self, "Failed to start capture request (status: %s)",
+        camera_status_t_to_string (status));
+    goto failed;
+  }
 
   GST_OBJECT_UNLOCK (self);
 
@@ -1262,9 +1276,9 @@ gst_ahc2_src_set_caps (GstBaseSrc * src, GstCaps * caps)
 failed:
   GST_OBJECT_UNLOCK (self);
 
+  /* capture_request might still use camera_output_target, so leave that to the
+   * next set_caps or to closing the camera */
   g_clear_pointer (&self->image_reader, (GDestroyNotify) AImageReader_delete);
-  g_clear_pointer (&self->camera_output_target,
-      (GDestroyNotify) ACameraOutputTarget_free);
 
   return FALSE;
 }
@@ -1277,7 +1291,7 @@ gst_ahc2_src_get_caps (GstBaseSrc * src, GstCaps * filter)
   GstStructure *format = NULL;
 
   ACameraMetadata *metadata = NULL;
-  ACameraMetadata_const_entry entry, fps_entry;
+  ACameraMetadata_const_entry entry, fps_entry = { 0 };
 
   GST_OBJECT_LOCK (self);
 
@@ -1501,7 +1515,10 @@ gst_ahc2_src_camera_close (GstAHC2Src * self)
   g_clear_pointer (&self->capture_sout_container,
       (GDestroyNotify) ACaptureSessionOutputContainer_free);
 
+  /* callbacks might be waiting for the elements lock */
+  GST_OBJECT_UNLOCK (self);
   g_clear_pointer (&self->camera_device, (GDestroyNotify) ACameraDevice_close);
+  GST_OBJECT_LOCK (self);
 }
 
 static gboolean
@@ -1789,7 +1806,30 @@ int32_t angle = orientation.data.i32[0];
 GST_DEBUG ("Our angle is: %d", angle);
 #endif
 
-static void
+static GstMemory *
+_interleave_chroma (const guint8 * u_data, gint u_stride,
+    const guint8 * v_data, gint v_stride, gint pixelstride,
+    gint uv_stride, gint width, gint height)
+{
+  GstMemory *mem = gst_allocator_alloc (NULL, uv_stride * height, NULL);
+  GstMapInfo map;
+  gint x, y;
+
+  gst_memory_map (mem, &map, GST_MAP_WRITE);
+  for (y = 0; y < height; y++) {
+    guint8 *uv = map.data + y * uv_stride;
+
+    for (x = 0; x < width; x++) {
+      uv[2 * x] = u_data[y * u_stride + x * pixelstride];
+      uv[2 * x + 1] = v_data[y * v_stride + x * pixelstride];
+    }
+  }
+  gst_memory_unmap (mem, &map);
+
+  return mem;
+}
+
+static gboolean
 _aimage_to_gstbuffer (GstAHC2Src * self, AImage * image, GstBuffer * buffer)
 {
   GstWrappedAImage *wrapped_aimage;
@@ -1811,25 +1851,40 @@ _aimage_to_gstbuffer (GstAHC2Src * self, AImage * image, GstBuffer * buffer)
 
   GstMemory *y_mem;
   GstMemory *uv_mem;
+  gint uv_stride;
+
+  gsize offset[GST_VIDEO_MAX_PLANES] = { 0, };
+  gint stride[GST_VIDEO_MAX_PLANES] = { 0, };
+  GstVideoAlignment align;
 
   gint n_planes;
 
-  AImage_getNumberOfPlanes (image, &n_planes);
-  if (n_planes != 3) {
-    GST_ERROR_OBJECT (self, "Not getting 3 planes!!");
-    g_assert_not_reached ();
-  }
+  if (AImage_getNumberOfPlanes (image, &n_planes) != AMEDIA_OK ||
+      n_planes != 3 ||
+      AImage_getPlaneData (image, 0, &y_data, &y_length) != AMEDIA_OK ||
+      AImage_getPlaneData (image, 1, &u_data, &u_length) != AMEDIA_OK ||
+      AImage_getPlaneData (image, 2, &v_data, &v_length) != AMEDIA_OK ||
+      AImage_getPlaneRowStride (image, 0, &y_stride) != AMEDIA_OK ||
+      AImage_getPlaneRowStride (image, 1, &u_stride) != AMEDIA_OK ||
+      AImage_getPlaneRowStride (image, 2, &v_stride) != AMEDIA_OK ||
+      AImage_getPlanePixelStride (image, 1, &u_pixelstride) != AMEDIA_OK ||
+      AImage_getPlanePixelStride (image, 2, &v_pixelstride) != AMEDIA_OK)
+    return FALSE;
 
-  AImage_getPlaneData (image, 0, &y_data, &y_length);
-  AImage_getPlaneData (image, 1, &u_data, &u_length);
-  AImage_getPlaneData (image, 2, &v_data, &v_length);
+  GST_INFO_OBJECT (self,
+      "y_length=%d u_length=%d, v_length=%d, "
+      "y_stride=%d, u_stride=%d, v_stride=%d, "
+      "y_data=%p, u_data=%p, v_data=%p, "
+      "width=%d, height=%d, "
+      "u_pixelstride=%d, v_pixelstride=%d",
+      y_length, u_length, v_length, y_stride, u_stride, v_stride,
+      y_data, u_data, v_data, self->width, self->height,
+      u_pixelstride, v_pixelstride);
 
-  AImage_getPlaneRowStride (image, 0, &y_stride);
-  AImage_getPlaneRowStride (image, 1, &u_stride);
-  AImage_getPlaneRowStride (image, 2, &v_stride);
-
-  AImage_getPlanePixelStride (image, 1, &u_pixelstride);
-  AImage_getPlanePixelStride (image, 2, &v_pixelstride);
+  /* NV12, NV21 and I420 all have the same pixel stride for U and V */
+  if (u_pixelstride != v_pixelstride ||
+      (u_pixelstride != 1 && u_pixelstride != 2))
+    return FALSE;
 
   wrapped_aimage = g_new0 (GstWrappedAImage, 1);
   wrapped_aimage->refcount = 1;
@@ -1848,49 +1903,33 @@ _aimage_to_gstbuffer (GstAHC2Src * self, AImage * image, GstBuffer * buffer)
      with only 1 pixel moved */
   if (u_length == v_length &&   /* we have the same length */
       u_stride == v_stride &&   /* we have the same stride */
-      ((u_data + 1 == v_data) || (v_data + 1 == u_data)) &&     /* v_data is basically pointing one pixel into u_data (or v.v), otherwise identical, expected for NV12/NV21 */
-      u_pixelstride == 2 && v_pixelstride == 2) {       /* the packing you expect from inteleaved U/V/U/V in NV12 */
-
-    gsize offset[GST_VIDEO_MAX_PLANES] = { 0, y_length, 0, 0 };
-    gint stride[GST_VIDEO_MAX_PLANES] = { y_stride, u_stride, 0, 0 };
-    GstVideoAlignment align;
-    gst_video_alignment_reset (&align);
-    align.padding_right = y_stride - self->width;
-
+      u_data + 1 == v_data &&   /* v_data is basically pointing one pixel into u_data, otherwise identical */
+      u_pixelstride == 2) {     /* the packing you expect from inteleaved U/V/U/V in NV12 */
+    uv_stride = u_stride;
     uv_mem = gst_memory_new_wrapped (GST_MEMORY_FLAG_READONLY,
         u_data, y_length / 2, 0, y_length / 2,
         gst_wrapped_aimage_ref (wrapped_aimage),
         (GDestroyNotify) gst_wrapped_aimage_unref);
-    gst_buffer_append_memory (buffer, uv_mem);
-
-    gst_video_meta_set_alignment (gst_buffer_add_video_meta_full (buffer,
-            GST_VIDEO_FRAME_FLAG_NONE, GST_VIDEO_FORMAT_NV12, self->width,
-            self->height, 2, offset, stride), align);
-
-    GST_INFO_OBJECT (self,
-        "y_length=%d u_length=%d, v_length=%d, "
-        "y_stride=%d, u_stride=%d, v_stride=%d, "
-        "y_data=%p, u_data=%p, v_data=%p, "
-        "width=%d, height=%d, "
-        "u_pixelstride=%d, v_pixelstride=%d",
-        y_length, u_length, v_length, y_stride, u_stride, v_stride,
-        y_data, u_data, v_data, self->width, self->height,
-        u_pixelstride, v_pixelstride);
   } else {
-    /* we need this assumption to be true for now! */
-    GST_ERROR_OBJECT (self, "Not getting the NV12 memory-layout we expected: "
-        "y_length=%d u_length=%d, v_length=%d, "
-        "y_stride=%d, u_stride=%d, v_stride=%d, "
-        "y_data=%p, u_data=%p, v_data=%p, "
-        "width=%d, height=%d, "
-        "u_pixelstride=%d, v_pixelstride=%d",
-        y_length, u_length, v_length, y_stride, u_stride, v_stride,
-        y_data, u_data, v_data, self->width, self->height,
-        u_pixelstride, v_pixelstride);
-    g_assert_not_reached ();
+    /* the caps are NV12, so interleave the chroma of NV21 and I420 */
+    uv_stride = y_stride;
+    uv_mem = _interleave_chroma (u_data, u_stride, v_data, v_stride,
+        u_pixelstride, uv_stride, self->width / 2, self->height / 2);
   }
+  gst_buffer_append_memory (buffer, uv_mem);
+
+  offset[1] = y_length;
+  stride[0] = y_stride;
+  stride[1] = uv_stride;
+  gst_video_alignment_reset (&align);
+  align.padding_right = y_stride - self->width;
+  gst_video_meta_set_alignment (gst_buffer_add_video_meta_full (buffer,
+          GST_VIDEO_FRAME_FLAG_NONE, GST_VIDEO_FORMAT_NV12, self->width,
+          self->height, 2, offset, stride), align);
 
   gst_wrapped_aimage_unref (wrapped_aimage);
+
+  return TRUE;
 }
 
 static void
@@ -1948,7 +1987,18 @@ image_reader_on_image_available (void *context, AImageReader * reader)
   GST_BUFFER_DURATION (buffer) = duration;
   GST_BUFFER_PTS (buffer) = current_ts;
 
-  _aimage_to_gstbuffer (self, image, buffer);
+  if (!_aimage_to_gstbuffer (self, image, buffer)) {
+    /* every image will have the same layout, so don't ask for more */
+    AImageReader_setImageListener (reader, NULL);
+    GST_OBJECT_UNLOCK (self);
+
+    gst_buffer_unref (buffer);
+    AImage_delete (image);
+    GST_ELEMENT_ERROR (self, STREAM, FORMAT, (NULL),
+        ("Unsupported YUV_420_888 image layout"));
+    gst_data_queue_set_flushing (self->outbound_queue, TRUE);
+    return;
+  }
 
   g_atomic_int_add (&self->referenced_images, 1);
   GST_TRACE_OBJECT (self, "Created image:%p, referenced_images: %d", image,
@@ -1983,8 +2033,9 @@ camera_device_on_disconnected (void *context, ACameraDevice * device)
 {
   GstAHC2Src *self = GST_AHC2_SRC (context);
 
-  GST_DEBUG_OBJECT (self, "Camera[%s] is disconnected",
-      ACameraDevice_getId (device));
+  GST_ELEMENT_ERROR (self, RESOURCE, READ, ("Camera was disconnected."),
+      ("Camera[%s] is disconnected", ACameraDevice_getId (device)));
+  gst_data_queue_set_flushing (self->outbound_queue, TRUE);
 }
 
 static void
@@ -1992,8 +2043,10 @@ camera_device_on_error (void *context, ACameraDevice * device, int error)
 {
   GstAHC2Src *self = GST_AHC2_SRC (context);
 
-  GST_ERROR_OBJECT (self, "Error (err: %s, code: %d) on Camera[%s]",
-      camera_error_to_string (error), error, ACameraDevice_getId (device));
+  GST_ELEMENT_ERROR (self, RESOURCE, FAILED, ("Camera failed."),
+      ("Error (err: %s, code: %d) on Camera[%s]",
+          camera_error_to_string (error), error, ACameraDevice_getId (device)));
+  gst_data_queue_set_flushing (self->outbound_queue, TRUE);
 }
 
 static void

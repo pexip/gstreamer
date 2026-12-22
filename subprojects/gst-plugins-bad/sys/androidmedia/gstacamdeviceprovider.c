@@ -255,6 +255,36 @@ gst_acam_device_provider_find_camera_index (GstAcamDeviceProvider *
   return idx;
 }
 
+static GstDevice *
+gst_acam_device_provider_find_device (GstAcamDeviceProvider * acamprovider,
+    const char *camera_id_to_find)
+{
+  GstDeviceProvider *provider = GST_DEVICE_PROVIDER_CAST (acamprovider);
+  GstDevice *device = NULL;
+  GList *item;
+
+  GST_OBJECT_LOCK (provider);
+  for (item = provider->devices; item; item = item->next) {
+    device = item->data;
+    gchar *camera_id;
+    gboolean found;
+
+    g_object_get (device, "camera-id", &camera_id, NULL);
+    found = (g_strcmp0 (camera_id_to_find, camera_id) == 0);
+    g_free (camera_id);
+
+    if (found) {
+      gst_object_ref (device);
+      break;
+    }
+
+    device = NULL;
+  }
+  GST_OBJECT_UNLOCK (provider);
+
+  return device;
+}
+
 static void
 gst_acam_device_provider_on_camera_available (void *context,
     const char *camera_id)
@@ -262,6 +292,13 @@ gst_acam_device_provider_on_camera_available (void *context,
   GstAcamDeviceProvider *provider = GST_ACAM_DEVICE_PROVIDER_CAST (context);
   gint camera_index;
   GstDevice *device;
+
+  device = gst_acam_device_provider_find_device (provider, camera_id);
+  if (device) {
+    GST_DEBUG_OBJECT (provider, "Camera (%s) is already known", camera_id);
+    gst_object_unref (device);
+    return;
+  }
 
   camera_index =
       gst_acam_device_provider_find_camera_index (provider, camera_id);
@@ -281,34 +318,15 @@ gst_acam_device_provider_on_camera_available (void *context,
 }
 
 static void
-gst_acam_device_provider_remove_device (GstAcamDeviceProvider * acamprovider,
-    const char *camera_id_to_remove)
+gst_acam_device_provider_remove_device (GstAcamDeviceProvider * provider,
+    const char *camera_id)
 {
-  GstDeviceProvider *provider = GST_DEVICE_PROVIDER_CAST (acamprovider);
-  GstDevice *device = NULL;
-  GList *item;
-
-  GST_OBJECT_LOCK (provider);
-  for (item = provider->devices; item; item = item->next) {
-    device = item->data;
-    gchar *camera_id;
-    gboolean found;
-
-    g_object_get (device, "camera-id", &camera_id, NULL);
-    found = (g_strcmp0 (camera_id_to_remove, camera_id) == 0);
-    g_free (camera_id);
-
-    if (found) {
-      gst_object_ref (device);
-      break;
-    }
-
-    device = NULL;
-  }
-  GST_OBJECT_UNLOCK (provider);
+  GstDevice *device =
+      gst_acam_device_provider_find_device (provider, camera_id);
 
   if (device) {
-    gst_device_provider_device_remove (provider, device);
+    gst_device_provider_device_remove (GST_DEVICE_PROVIDER_CAST (provider),
+        device);
     g_object_unref (device);
   }
 }
