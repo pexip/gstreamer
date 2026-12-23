@@ -8853,6 +8853,59 @@ GST_START_TEST (test_twcc_stats_mixed_ssrc_list)
 
 GST_END_TEST;
 
+/* All packets of a buffer list have the same send time, so a stats window
+ * that holds only one list has no time over which the delay could grow: the
+ * slope is 0, not 0/0. */
+GST_START_TEST (test_twcc_stats_queueing_slope_one_list)
+{
+  SessionHarness *h_send = session_harness_new ();
+  SessionHarness *h_recv = session_harness_new ();
+  GstBufferList *list = gst_buffer_list_new ();
+  const guint num_packets = 4;
+  GstStructure *stats;
+  guint packets_recv;
+  gint64 avg_dod;
+  gdouble slope;
+  guint i;
+
+  session_harness_add_twcc_caps_for_pt (h_send, TEST_BUF_PT);
+  session_harness_set_twcc_recv_ext_id (h_recv, TEST_TWCC_EXT_ID);
+
+  /* a send time of 0 is left out of the window */
+  gst_test_clock_advance_time (h_send->testclock, TEST_BUF_DURATION);
+
+  for (i = 0; i < num_packets; i++)
+    gst_buffer_list_add (list,
+        generate_twcc_send_buffer (i, i == num_packets - 1));
+  fail_unless_equals_int (gst_harness_push_list (h_send->send_rtp_h, list),
+      GST_FLOW_OK);
+
+  /* the network spreads the packets out */
+  for (i = 0; i < num_packets; i++) {
+    fail_unless_equals_int (session_harness_recv_rtp (h_recv,
+            session_harness_pull_send_rtp (h_send)), GST_FLOW_OK);
+    session_harness_advance_and_crank (h_recv, TEST_BUF_DURATION);
+  }
+  fail_unless_equals_int (session_harness_recv_rtcp (h_send,
+          session_harness_produce_twcc (h_recv)), GST_FLOW_OK);
+
+  stats = session_harness_get_twcc_stats_full (h_send, 300 * GST_MSECOND, 0);
+  fail_unless (gst_structure_get (stats,
+          "packets-recv", G_TYPE_UINT, &packets_recv,
+          "avg-delta-of-delta", G_TYPE_INT64, &avg_dod,
+          "queueing-slope", G_TYPE_DOUBLE, &slope, NULL));
+  fail_unless_equals_int (packets_recv, num_packets);
+  /* the window has delays to fit a line through */
+  fail_unless (avg_dod > 0);
+  fail_unless_equals_float (slope, 0.0);
+
+  gst_structure_free (stats);
+  session_harness_free (h_send);
+  session_harness_free (h_recv);
+}
+
+GST_END_TEST;
+
 /* The payload type of the first buffer must not decide TWCC for a whole list:
  * a video packet behind an audio packet without TWCC still needs its
  * sequence number, and the audio packet must stay untouched. */
@@ -10311,6 +10364,7 @@ rtpsession_suite (void)
   tcase_add_test (tc_chain, test_send_rtp_mixed_ssrc_list_first_without_pts);
   tcase_add_test (tc_chain, test_twcc_send_rtp_mixed_list_colliding_run);
   tcase_add_test (tc_chain, test_twcc_stats_mixed_ssrc_list);
+  tcase_add_test (tc_chain, test_twcc_stats_queueing_slope_one_list);
   tcase_add_test (tc_chain, test_twcc_send_rtp_list_mixed_pt);
   tcase_add_test (tc_chain, test_twcc_keep_queue_size);
   tcase_add_test (tc_chain, test_twcc_seqnum_wrap_gap_detection);

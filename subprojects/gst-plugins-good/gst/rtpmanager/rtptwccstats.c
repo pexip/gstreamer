@@ -600,7 +600,9 @@ _linear_update (LinearRegression * l, gdouble x, gdouble y)
 static void
 _linear_compute (LinearRegression * l, gdouble * slope, gdouble * intercept)
 {
-  if (l->n < 2) {
+  /* With all x equal there is no line to fit. All packets of a buffer list are
+   * sent at the same time, so this is what a window with one list gives. */
+  if (l->n < 2 || l->Sxx <= 0.0) {
     *slope = 0.0;
     if (intercept) {
       *intercept = 0.0;
