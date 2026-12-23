@@ -60,6 +60,7 @@ struct _GstAHC2Src
   GstDataQueue *outbound_queue;
   GstClockTime previous_ts;
   gboolean started;
+  gboolean failed;
   gint max_images;
 
   gint width;
@@ -1464,7 +1465,8 @@ gst_ahc2_src_unlock_stop (GstBaseSrc * src)
 
   GST_DEBUG_OBJECT (self, "stop flushing the queue");
   GST_OBJECT_LOCK (self);
-  gst_data_queue_set_flushing (self->outbound_queue, FALSE);
+  /* no more images will come after a failure, so keep create() unblocked */
+  gst_data_queue_set_flushing (self->outbound_queue, self->failed);
   gst_data_queue_flush (self->outbound_queue);
   GST_OBJECT_UNLOCK (self);
 
@@ -1575,6 +1577,8 @@ gst_ahc2_src_start (GstBaseSrc * src)
 {
   GstAHC2Src *self = GST_AHC2_SRC (src);
   GST_OBJECT_LOCK (self);
+
+  self->failed = FALSE;
 
   if (!gst_ahc2_src_camera_open (self)) {
     goto out;
@@ -1933,6 +1937,15 @@ _aimage_to_gstbuffer (GstAHC2Src * self, AImage * image, GstBuffer * buffer)
 }
 
 static void
+gst_ahc2_src_set_failed (GstAHC2Src * self)
+{
+  GST_OBJECT_LOCK (self);
+  self->failed = TRUE;
+  gst_data_queue_set_flushing (self->outbound_queue, TRUE);
+  GST_OBJECT_UNLOCK (self);
+}
+
+static void
 image_reader_on_image_available (void *context, AImageReader * reader)
 {
   GstAHC2Src *self = GST_AHC2_SRC (context);
@@ -1996,7 +2009,7 @@ image_reader_on_image_available (void *context, AImageReader * reader)
     AImage_delete (image);
     GST_ELEMENT_ERROR (self, STREAM, FORMAT, (NULL),
         ("Unsupported YUV_420_888 image layout"));
-    gst_data_queue_set_flushing (self->outbound_queue, TRUE);
+    gst_ahc2_src_set_failed (self);
     return;
   }
 
@@ -2035,7 +2048,7 @@ camera_device_on_disconnected (void *context, ACameraDevice * device)
 
   GST_ELEMENT_ERROR (self, RESOURCE, READ, ("Camera was disconnected."),
       ("Camera[%s] is disconnected", ACameraDevice_getId (device)));
-  gst_data_queue_set_flushing (self->outbound_queue, TRUE);
+  gst_ahc2_src_set_failed (self);
 }
 
 static void
@@ -2046,7 +2059,7 @@ camera_device_on_error (void *context, ACameraDevice * device, int error)
   GST_ELEMENT_ERROR (self, RESOURCE, FAILED, ("Camera failed."),
       ("Error (err: %s, code: %d) on Camera[%s]",
           camera_error_to_string (error), error, ACameraDevice_getId (device)));
-  gst_data_queue_set_flushing (self->outbound_queue, TRUE);
+  gst_ahc2_src_set_failed (self);
 }
 
 static void
