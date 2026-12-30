@@ -262,6 +262,15 @@ enum
 #define GST_RTP_SESSION_LOCK(sess)   g_mutex_lock (&(sess)->priv->lock)
 #define GST_RTP_SESSION_UNLOCK(sess) g_mutex_unlock (&(sess)->priv->lock)
 
+/* Serializes everything we push on sync_src, which gets SRs and events from the
+ * streaming threads of both recv_rtp_sink and recv_rtcp_sink.
+ *
+ * Never take GST_RTP_SESSION_LOCK while holding this lock: when recv_rtcp_sink
+ * is released, GST_RTP_SESSION_LOCK is held while waiting for the recv_rtcp_sink
+ * streaming thread, and that thread can be waiting for this lock. */
+#define GST_RTP_SESSION_SYNC_SRC_LOCK(sess)   g_rec_mutex_lock (&(sess)->priv->sync_src_lock)
+#define GST_RTP_SESSION_SYNC_SRC_UNLOCK(sess) g_rec_mutex_unlock (&(sess)->priv->sync_src_lock)
+
 #define GST_RTP_SESSION_WAIT(sess)   g_cond_wait (&(sess)->priv->cond, &(sess)->priv->lock)
 #define GST_RTP_SESSION_SIGNAL(sess) g_cond_signal (&(sess)->priv->cond)
 
@@ -269,6 +278,7 @@ struct _GstRtpSessionPrivate
 {
   GMutex lock;
   GCond cond;
+  GRecMutex sync_src_lock;
   GstClock *sysclock;
 
   RTPSession *session;
@@ -945,6 +955,7 @@ gst_rtp_session_init (GstRtpSession * rtpsession)
   rtpsession->priv = gst_rtp_session_get_instance_private (rtpsession);
   g_mutex_init (&rtpsession->priv->lock);
   g_cond_init (&rtpsession->priv->cond);
+  g_rec_mutex_init (&rtpsession->priv->sync_src_lock);
   rtpsession->priv->sysclock = gst_system_clock_obtain ();
   rtpsession->priv->session = rtp_session_new ();
   rtpsession->priv->use_pipeline_clock = DEFAULT_USE_PIPELINE_CLOCK;
@@ -1008,6 +1019,7 @@ gst_rtp_session_finalize (GObject * object)
   g_hash_table_destroy (rtpsession->priv->ptmap);
   g_mutex_clear (&rtpsession->priv->lock);
   g_cond_clear (&rtpsession->priv->cond);
+  g_rec_mutex_clear (&rtpsession->priv->sync_src_lock);
   g_object_unref (rtpsession->priv->sysclock);
   g_object_unref (rtpsession->priv->session);
   if (rtpsession->priv->last_twcc_stats)
@@ -1563,13 +1575,13 @@ gst_rtp_session_send_rtp (RTPSession * sess, RTPSource * src,
   return result;
 }
 
+/* Create the STREAM_START and SEGMENT events for one of the RTCP source pads.
+ * Takes GST_RTP_SESSION_LOCK. */
 static void
-do_rtcp_events (GstRtpSession * rtpsession, GstPad * srcpad)
+create_rtcp_events (GstRtpSession * rtpsession, GstEvent ** stream_start,
+    GstEvent ** segment)
 {
-  GstCaps *caps;
   GstSegment seg;
-  GstEvent *segment;
-  GstEvent *stream_start;
   gchar *stream_id;
   gboolean have_group_id;
   guint group_id;
@@ -1578,8 +1590,8 @@ do_rtcp_events (GstRtpSession * rtpsession, GstPad * srcpad)
   stream_id =
       g_strdup_printf ("%08x%08x%08x%08x", g_random_int (), g_random_int (),
       g_random_int (), g_random_int ());
-  stream_start = gst_event_new_stream_start (stream_id);
-  seqnum = gst_event_get_seqnum (stream_start);
+  *stream_start = gst_event_new_stream_start (stream_id);
+  seqnum = gst_event_get_seqnum (*stream_start);
 
   GST_RTP_SESSION_LOCK (rtpsession);
   if (rtpsession->recv_rtp_sink) {
@@ -1605,20 +1617,51 @@ do_rtcp_events (GstRtpSession * rtpsession, GstPad * srcpad)
   rtpsession->priv->recv_rtcp_segment_seqnum = seqnum;
   GST_RTP_SESSION_UNLOCK (rtpsession);
 
-  gst_event_set_seqnum (stream_start, seqnum);
+  gst_event_set_seqnum (*stream_start, seqnum);
   if (have_group_id)
-    gst_event_set_group_id (stream_start, group_id);
-  gst_pad_push_event (srcpad, stream_start);
+    gst_event_set_group_id (*stream_start, group_id);
   g_free (stream_id);
 
-  caps = gst_caps_new_empty_simple ("application/x-rtcp");
-  gst_pad_set_caps (srcpad, caps);
-  gst_caps_unref (caps);
-
   gst_segment_init (&seg, GST_FORMAT_TIME);
-  segment = gst_event_new_segment (&seg);
-  gst_event_set_seqnum (segment, seqnum);
-  gst_pad_push_event (srcpad, segment);
+  *segment = gst_event_new_segment (&seg);
+  gst_event_set_seqnum (*segment, seqnum);
+}
+
+static gboolean
+pad_has_sticky_event (GstPad * pad, GstEventType type)
+{
+  GstEvent *event = gst_pad_get_sticky_event (pad, type, 0);
+
+  if (event == NULL)
+    return FALSE;
+
+  gst_event_unref (event);
+  return TRUE;
+}
+
+/* Push the events that @srcpad needs before it can push a buffer and doesn't
+ * have yet. Takes ownership of @stream_start and @segment. */
+static void
+push_missing_rtcp_events (GstPad * srcpad, GstEvent * stream_start,
+    GstEvent * segment)
+{
+  /* an EOS can only be undone with a new STREAM_START */
+  if (!pad_has_sticky_event (srcpad, GST_EVENT_STREAM_START)
+      || pad_has_sticky_event (srcpad, GST_EVENT_EOS))
+    gst_pad_push_event (srcpad, stream_start);
+  else
+    gst_event_unref (stream_start);
+
+  if (!gst_pad_has_current_caps (srcpad)) {
+    GstCaps *caps = gst_caps_new_empty_simple ("application/x-rtcp");
+    gst_pad_set_caps (srcpad, caps);
+    gst_caps_unref (caps);
+  }
+
+  if (!pad_has_sticky_event (srcpad, GST_EVENT_SEGMENT))
+    gst_pad_push_event (srcpad, segment);
+  else
+    gst_event_unref (segment);
 }
 
 /* called when the session manager has an RTCP packet ready for further
@@ -1646,8 +1689,12 @@ gst_rtp_session_send_rtcp (RTPSession * sess, RTPSource * src,
     GST_RTP_SESSION_UNLOCK (rtpsession);
 
     /* set rtcp caps on output pad */
-    if (!gst_pad_has_current_caps (rtcp_src))
-      do_rtcp_events (rtpsession, rtcp_src);
+    if (!gst_pad_has_current_caps (rtcp_src)) {
+      GstEvent *stream_start, *segment;
+
+      create_rtcp_events (rtpsession, &stream_start, &segment);
+      push_missing_rtcp_events (rtcp_src, stream_start, segment);
+    }
 
     GST_LOG_OBJECT (rtpsession, "sending RTCP");
     result = gst_pad_push (rtcp_src, buffer);
@@ -1711,16 +1758,28 @@ gst_rtp_session_sync_rtcp (RTPSession * sess,
     gst_object_ref (sync_src);
     GST_RTP_SESSION_UNLOCK (rtpsession);
 
-    /* set rtcp caps on output pad, this happens
-     * when we receive RTCP muxed with RTP according
-     * to RFC5761. Otherwise we would have forwarded
-     * the events from the recv_rtcp_sink pad already
+    GST_RTP_SESSION_SYNC_SRC_LOCK (rtpsession);
+
+    /* Send the missing events, this happens when we
+     * receive RTCP muxed with RTP according to RFC5761.
+     * The recv_rtcp_sink pad may not have forwarded all
+     * of its events yet, or it may have been flushed.
      */
-    if (!gst_pad_has_current_caps (sync_src))
-      do_rtcp_events (rtpsession, sync_src);
+    if (!pad_has_sticky_event (sync_src, GST_EVENT_SEGMENT)) {
+      GstEvent *stream_start, *segment;
+
+      /* create_rtcp_events() takes GST_RTP_SESSION_LOCK */
+      GST_RTP_SESSION_SYNC_SRC_UNLOCK (rtpsession);
+      create_rtcp_events (rtpsession, &stream_start, &segment);
+      GST_RTP_SESSION_SYNC_SRC_LOCK (rtpsession);
+
+      push_missing_rtcp_events (sync_src, stream_start, segment);
+    }
 
     GST_LOG_OBJECT (rtpsession, "sending Sync RTCP");
     result = gst_pad_push (sync_src, buffer);
+
+    GST_RTP_SESSION_SYNC_SRC_UNLOCK (rtpsession);
     gst_object_unref (sync_src);
   } else {
     GST_RTP_SESSION_UNLOCK (rtpsession);
@@ -2217,11 +2276,16 @@ gst_rtp_session_event_recv_rtcp_sink (GstPad * pad, GstObject * parent,
 {
   GstRtpSession *rtpsession;
   gboolean ret = FALSE;
+  gboolean serialized = GST_EVENT_IS_SERIALIZED (event);
 
   rtpsession = GST_RTP_SESSION (parent);
 
   GST_DEBUG_OBJECT (rtpsession, "received event %s",
       GST_EVENT_TYPE_NAME (event));
+
+  /* A FLUSH_START is not serialized, it has to unblock a push on sync_src */
+  if (serialized)
+    GST_RTP_SESSION_SYNC_SRC_LOCK (rtpsession);
 
   switch (GST_EVENT_TYPE (event)) {
     case GST_EVENT_SEGMENT:
@@ -2240,6 +2304,9 @@ gst_rtp_session_event_recv_rtcp_sink (GstPad * pad, GstObject * parent,
       ret = gst_pad_push_event (rtpsession->sync_src, event);
       break;
   }
+
+  if (serialized)
+    GST_RTP_SESSION_SYNC_SRC_UNLOCK (rtpsession);
 
   return ret;
 }

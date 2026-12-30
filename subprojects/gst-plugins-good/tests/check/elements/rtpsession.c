@@ -10028,6 +10028,230 @@ GST_START_TEST (test_rtpsession_recv_rtcp_chain_list)
 
 GST_END_TEST;
 
+/* An SR that is muxed with RTP (RFC 5761) comes in on recv_rtp_sink, while the
+ * events for sync_src come from recv_rtcp_sink, which can have its own thread.
+ * The returned harness has recv_rtcp_sink and sync_src. */
+static GstHarness *
+muxed_rtcp_harness_new (GstHarness ** h_rtp)
+{
+  GstHarness *h = gst_harness_new_with_padnames ("rtpsession",
+      "recv_rtcp_sink", "sync_src");
+
+  *h_rtp = gst_harness_new_with_element (h->element,
+      "recv_rtp_sink", "recv_rtp_src");
+  gst_harness_set_src_caps_str (*h_rtp, "application/x-rtp");
+
+  return h;
+}
+
+static void
+fail_unless_next_event (GstHarness * h, GstEventType type)
+{
+  GstEvent *event = gst_harness_try_pull_event (h);
+
+  fail_unless (event != NULL);
+  fail_unless_equals_string (GST_EVENT_TYPE_NAME (event),
+      gst_event_type_get_name (type));
+  gst_event_unref (event);
+}
+
+GST_START_TEST (test_muxed_rtcp_before_recv_rtcp_segment)
+{
+  GstHarness *h_rtp;
+  GstHarness *h = muxed_rtcp_harness_new (&h_rtp);
+  GstCaps *caps = gst_caps_new_empty_simple ("application/x-rtcp");
+  GstSegment segment;
+
+  /* a source on recv_rtcp_sink sends its segment only with its first buffer */
+  fail_unless (gst_harness_push_event (h, gst_event_new_caps (caps)));
+  gst_caps_unref (caps);
+  fail_unless_next_event (h, GST_EVENT_STREAM_START);
+  fail_unless_next_event (h, GST_EVENT_CAPS);
+
+  /* the SR only gets the segment that is missing */
+  fail_unless_equals_int (GST_FLOW_OK,
+      gst_harness_push (h_rtp, generate_rtcp_sr_buffer (TEST_BUF_SSRC)));
+  fail_unless_next_event (h, GST_EVENT_SEGMENT);
+  fail_unless_equals_int (0, gst_harness_events_in_queue (h));
+  fail_unless_equals_int (1, gst_harness_buffers_in_queue (h));
+
+  /* recv_rtcp_sink still gets its own segment and SR through */
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  fail_unless (gst_harness_push_event (h, gst_event_new_segment (&segment)));
+  fail_unless_equals_int (GST_FLOW_OK,
+      gst_harness_push (h, generate_rtcp_sr_buffer (TEST_BUF_SSRC)));
+  fail_unless_next_event (h, GST_EVENT_SEGMENT);
+  fail_unless_equals_int (0, gst_harness_events_in_queue (h));
+  fail_unless_equals_int (2, gst_harness_buffers_in_queue (h));
+
+  gst_harness_teardown (h_rtp);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_muxed_rtcp_after_recv_rtcp_flush)
+{
+  GstHarness *h_rtp;
+  GstHarness *h = muxed_rtcp_harness_new (&h_rtp);
+
+  gst_harness_set_src_caps_str (h, "application/x-rtcp");
+  fail_unless_next_event (h, GST_EVENT_STREAM_START);
+  fail_unless_next_event (h, GST_EVENT_CAPS);
+  fail_unless_next_event (h, GST_EVENT_SEGMENT);
+
+  /* nothing is missing */
+  fail_unless_equals_int (GST_FLOW_OK,
+      gst_harness_push (h_rtp, generate_rtcp_sr_buffer (TEST_BUF_SSRC)));
+  fail_unless_equals_int (0, gst_harness_events_in_queue (h));
+  fail_unless_equals_int (1, gst_harness_buffers_in_queue (h));
+
+  fail_unless (gst_harness_push_event (h, gst_event_new_flush_start ()));
+  fail_unless (gst_harness_push_event (h, gst_event_new_flush_stop (TRUE)));
+  fail_unless_next_event (h, GST_EVENT_FLUSH_START);
+  fail_unless_next_event (h, GST_EVENT_FLUSH_STOP);
+
+  /* the flush only removed the segment */
+  fail_unless_equals_int (GST_FLOW_OK,
+      gst_harness_push (h_rtp, generate_rtcp_sr_buffer (TEST_BUF_SSRC)));
+  fail_unless_next_event (h, GST_EVENT_SEGMENT);
+  fail_unless_equals_int (0, gst_harness_events_in_queue (h));
+  fail_unless_equals_int (2, gst_harness_buffers_in_queue (h));
+
+  gst_harness_teardown (h_rtp);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+GST_START_TEST (test_muxed_rtcp_after_recv_rtcp_eos)
+{
+  GstHarness *h_rtp;
+  GstHarness *h = muxed_rtcp_harness_new (&h_rtp);
+  GstCaps *caps = gst_caps_new_empty_simple ("application/x-rtcp");
+
+  /* a source on recv_rtcp_sink can stop before it sends its segment */
+  fail_unless (gst_harness_push_event (h, gst_event_new_caps (caps)));
+  gst_caps_unref (caps);
+  fail_unless (gst_harness_push_event (h, gst_event_new_eos ()));
+  fail_unless_next_event (h, GST_EVENT_STREAM_START);
+  fail_unless_next_event (h, GST_EVENT_CAPS);
+  fail_unless_next_event (h, GST_EVENT_EOS);
+
+  /* that must not stop the source on recv_rtp_sink */
+  fail_unless_equals_int (GST_FLOW_OK,
+      gst_harness_push (h_rtp, generate_rtcp_sr_buffer (TEST_BUF_SSRC)));
+  fail_unless_next_event (h, GST_EVENT_STREAM_START);
+  fail_unless_next_event (h, GST_EVENT_SEGMENT);
+  fail_unless_equals_int (0, gst_harness_events_in_queue (h));
+  fail_unless_equals_int (1, gst_harness_buffers_in_queue (h));
+
+  gst_harness_teardown (h_rtp);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
+typedef struct
+{
+  GstHarness *h;
+  GThread *thread;
+  GMutex lock;
+  GCond cond;
+  gboolean flush_started;
+  gboolean flush_stopped;
+} RecvRtcpFlushCtx;
+
+static gpointer
+_flush_recv_rtcp_thread (gpointer data)
+{
+  RecvRtcpFlushCtx *ctx = data;
+
+  gst_harness_push_event (ctx->h, gst_event_new_flush_start ());
+  g_mutex_lock (&ctx->lock);
+  ctx->flush_started = TRUE;
+  g_cond_signal (&ctx->cond);
+  g_mutex_unlock (&ctx->lock);
+
+  gst_harness_push_event (ctx->h, gst_event_new_flush_stop (TRUE));
+  g_mutex_lock (&ctx->lock);
+  ctx->flush_stopped = TRUE;
+  g_cond_signal (&ctx->cond);
+  g_mutex_unlock (&ctx->lock);
+
+  return NULL;
+}
+
+/* Flushes recv_rtcp_sink while the thread with the SR is between sending the
+ * segment and sending the SR */
+static GstPadProbeReturn
+_flush_recv_rtcp_probe (G_GNUC_UNUSED GstPad * pad, GstPadProbeInfo * info,
+    gpointer data)
+{
+  RecvRtcpFlushCtx *ctx = data;
+  gint64 end_time;
+
+  if (GST_EVENT_TYPE (GST_PAD_PROBE_INFO_EVENT (info)) != GST_EVENT_SEGMENT)
+    return GST_PAD_PROBE_OK;
+
+  ctx->thread = g_thread_new ("flush-recv-rtcp", _flush_recv_rtcp_thread, ctx);
+
+  g_mutex_lock (&ctx->lock);
+  while (!ctx->flush_started)
+    g_cond_wait (&ctx->cond, &ctx->lock);
+
+  /* The flush-stop removes the segment, so it has to wait for us. Give it the
+   * time to go wrong. */
+  end_time = g_get_monotonic_time () + 100 * G_TIME_SPAN_MILLISECOND;
+  while (!ctx->flush_stopped) {
+    if (!g_cond_wait_until (&ctx->cond, &ctx->lock, end_time))
+      break;
+  }
+  g_mutex_unlock (&ctx->lock);
+
+  return GST_PAD_PROBE_REMOVE;
+}
+
+GST_START_TEST (test_muxed_rtcp_recv_rtcp_flush_race)
+{
+  GstHarness *h_rtp;
+  GstHarness *h = muxed_rtcp_harness_new (&h_rtp);
+  RecvRtcpFlushCtx ctx = { h, };
+  GstPad *sync_src;
+
+  g_mutex_init (&ctx.lock);
+  g_cond_init (&ctx.cond);
+
+  sync_src = gst_element_get_static_pad (h->element, "sync_src");
+  gst_pad_add_probe (sync_src, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+      _flush_recv_rtcp_probe, &ctx, NULL);
+  gst_object_unref (sync_src);
+
+  /* the flush-start does not wait, so this SR is dropped */
+  fail_unless_equals_int (GST_FLOW_FLUSHING,
+      gst_harness_push (h_rtp, generate_rtcp_sr_buffer (TEST_BUF_SSRC)));
+  g_thread_join (ctx.thread);
+  fail_unless_equals_int (0, gst_harness_buffers_in_queue (h));
+
+  /* the next SR gets a new segment */
+  fail_unless_equals_int (GST_FLOW_OK,
+      gst_harness_push (h_rtp, generate_rtcp_sr_buffer (TEST_BUF_SSRC)));
+  fail_unless_next_event (h, GST_EVENT_STREAM_START);
+  fail_unless_next_event (h, GST_EVENT_CAPS);
+  fail_unless_next_event (h, GST_EVENT_FLUSH_START);
+  fail_unless_next_event (h, GST_EVENT_FLUSH_STOP);
+  fail_unless_next_event (h, GST_EVENT_SEGMENT);
+  fail_unless_equals_int (0, gst_harness_events_in_queue (h));
+  fail_unless_equals_int (1, gst_harness_buffers_in_queue (h));
+
+  g_mutex_clear (&ctx.lock);
+  g_cond_clear (&ctx.cond);
+  gst_harness_teardown (h_rtp);
+  gst_harness_teardown (h);
+}
+
+GST_END_TEST;
+
 /*
  * Verify that iterating sess->ssrcs to schedule NACK deadlines does not
  * race with concurrent insertion of new sources.
@@ -10383,6 +10607,10 @@ rtpsession_suite (void)
   tcase_add_test (tc_chain, test_sender_timeout);
   tcase_add_test (tc_chain, test_recv_rtp_list_shared_buffer_list);
   tcase_add_test (tc_chain, test_rtpsession_recv_rtcp_chain_list);
+  tcase_add_test (tc_chain, test_muxed_rtcp_before_recv_rtcp_segment);
+  tcase_add_test (tc_chain, test_muxed_rtcp_after_recv_rtcp_flush);
+  tcase_add_test (tc_chain, test_muxed_rtcp_after_recv_rtcp_eos);
+  tcase_add_test (tc_chain, test_muxed_rtcp_recv_rtcp_flush_race);
   tcase_add_test (tc_chain, test_schedule_nack_hashtable_race);
   return s;
 }
